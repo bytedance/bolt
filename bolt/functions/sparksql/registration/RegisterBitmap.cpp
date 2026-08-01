@@ -20,6 +20,8 @@
 namespace bytedance::bolt::functions::sparksql {
 
 void registerBitmapFunctions(const std::string& prefix) {
+  registerFunction<BitmapBitPositionFunction, int64_t, int64_t>(
+      {prefix + "bitmap_bit_position"});
   registerFunction<BitmapCountFunction, int64_t, Varbinary>(
       {prefix + "bitmap_count"});
 }
