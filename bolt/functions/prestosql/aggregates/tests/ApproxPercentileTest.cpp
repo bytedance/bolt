@@ -272,9 +272,20 @@ class ApproxPercentileTest : public AggregationTestBase {
     std::shared_ptr<Task> task;
     auto actual = builder.copyResults(pool(), task);
     const auto actualRows = materialize(std::vector<RowVectorPtr>{actual});
-    if (actualRows == materialize(std::vector<RowVectorPtr>{expected}) ||
-        actualRows ==
-            materialize(std::vector<RowVectorPtr>{alternateExpected})) {
+    const auto expectedRows = materialize(std::vector<RowVectorPtr>{expected});
+    const auto alternateRows =
+        materialize(std::vector<RowVectorPtr>{alternateExpected});
+    // The rows are ordered by their distinct group keys. Each group's sketch
+    // can independently return either admissible median.
+    auto upper = expectedRows.begin();
+    auto lower = alternateRows.begin();
+    if (actualRows.size() == expectedRows.size() &&
+        actualRows.size() == alternateRows.size() &&
+        std::all_of(actualRows.begin(), actualRows.end(), [&](const auto& row) {
+          const auto& upperRow = *upper++;
+          const auto& lowerRow = *lower++;
+          return row == upperRow || row == lowerRow;
+        })) {
       return task;
     }
 
@@ -325,9 +336,11 @@ TEST_F(ApproxPercentileTest, groupByAgg) {
   expectedResult = makeRowVector(
       {makeFlatVector(std::vector<int32_t>{0, 1, 2, 3, 4, 5, 6}),
        makeFlatVector(std::vector<int32_t>{16, 17, 18, 19, 20, 21, 22})});
+  // In each group the weighted rank just below the exact median is
+  // 0.4958 to 0.4974, within even the tighter 0.005 rank tolerance.
   auto streamingExpectedResult = makeRowVector(
       {makeFlatVector(std::vector<int32_t>{0, 1, 2, 3, 4, 5, 6}),
-       makeFlatVector(std::vector<int32_t>{15, 17, 18, 19, 20, 20, 22})});
+       makeFlatVector(std::vector<int32_t>{15, 16, 17, 18, 19, 20, 21})});
   testGroupByAgg(
       keys, values, weights, 0.5, -1, expectedResult, streamingExpectedResult);
   testGroupByAgg(

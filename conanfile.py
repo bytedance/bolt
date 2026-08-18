@@ -149,6 +149,13 @@ class BoltConan(ConanFile):
         # The Conan user selects the GitHub owner, defaulting to upstream.
         return f"https://github.com/{self.user or 'bytedance'}/bolt.git"
 
+    def validate(self):
+        if str(self.settings.arch) == "riscv32":
+            raise ConanInvalidConfiguration(
+                "Bolt supports only 64-bit RISC-V: hash-table slots require "
+                "64-bit pointers"
+            )
+
     def source(self):
         git = scm.Git(self)
 
@@ -215,7 +222,7 @@ class BoltConan(ConanFile):
         )
         self.requires("arrow/15.0.1-oss", transitive_headers=True, transitive_libs=True)
         if self.options.get_safe("enable_jit"):
-            self.requires("llvm-core/19.1.7-bolt")
+            self.requires("llvm-core/22.1.8")
 
         if self.options.get_safe("enable_s3"):
             self.requires(
@@ -249,7 +256,7 @@ class BoltConan(ConanFile):
             "icu/74.2", headers=True, transitive_headers=True, transitive_libs=True
         )
         self.requires(
-            "xsimd/9.0.1", transitive_headers=True, transitive_libs=True, force=True
+            "xsimd/14.2.0", transitive_headers=True, transitive_libs=True, force=True
         )
         self.requires(
             "cityhash/cci.20130801", transitive_headers=True, transitive_libs=True
@@ -307,7 +314,7 @@ class BoltConan(ConanFile):
         if self.settings.os in ["Linux", "FreeBSD"]:
             if self.options.get_safe("enable_perf"):
                 self.requires("gperftools/2.16")
-            self.requires("libunwind/1.8.3", force=True)
+            self.requires("libunwind/1.8.4-bolt", force=True)
         self.requires("utf8proc/2.11.0", transitive_headers=True, transitive_libs=True)
         self.requires("date/3.0.4-bolt", transitive_headers=True, transitive_libs=True)
         self.requires("libbacktrace/cci.20210118")
@@ -355,9 +362,6 @@ class BoltConan(ConanFile):
     def layout(self):
         cmake_layout(self, build_folder="_build")
 
-    def config_options(self):
-        pass
-
     # Set default options of third parties here
     def configure(self):
         self.options[glog].with_unwind = False
@@ -386,6 +390,8 @@ class BoltConan(ConanFile):
         elif str(self.settings.arch) in ["armv8", "arm", "armv9"]:
             arrow_simd_level = "neon"
             llvm_targets = "AArch64"
+        elif str(self.settings.arch) == "riscv64":
+            llvm_targets = "RISCV"
         self.options[arrow].parquet = True
         self.options[arrow].filesystem_layer = True
         self.options[arrow].simd_level = arrow_simd_level
@@ -499,6 +505,11 @@ class BoltConan(ConanFile):
 
         if str(self.settings.arch) in ["armv8", "arm", "armv9"]:
             flags = self._get_arm_cpu_flags()
+            tc.extra_cxxflags.append(flags)
+            tc.extra_cflags.append(flags)
+
+        if str(self.settings.arch) == "riscv64":
+            flags = self._get_riscv_cpu_flags()
             tc.extra_cxxflags.append(flags)
             tc.extra_cflags.append(flags)
 
@@ -753,7 +764,10 @@ class BoltConan(ConanFile):
                 "utf8proc::utf8proc",
                 "date::date",
                 "openssl::openssl",
-                "libunwind::libunwind",
+                # Use libunwind only for stack inspection. The aggregate target
+                # also brings in libunwind-generic, which can override GCC's
+                # _Unwind_* exception runtime on RISC-V.
+                "libunwind::unwind",
                 "snappy::snappy",
                 "gflags::gflags",
                 "glog::glog",
@@ -916,3 +930,28 @@ class BoltConan(ConanFile):
         else:
             self.output.info("Using fallback -march=armv8.3-a")
             return f"{base_flags} -march=armv8.3-a"
+
+    def _get_riscv_cpu_flags(self) -> str:
+        """Honor the compiler target unless a specific RISC-V ISA is requested."""
+        # The build host may differ from the target. Its ISA string also cannot
+        # tell us the fixed vector width required by xsimd.
+        vector_bits = os.getenv("BOLT_RISCV_VECTOR_BITS")
+        if vector_bits is None:
+            return self.BOLT_GLOBAL_FLAGS
+
+        arch = "rv64gc"
+        if vector_bits == "0":
+            return f"{self.BOLT_GLOBAL_FLAGS} -march={arch}"
+        if vector_bits not in ("128", "256", "512"):
+            raise ConanInvalidConfiguration(
+                "BOLT_RISCV_VECTOR_BITS must be one of 0, 128, 256, or 512"
+            )
+
+        if vector_bits != "128":
+            self.output.info(
+                f"Targeting {vector_bits}-bit RVV with emulated 128-bit xsimd batches"
+            )
+        return (
+            f"{self.BOLT_GLOBAL_FLAGS} -march={arch}v_zvl{vector_bits}b"
+            " -mrvv-vector-bits=zvl"
+        )

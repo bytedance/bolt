@@ -16,10 +16,29 @@
 
 #include "bolt/common/process/ThreadDebugInfo.h"
 
+#include <algorithm>
+
 #include <folly/init/Init.h>
 #include <gtest/gtest.h>
+#include <sys/resource.h>
+
+namespace {
+
+void raiseFileDescriptorLimit() {
+  constexpr rlim_t kRequired = 10000;
+  struct rlimit limit;
+  if (getrlimit(RLIMIT_NOFILE, &limit) != 0 || limit.rlim_cur >= kRequired) {
+    return;
+  }
+
+  limit.rlim_cur = std::min(limit.rlim_max, kRequired);
+  (void)setrlimit(RLIMIT_NOFILE, &limit);
+}
+
+} // namespace
 
 int main(int argc, char** argv) {
+  raiseFileDescriptorLimit();
   testing::InitGoogleTest(&argc, argv);
   bytedance::bolt::process::addDefaultFatalSignalHandler();
   folly::Init init(&argc, &argv, false);

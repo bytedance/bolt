@@ -173,6 +173,9 @@ class BaseHashTable {
   using TagVector = xsimd::batch<uint8_t, xsimd::sse2>;
 #elif XSIMD_WITH_NEON
   using TagVector = xsimd::batch<uint8_t, xsimd::neon>;
+#else
+  using TagVector = xsimd::batch<uint8_t>;
+  static_assert(TagVector::size == 16);
 #endif
 
   using MaskType = uint16_t;
@@ -468,6 +471,8 @@ class BaseHashTable {
     return TagVector(_mm_loadu_si128(reinterpret_cast<__m128i const*>(src)));
 #elif XSIMD_WITH_NEON
     return TagVector(vld1q_u8(src));
+#else
+    return TagVector::load_unaligned(src);
 #endif
   }
 

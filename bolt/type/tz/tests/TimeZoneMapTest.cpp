@@ -269,6 +269,8 @@ class TimeZoneMapTest : public testing::Test {
 };
 
 TEST_F(TimeZoneMapTest, getTimeZoneName) {
+  EXPECT_EQ("Africa/Asmera", getTimeZoneName(1686));
+  EXPECT_EQ("Asia/Choibalsan", getTimeZoneName(1926));
   EXPECT_EQ("America/Los_Angeles", getTimeZoneName(1825));
   EXPECT_EQ("Europe/Moscow", getTimeZoneName(2079));
   EXPECT_EQ("Pacific/Kanton", getTimeZoneName(2231));
@@ -278,6 +280,8 @@ TEST_F(TimeZoneMapTest, getTimeZoneName) {
 }
 
 TEST_F(TimeZoneMapTest, getTimeZoneID) {
+  EXPECT_EQ(1686, getTimeZoneID("Africa/Asmera"));
+  EXPECT_EQ(1926, getTimeZoneID("Asia/Choibalsan"));
   EXPECT_EQ(1825, getTimeZoneID("America/Los_Angeles"));
   EXPECT_EQ(2079, getTimeZoneID("Europe/Moscow"));
   EXPECT_EQ(2231, getTimeZoneID("Pacific/Kanton"));
@@ -649,6 +653,22 @@ TEST_F(TimeZoneMapTest, systemVInfoAtSecondLimits) {
     }
   }
   EXPECT_EQ(nullptr, detail::locateBuiltinSystemVZone("SystemV/Unknown"));
+}
+
+TEST_F(TimeZoneMapTest, cetAndMetHistoricalOffsets) {
+  for (const auto* name : {"CET", "MET"}) {
+    SCOPED_TRACE(name);
+    const auto* zone = locateZone(name);
+    ASSERT_NE(zone, nullptr);
+    // July 1976 distinguishes Brussels rules from Paris; January 2025 is
+    // a control date on which both cities have the same offset.
+    for (const auto count : {205'027'200LL, 1'735'689'600LL}) {
+      const auto instant = Seconds(count);
+      EXPECT_EQ(
+          Seconds(3600), zone->getInfo(date::sys_seconds{instant}).offset);
+      EXPECT_EQ(instant + Seconds(3600), zone->to_local(instant));
+    }
+  }
 }
 
 TEST_F(TimeZoneMapTest, systemVSystemRules) {
