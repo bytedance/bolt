@@ -593,7 +593,7 @@ template <typename A>
 struct LoadIndices<int16_t, A> {
   static xsimd::batch<int32_t, A> apply(
       const int16_t* values,
-      const xsimd::generic&) {
+      const xsimd::common&) {
     constexpr int N = xsimd::batch<int32_t, A>::size;
     alignas(A::alignment()) int32_t tmp[N];
     for (int i = 0; i < N; ++i) {
@@ -746,8 +746,9 @@ inline xsimd::batch<int64_t> cvtU32toI64(simd::Batch128<int32_t> values) {
   int64_t element_4 = static_cast<uint32_t>(values.data[3]);
   return xsimd::batch<int64_t>(element_1, element_2, element_3, element_4);
 }
-#elif XSIMD_WITH_SSE2 || XSIMD_WITH_NEON || (XSIMD_WITH_SVE && SVE_BITS == 128)
+#else
 inline xsimd::batch<int64_t> cvtU32toI64(simd::Batch64<int32_t> values) {
+  static_assert(xsimd::batch<int64_t>::size == 2);
   int64_t lo = static_cast<uint32_t>(values.data[0]);
   int64_t hi = static_cast<uint32_t>(values.data[1]);
   return xsimd::batch<int64_t>(lo, hi);
@@ -925,19 +926,12 @@ class DictionaryColumnVisitor
           dictMask,
           reinterpret_cast<const int32_t*>(filterCache() - 3),
           indices);
-#ifdef SVE_BITS
       auto unknowns = simd::toBitMask(
           simd::reinterpretBatch<uint32_t>((cache & (kUnknown << 24)) << 1) !=
           xsimd::batch<uint32_t>(0));
       auto passed = simd::toBitMask(
           (cache & xsimd::batch<int32_t>(kSuccess << 24)) !=
           xsimd::batch<int32_t>(0));
-#else
-      auto unknowns = simd::toBitMask(xsimd::batch_bool<int32_t>(
-          simd::reinterpretBatch<uint32_t>((cache & (kUnknown << 24)) << 1)));
-      auto passed = simd::toBitMask(
-          xsimd::batch_bool<int32_t>(simd::reinterpretBatch<uint32_t>(cache)));
-#endif
       if (UNLIKELY(unknowns)) {
         uint16_t bits = unknowns;
         // Ranges only over inputs that are in dictionary, the not in dictionary
@@ -1335,19 +1329,12 @@ class StringDictionaryColumnVisitor
       } else {
         cache = simd::gather<int32_t, int32_t, 1>(base, indices);
       }
-#ifdef SVE_BITS
       auto unknowns = simd::toBitMask(
           simd::reinterpretBatch<uint32_t>((cache & (kUnknown << 24)) << 1) !=
           xsimd::batch<uint32_t>(0));
       auto passed = simd::toBitMask(
           (cache & xsimd::batch<int32_t>(kSuccess << 24)) !=
           xsimd::batch<int32_t>(0));
-#else
-      auto unknowns = simd::toBitMask(xsimd::batch_bool<int32_t>(
-          simd::reinterpretBatch<uint32_t>((cache & (kUnknown << 24)) << 1)));
-      auto passed = simd::toBitMask(
-          xsimd::batch_bool<int32_t>(simd::reinterpretBatch<uint32_t>(cache)));
-#endif
       if (UNLIKELY(unknowns)) {
         uint16_t bits = unknowns;
         while (bits) {

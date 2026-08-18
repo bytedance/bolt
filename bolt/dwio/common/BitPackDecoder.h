@@ -32,10 +32,11 @@
 
 #include "bolt/common/base/BitUtil.h"
 #include "bolt/common/base/Exceptions.h"
+#include "bolt/common/base/SimdUtil.h"
 #include "bolt/vector/TypeAliases.h"
 
 #include <folly/Range.h>
-#include <xsimd/config/xsimd_config.hpp> // @manual
+
 namespace bytedance::bolt::dwio::common {
 
 using RowSet = folly::Range<const bytedance::bolt::vector_size_t*>;

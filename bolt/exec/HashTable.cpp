@@ -1368,10 +1368,15 @@ void HashTable<ignoreNullKeys>::insertForGroupBy(
       bool inserted{false};
       for (int64_t numProbedBuckets = 0; numProbedBuckets < numBuckets();
            ++numProbedBuckets) {
-        MaskType free =
-            ~simd::toBitMask(
-                BaseHashTable::TagVector::batch_bool_type(tagsInTable)) &
-            ProbeState::kFullMask;
+#if XSIMD_WITH_SSE2 || XSIMD_WITH_NEON
+        const auto occupied =
+            BaseHashTable::TagVector::batch_bool_type(tagsInTable);
+#else
+        // Only live tags have the high bit set.
+        const auto occupied =
+            tagsInTable >= BaseHashTable::TagVector::broadcast(0x80);
+#endif
+        MaskType free = ~simd::toBitMask(occupied) & ProbeState::kFullMask;
         if (free) {
           auto freeOffset = bits::getAndClearLastSetBit(free);
           storeRowPointer(offset + freeOffset, hash, groups[i]);

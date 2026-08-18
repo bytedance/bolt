@@ -75,10 +75,10 @@ class PaimonConnectorTest
  protected:
   static void SetUpTestCase() {
     filesystems::registerLocalFileSystem();
-    CHECK(isPypaimonAvailable())
-        << "Python package pypaimon is required to create Paimon test tables. "
-        << "Install it with: " << pythonExecutableForTests()
-        << " -m pip install pypaimon==1.4.2";
+    if (!isPypaimonAvailable()) {
+      GTEST_SKIP() << "pypaimon is not available to create integration test "
+                      "tables";
+    }
 
     // Create a temporary directory for the test
     tempDir_ = exec::test::TempDirectoryPath::create();
@@ -102,9 +102,13 @@ class PaimonConnectorTest
     CHECK(status.exited() && status.exitStatus() == 0)
         << "Failed to create test tables: " << status.str();
     exec::test::OperatorTestBase::SetUpTestCase();
+    testSuiteInitialized_ = true;
   }
 
   static void TearDownTestCase() {
+    if (!testSuiteInitialized_) {
+      return;
+    }
     tempDir_.reset();
     exec::test::OperatorTestBase::TearDownTestCase();
   }
@@ -133,10 +137,12 @@ class PaimonConnectorTest
   }
 
   static std::shared_ptr<exec::test::TempDirectoryPath> tempDir_;
+  static bool testSuiteInitialized_;
 };
 
 std::shared_ptr<exec::test::TempDirectoryPath> PaimonConnectorTest::tempDir_ =
     nullptr;
+bool PaimonConnectorTest::testSuiteInitialized_ = false;
 
 std::vector<std::shared_ptr<PaimonConnectorSplit>> makeConnectorSplits(
     const std::shared_ptr<::paimon::Plan>& paimonPlan,

@@ -234,6 +234,32 @@ const ::date::time_zone* locateZoneImpl(
   return zone;
 }
 
+const ::date::time_zone* locateZoneFromDatabase(std::string_view name) {
+  try {
+    return locateZoneImpl(name);
+  } catch (const std::exception&) {
+    // Minimal tzdata installations can omit these POSIX-style compatibility
+    // zones. Fall back to representative IANA zones with the same modern
+    // daylight-saving rules.
+    static const std::unordered_map<std::string_view, std::string_view>
+        kPosixZoneFallbacks = {
+            {"CET", "Europe/Brussels"},
+            {"CST6CDT", "America/Chicago"},
+            {"EET", "Europe/Athens"},
+            {"EST5EDT", "America/New_York"},
+            {"MET", "Europe/Brussels"},
+            {"MST7MDT", "America/Denver"},
+            {"PST8PDT", "America/Los_Angeles"},
+            {"WET", "Europe/Lisbon"},
+        };
+    const auto fallback = kPosixZoneFallbacks.find(name);
+    if (fallback == kPosixZoneFallbacks.end()) {
+      throw;
+    }
+    return locateZoneImpl(fallback->second);
+  }
+}
+
 // Flattens the input vector of pairs into a vector, assuming that the
 // timezoneIDs are (mostly) sequential. Note that since they are "mostly"
 // senquential, the vector can have holes. But it is still more efficient than
@@ -259,7 +285,7 @@ TTimeZoneDatabase buildTimeZoneDatabase(
     else {
       const ::date::time_zone* zone;
       try {
-        zone = locateZoneImpl(entry.second);
+        zone = locateZoneFromDatabase(entry.second);
       } catch (std::exception& err) {
         const auto& links = getTimeZoneLinks();
         const auto link = links.find(entry.second);

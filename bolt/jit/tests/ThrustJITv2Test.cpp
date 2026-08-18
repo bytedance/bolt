@@ -16,6 +16,7 @@
 
 #ifdef ENABLE_BOLT_JIT
 
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/DerivedTypes.h>
@@ -254,6 +255,48 @@ TEST(ThrustJITv2Test, compileConcurrently) {
   ASSERT_NE(jitFuncB, nullptr);
   EXPECT_EQ(jitFuncA(100, 200), 300);
   EXPECT_EQ(jitFuncB(10, 20), 30);
+}
+
+TEST(ThrustJITv2Test, cacheLimitWithHeldModules) {
+  auto* jit = ThrustJITv2::getInstance();
+  ASSERT_NE(jit, nullptr);
+  jit->ClearCacheForTest();
+  jit->SetMemoryLimitForTest(0);
+  auto cleanup = folly::makeGuard([&] {
+    jit->SetMemoryLimitForTest(128 * 1024 * 1024);
+    jit->ClearCacheForTest();
+  });
+
+  const std::string nameA = "thrust_jit_v2_held_a";
+  const std::string nameB = "thrust_jit_v2_held_b";
+  const std::string nameC = "thrust_jit_v2_held_c";
+  auto moduleA = compileBasicModule(jit, nameA);
+  auto moduleB = compileBasicModule(jit, nameB);
+  auto moduleC = compileBasicModule(jit, nameC);
+  ASSERT_NE(moduleA, nullptr);
+  ASSERT_NE(moduleB, nullptr);
+  ASSERT_NE(moduleC, nullptr);
+  EXPECT_GT(jit->GetMemoryUsage(), 0);
+  EXPECT_EQ(compileBasicModule(jit, nameA), moduleA);
+  EXPECT_EQ(compileBasicModule(jit, nameB), moduleB);
+
+  const auto memoryBefore = jit->GetMemoryUsage();
+  const auto sizeB = moduleB->getCodeSize();
+  const auto sizeC = moduleC->getCodeSize();
+  moduleB.reset();
+  moduleC.reset();
+  auto moduleD = compileBasicModule(jit, "thrust_jit_v2_held_d");
+  ASSERT_NE(moduleD, nullptr);
+  EXPECT_EQ(jit->LookupSymbolsInCache(nameB), nullptr);
+  EXPECT_EQ(jit->LookupSymbolsInCache(nameC), nullptr);
+  EXPECT_EQ(
+      jit->GetMemoryUsage(),
+      memoryBefore - sizeB - sizeC + moduleD->getCodeSize());
+  EXPECT_EQ(compileBasicModule(jit, nameA), moduleA);
+  using FuncProto = int64_t (*)(int64_t, int64_t);
+  auto function = reinterpret_cast<FuncProto>(moduleA->getFuncPtr(nameA));
+  ASSERT_NE(function, nullptr);
+  EXPECT_EQ(function(10, 20), 30);
 }
 
 TEST(ThrustJITv2Test, cacheLimit) {

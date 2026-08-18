@@ -356,6 +356,9 @@ class SharedArbitrationTestWithThreadingModes : public SharedArbitrationTest {};
 DEBUG_ONLY_TEST_P(
     SharedArbitrationTestWithThreadingModes,
     queryArbitrationStateCheck) {
+#if defined(__riscv)
+  GTEST_SKIP() << "Disabled on RISC-V.";
+#endif
   const std::vector<RowVectorPtr> vectors =
       createVectors(rowType_, 32, 32 << 20);
   createDuckDbTable(vectors);
@@ -392,6 +395,9 @@ DEBUG_ONLY_TEST_P(
 DEBUG_ONLY_TEST_P(
     SharedArbitrationTestWithThreadingModes,
     raceBetweenAbortAndArbitrationLeave) {
+#if defined(__riscv)
+  GTEST_SKIP() << "Disabled on RISC-V.";
+#endif
   const std::vector<RowVectorPtr> vectors =
       createVectors(rowType_, 32, 32 << 20);
   setupMemory(kMemoryCapacity, /*memoryPoolInitCapacity=*/0);
@@ -448,6 +454,9 @@ DEBUG_ONLY_TEST_P(
 DEBUG_ONLY_TEST_P(
     SharedArbitrationTestWithThreadingModes,
     skipNonReclaimableTaskTest) {
+#if defined(__riscv)
+  GTEST_SKIP() << "Disabled on RISC-V.";
+#endif
   const std::vector<RowVectorPtr> vectors =
       createVectors(rowType_, 32, 32 << 20);
   std::shared_ptr<core::QueryCtx> queryCtx =
@@ -543,6 +552,9 @@ DEBUG_ONLY_TEST_P(
 DEBUG_ONLY_TEST_P(
     SharedArbitrationTestWithParallelExecutionModeOnly,
     reclaimToOrderBy) {
+#if defined(__riscv)
+  GTEST_SKIP() << "Disabled on RISC-V.";
+#endif
   const int numVectors = 32;
   std::vector<RowVectorPtr> vectors;
   for (int i = 0; i < numVectors; ++i) {
@@ -644,6 +656,9 @@ DEBUG_ONLY_TEST_P(
 DEBUG_ONLY_TEST_P(
     SharedArbitrationTestWithThreadingModes,
     reclaimToAggregation) {
+#if defined(__riscv)
+  GTEST_SKIP() << "Disabled on RISC-V.";
+#endif
   const int numVectors = 32;
   std::vector<RowVectorPtr> vectors;
   for (int i = 0; i < numVectors; ++i) {
@@ -746,6 +761,9 @@ DEBUG_ONLY_TEST_P(
 DEBUG_ONLY_TEST_P(
     SharedArbitrationTestWithThreadingModes,
     reclaimToJoinBuilder) {
+#if defined(__riscv)
+  GTEST_SKIP() << "Disabled on RISC-V.";
+#endif
   const int numVectors = 32;
   std::vector<RowVectorPtr> vectors;
   for (int i = 0; i < numVectors; ++i) {

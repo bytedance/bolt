@@ -30,12 +30,25 @@
 
 #pragma once
 
+// Configure emulation before xsimd checks for supported architectures. RVV
+// needs a fixed vector width. Bolt's RISC-V path also expects 16-byte hash
+// buckets and 8-byte gather indices. Use 128-bit emulation when the target
+// cannot provide that batch layout.
+#if defined(__riscv) &&                                            \
+    (!defined(__riscv_vector) || !defined(__riscv_v_fixed_vlen) || \
+     __riscv_v_fixed_vlen != 128)
+#define BOLT_XSIMD_SCALAR_FALLBACK 1
+#define XSIMD_WITH_EMULATED 1
+#define XSIMD_DEFAULT_ARCH xsimd::emulated<128>
+#endif
+
+#include <xsimd/xsimd.hpp>
 #include <cstdint>
 #include "bolt/common/base/BitUtil.h"
 #include "bolt/common/base/Exceptions.h"
 
 #include <folly/Likely.h>
-#include <xsimd/xsimd.hpp>
+
 namespace bytedance::bolt::simd {
 
 // Return width of the widest store.
@@ -443,17 +456,12 @@ uint32_t crc32U64(uint32_t checksum, uint64_t value, const A& arch = {}) {
 template <typename T, typename A = xsimd::default_arch>
 xsimd::batch<T, A> iota(const A& = {});
 
-// Returns a batch with all elements set to value.  For batch<bool> we
-// use one bit to represent one element.
+// Returns a batch with all elements set to value. For bool, returns a byte
+// batch whose bits are all set or all clear.
 template <typename T, typename A = xsimd::default_arch>
-xsimd::batch<T, A> setAll(T value, const A& = {}) {
+auto setAll(T value, const A& = {}) {
   if constexpr (std::is_same_v<T, bool>) {
-#if defined(__aarch64__)
-    return xsimd::batch<T, A>(
-        xsimd::broadcast<unsigned char, A>(value ? -1 : 0));
-#else
-    return xsimd::batch<T, A>(xsimd::broadcast<int64_t, A>(value ? -1 : 0));
-#endif
+    return xsimd::broadcast<uint8_t, A>(value ? uint8_t(-1) : uint8_t(0));
   } else {
     return xsimd::broadcast<T, A>(value);
   }
