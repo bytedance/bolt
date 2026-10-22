@@ -256,4 +256,9 @@ uint64_t BmRowContainer::activePinnedBlockCapacityBytes(
   return segments_.activePinnedBlockCapacityBytes(partitions);
 }
 
+std::vector<ChunkInfo> BmRowContainer::chunkInfos(
+    folly::Range<const SegmentId*> segments) const {
+  return segments_.chunkInfos(segments);
+}
+
 } // namespace bytedance::bolt::exec::bm

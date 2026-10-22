@@ -152,6 +152,8 @@ class BmSegmentCollection {
   uint64_t activePinnedBlockCapacityBytes(
       folly::Range<const PartitionId*> partitions) const;
   uint64_t logicalUsedBytes(folly::Range<const SegmentId*> segments) const;
+  std::vector<ChunkInfo> chunkInfos(
+      folly::Range<const SegmentId*> segments) const;
   FOLLY_ALWAYS_INLINE uint32_t rowStride() const {
     return rowStride_;
   }

@@ -173,4 +173,33 @@ uint64_t BmSegmentCollection::activePinnedBlockCapacityBytes(
   return bytes;
 }
 
+std::vector<ChunkInfo> BmSegmentCollection::chunkInfos(
+    folly::Range<const SegmentId*> segments) const {
+  std::vector<ChunkInfo> result;
+  for (const auto segmentId : segments) {
+    const auto& segment = segmentData(segmentId);
+    for (const auto& chunkPtr : segment.chunks) {
+      const auto& chunk = *chunkPtr;
+      if (chunk.consumed) {
+        continue;
+      }
+      uint64_t heapUsedBytes = 0;
+      uint64_t capacityBytes = chunk.rowBlock.size;
+      for (const auto& block : chunk.heapBlocks) {
+        heapUsedBytes = checkedPlus<uint64_t>(
+            heapUsedBytes, block.used, "BM chunk heap used bytes");
+        capacityBytes = checkedPlus<uint64_t>(
+            capacityBytes, block.size, "BM chunk capacity bytes");
+      }
+      result.push_back(ChunkInfo{
+          .rows =
+              SegmentRowRange{
+                  segmentId, chunk.meta.firstRowNumber, chunk.meta.rowCount},
+          .heapUsedBytes = heapUsedBytes,
+          .capacityBytes = capacityBytes});
+    }
+  }
+  return result;
+}
+
 } // namespace bytedance::bolt::exec::bm
