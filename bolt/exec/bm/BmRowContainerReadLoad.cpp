@@ -18,6 +18,7 @@
 
 #include "bolt/common/base/BitUtil.h"
 #include "bolt/common/base/Exceptions.h"
+#include "bolt/common/memory/MemoryArbitrator.h"
 #include "bolt/exec/Driver.h"
 #include "bolt/exec/Task.h"
 
@@ -139,7 +140,10 @@ void BmRowContainer::ensureSegmentsLoaded(
 
   const auto bytes = unloadedBytes(segments);
   const bool reserved = bytes == 0 || allocationPool_->maybeReserve(bytes);
-  BOLT_CHECK(reserved, "Cannot load {} bytes into BM RowContainer", bytes);
+  if (!reserved) {
+    BOLT_MEM_POOL_CAP_EXCEEDED(
+        fmt::format("Cannot load {} bytes into BM RowContainer", bytes));
+  }
 
   try {
     blockLoader_.loadSegments(segments);
@@ -159,7 +163,10 @@ void BmRowContainer::ensureChunksLoaded(
   }
 
   const bool reserved = bytes == 0 || allocationPool_->maybeReserve(bytes);
-  BOLT_CHECK(reserved, "Cannot load {} bytes into BM RowContainer", bytes);
+  if (!reserved) {
+    BOLT_MEM_POOL_CAP_EXCEEDED(
+        fmt::format("Cannot load {} bytes into BM RowContainer", bytes));
+  }
 
   try {
     blockLoader_.loadChunks(chunks);
