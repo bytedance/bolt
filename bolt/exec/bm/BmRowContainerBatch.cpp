@@ -223,6 +223,24 @@ struct BatchHeapWriter {
   }
 };
 
+// Recursively checks structural type equality including Row field names at
+// every nesting depth. Type::operator== delegates to equivalent() for
+// ArrayType/MapType and RowType's children, which ignores nested Row names.
+bool sameColumnType(const Type& lhs, const Type& rhs) {
+  if (&lhs == &rhs) {
+    return true;
+  }
+  if (lhs != rhs || lhs.size() != rhs.size()) {
+    return false;
+  }
+  for (uint32_t i = 0; i < lhs.size(); ++i) {
+    if (!sameColumnType(*lhs.childAt(i), *rhs.childAt(i))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 } // namespace
 
 void BmRowContainer::appendBatch(
@@ -240,7 +258,13 @@ void BmRowContainer::appendBatch(
   }
 
   for (auto column = 0; column < inputRow->childrenSize(); ++column) {
-    BOLT_CHECK_EQ(inputRow->childAt(column)->type(), types_[column]);
+    const auto& child = inputRow->childAt(column);
+    BOLT_CHECK(
+        sameColumnType(*child->type(), *types_[column]),
+        "BM append column {} type mismatch: {} vs {}",
+        column,
+        child->type()->toString(),
+        types_[column]->toString());
   }
 
   if (rows != nullptr) {

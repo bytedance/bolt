@@ -304,6 +304,140 @@ TEST_F(BmRowContainerTest, AppendBatchStoresComplexEncodings) {
   test::assertEqualVectors(expectedConstant, constantResult);
 }
 
+TEST_F(BmRowContainerTest, AppendBatchAcceptsDistinctEqualArrayTypes) {
+  const auto firstType = ARRAY(VARCHAR());
+  const auto secondType = ARRAY(VARCHAR());
+  ASSERT_NE(firstType.get(), secondType.get());
+  ASSERT_TRUE(*firstType == *secondType);
+  const std::vector<std::vector<std::optional<std::string>>> firstData{
+      {"first", std::string(80, 'a')}, {}};
+  const std::vector<std::vector<std::optional<std::string>>> secondData{
+      {"second", std::nullopt}, {std::string(90, 'b')}};
+  auto first = makeNullableArrayVector<std::string>(firstData, firstType);
+  auto second = makeNullableArrayVector<std::string>(secondData, secondType);
+  ASSERT_NE(first->type().get(), second->type().get());
+  BmRowContainer container(
+      {firstType}, {false}, 0, bufferManager_, MemoryTag::kTesting, 128, 64);
+  std::vector<char*> rows;
+  container.appendBatch(makeRowVector({first}), kDefaultPartition, &rows);
+  container.appendBatch(makeRowVector({second}), kDefaultPartition, &rows);
+  ASSERT_EQ(4, rows.size());
+  auto actual = BaseVector::create(firstType, rows.size(), pool());
+  container.extractColumnResident(rows.data(), rows.size(), 0, actual);
+  auto expectedData = firstData;
+  expectedData.insert(expectedData.end(), secondData.begin(), secondData.end());
+  auto expected = makeNullableArrayVector<std::string>(expectedData, firstType);
+  test::assertEqualVectors(expected, actual);
+}
+
+TEST_F(BmRowContainerTest, AppendBatchAcceptsDistinctEqualRowTypes) {
+  auto first = makeRowVector({"value"}, {makeFlatVector<int64_t>({1, 2})});
+  auto second = makeRowVector({"value"}, {makeFlatVector<int64_t>({3, 4})});
+  ASSERT_NE(first->type().get(), second->type().get());
+  ASSERT_TRUE(*first->type() == *second->type());
+  BmRowContainer container(
+      {first->type()}, {false}, 0, bufferManager_, MemoryTag::kTesting);
+  std::vector<char*> rows;
+  container.appendBatch(makeRowVector({first}), kDefaultPartition, &rows);
+  container.appendBatch(makeRowVector({second}), kDefaultPartition, &rows);
+  ASSERT_EQ(4, rows.size());
+
+  auto actual = BaseVector::create(first->type(), rows.size(), pool());
+  container.extractColumnResident(rows.data(), rows.size(), 0, actual);
+  auto expected =
+      makeRowVector({"value"}, {makeFlatVector<int64_t>({1, 2, 3, 4})});
+  test::assertEqualVectors(expected, actual);
+}
+
+TEST_F(BmRowContainerTest, AppendBatchRejectsDifferentRowFieldNames) {
+  const auto expectedType = ROW({"expected"}, {BIGINT()});
+  auto nested = makeRowVector({"different"}, {makeFlatVector<int64_t>({1})});
+  ASSERT_TRUE(expectedType->equivalent(*nested->type()));
+  ASSERT_FALSE(*expectedType == *nested->type());
+  BmRowContainer container(
+      {expectedType}, {false}, 0, bufferManager_, MemoryTag::kTesting);
+  EXPECT_THROW(
+      container.appendBatch(makeRowVector({nested})), BoltRuntimeError);
+}
+
+TEST_F(BmRowContainerTest, AppendBatchAcceptsDistinctEqualNestedRowTypes) {
+  const auto makeNestedVectors = [&]() -> std::vector<VectorPtr> {
+    auto arrayRow =
+        makeRowVector({"expected"}, {makeFlatVector<int64_t>({1, 2})});
+    auto arrayVec = makeArrayVector({0}, arrayRow);
+
+    auto mapKeys = makeFlatVector<int64_t>({10});
+    auto mapValues =
+        makeRowVector({"expected"}, {makeFlatVector<int64_t>({20})});
+    auto mapVec = makeMapVector({0}, mapKeys, mapValues);
+
+    auto innerRow =
+        makeRowVector({"expected"}, {makeFlatVector<int64_t>({30})});
+    auto outerRow = makeRowVector({"outer"}, {innerRow});
+    return {arrayVec, mapVec, outerRow};
+  };
+
+  auto first = makeRowVector(makeNestedVectors());
+  auto second = makeRowVector(makeNestedVectors());
+  for (vector_size_t col = 0; col < first->childrenSize(); ++col) {
+    ASSERT_NE(
+        first->childAt(col)->type().get(), second->childAt(col)->type().get());
+  }
+
+  std::vector<TypePtr> types;
+  for (const auto& child : first->children()) {
+    types.push_back(child->type());
+  }
+  BmRowContainer container(
+      types,
+      std::vector<bool>(types.size(), false),
+      0,
+      bufferManager_,
+      MemoryTag::kTesting);
+  std::vector<char*> rows;
+  container.appendBatch(first, kDefaultPartition, &rows);
+  container.appendBatch(second, kDefaultPartition, &rows);
+  ASSERT_EQ(2, rows.size());
+
+  for (vector_size_t col = 0; col < types.size(); ++col) {
+    auto actual = BaseVector::create(types[col], rows.size(), pool());
+    container.extractColumnResident(rows.data(), rows.size(), col, actual);
+    EXPECT_EQ(rows.size(), actual->size());
+    test::assertEqualVectors(first->childAt(col), actual->slice(0, 1));
+    test::assertEqualVectors(second->childAt(col), actual->slice(1, 1));
+  }
+}
+
+TEST_F(BmRowContainerTest, AppendBatchRejectsDifferentNestedRowFieldNames) {
+  const auto checkRejected = [&](const TypePtr& expectedType,
+                                 const VectorPtr& actualVector) {
+    SCOPED_TRACE(fmt::format(
+        "{} vs {}",
+        expectedType->toString(),
+        actualVector->type()->toString()));
+    ASSERT_TRUE(*expectedType == *actualVector->type());
+    BmRowContainer container(
+        {expectedType}, {false}, 0, bufferManager_, MemoryTag::kTesting);
+    EXPECT_THROW(
+        container.appendBatch(makeRowVector({actualVector})), BoltRuntimeError);
+  };
+
+  auto badArray = makeArrayVector(
+      {0}, makeRowVector({"different"}, {makeFlatVector<int64_t>({1})}));
+  checkRejected(ARRAY(ROW({"expected"}, {BIGINT()})), badArray);
+
+  auto badMap = makeMapVector(
+      {0},
+      makeFlatVector<int64_t>({1}),
+      makeRowVector({"different"}, {makeFlatVector<int64_t>({2})}));
+  checkRejected(MAP(BIGINT(), ROW({"expected"}, {BIGINT()})), badMap);
+
+  auto badNestedRow = makeRowVector(
+      {"outer"},
+      {makeRowVector({"different"}, {makeFlatVector<int64_t>({3})})});
+  checkRejected(ROW({"outer"}, {ROW({"expected"}, {BIGINT()})}), badNestedRow);
+}
+
 TEST_F(BmRowContainerTest, AppendBatchStoresFixedAndVariableRows) {
   BmRowContainer container(
       {BIGINT(), VARCHAR()},
