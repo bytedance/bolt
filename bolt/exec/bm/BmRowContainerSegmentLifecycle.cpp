@@ -251,4 +251,9 @@ uint64_t BmRowContainer::logicalUsedBytes(
   return segments_.logicalUsedBytes(segments);
 }
 
+uint64_t BmRowContainer::activePinnedBlockCapacityBytes(
+    folly::Range<const PartitionId*> partitions) const {
+  return segments_.activePinnedBlockCapacityBytes(partitions);
+}
+
 } // namespace bytedance::bolt::exec::bm
