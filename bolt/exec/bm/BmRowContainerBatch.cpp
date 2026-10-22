@@ -279,12 +279,13 @@ void BmRowContainer::appendBatch(
       storeComplexColumnBatchRanges(decoded, ranges, plan);
       return;
     }
+    const bool mayHaveNulls = plan.nullable && decoded.mayHaveNulls();
     if (plan.stringKind) {
       storeStringColumnBatchRanges(decoded, ranges, plan);
       return;
     }
 
-    if (plan.nullable) {
+    if (mayHaveNulls) {
       BOLT_DYNAMIC_TYPE_DISPATCH_ALL(
           storeFixedColumnBatchRangesWithNullsTyped,
           plan.kind,
@@ -447,7 +448,7 @@ void BmRowContainer::storeFixedColumnBatchRangesNoNullsTyped(
     folly::Range<const BatchAppendRange*> ranges,
     const ColumnStorePlan& column) {
   BOLT_DCHECK(!column.stringKind);
-  BOLT_DCHECK(!column.nullable);
+  BOLT_DCHECK(!column.nullable || !decoded.mayHaveNulls());
   if constexpr (
       Kind == TypeKind::UNKNOWN || !TypeTraits<Kind>::isPrimitiveType ||
       !TypeTraits<Kind>::isFixedWidth) {
@@ -466,7 +467,7 @@ void BmRowContainer::storeFixedColumnBatchRangesNoNullsTyped(
       for (vector_size_t i = 0; i < range.rowCount; ++i) {
         BOLT_DCHECK(
             !decoded.isNullAt(source),
-            "Column {} is not nullable",
+            "Batch column {} must not contain nulls",
             column.type->toString());
         const auto value =
             values == nullptr ? decoded.valueAt<T>(source) : values[source];
