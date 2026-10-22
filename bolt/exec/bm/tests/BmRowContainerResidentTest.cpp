@@ -835,6 +835,267 @@ TEST_F(BmRowContainerDiskIoTest, NullableStringNullSurvivesSpillRead) {
   EXPECT_EQ("delta", flat->valueAt(2).str());
 }
 
+TEST_F(BmRowContainerTest, ResidentExtractTreatsNullptrAndMissingRowsAsNulls) {
+  const std::string longValue(
+      "resident-extract-non-inline-string-xxxxxxxxxxxxxxxxxxxxxxxx");
+  const std::string longNullableValue(
+      "resident-extract-nullable-string-yyyyyyyyyyyyyyyyyyyyyyyy");
+  const std::vector<std::optional<std::vector<std::optional<int64_t>>>>
+      arrayValues{
+          std::vector<std::optional<int64_t>>{1, 2},
+          std::vector<std::optional<int64_t>>{3},
+      };
+  auto arrays = makeNullableArrayVector<int64_t>(arrayValues);
+  const std::vector<std::optional<std::string>> nullableStringValues{
+      std::nullopt,
+      longNullableValue,
+  };
+  auto nullableStrings =
+      makeNullableFlatVector<std::string>(nullableStringValues);
+  const std::vector<std::optional<std::vector<std::optional<int64_t>>>>
+      nullableArrayValues{
+          std::nullopt,
+          std::vector<std::optional<int64_t>>{4, std::nullopt},
+      };
+  auto nullableArrays = makeNullableArrayVector<int64_t>(nullableArrayValues);
+  auto input = makeRowVector({
+      makeFlatVector<int64_t>({10, 20}),
+      makeFlatVector<std::string>({"alpha", longValue}),
+      makeNullableFlatVector<int32_t>({std::nullopt, 7}),
+      arrays,
+      nullableStrings,
+      nullableArrays,
+  });
+  BmRowContainer container(
+      {
+          BIGINT(),
+          VARCHAR(),
+          INTEGER(),
+          arrays->type(),
+          nullableStrings->type(),
+          nullableArrays->type(),
+      },
+      {false, false, true, false, true, true},
+      0,
+      bufferManager_,
+      MemoryTag::kTesting);
+  auto storedRows = storeAll(container, input);
+  ASSERT_EQ(2, storedRows.size());
+
+  const std::vector<const char*> directRows{
+      storedRows[0],
+      nullptr,
+      storedRows[1],
+  };
+
+  auto directBigints = BaseVector::create(BIGINT(), directRows.size(), pool());
+  container.extractColumnResident(
+      directRows.data(), directRows.size(), 0, directBigints, true);
+  test::assertEqualVectors(
+      makeNullableFlatVector<int64_t>({10, std::nullopt, 20}), directBigints);
+
+  auto directStrings = BaseVector::create(VARCHAR(), directRows.size(), pool());
+  container.extractColumnResident(
+      directRows.data(), directRows.size(), 1, directStrings, true);
+  test::assertEqualVectors(
+      makeNullableFlatVector<std::string>({"alpha", std::nullopt, longValue}),
+      directStrings);
+
+  auto directNullableIntegers =
+      BaseVector::create(INTEGER(), directRows.size(), pool());
+  container.extractColumnResident(
+      directRows.data(), directRows.size(), 2, directNullableIntegers, true);
+  test::assertEqualVectors(
+      makeNullableFlatVector<int32_t>({std::nullopt, std::nullopt, 7}),
+      directNullableIntegers);
+
+  auto directArrays =
+      BaseVector::create(arrays->type(), directRows.size(), pool());
+  container.extractColumnResident(
+      directRows.data(), directRows.size(), 3, directArrays, true);
+  test::assertEqualVectors(
+      makeNullableArrayVector<int64_t>(
+          std::vector<std::optional<std::vector<std::optional<int64_t>>>>{
+              std::vector<std::optional<int64_t>>{1, 2},
+              std::nullopt,
+              std::vector<std::optional<int64_t>>{3},
+          }),
+      directArrays);
+
+  auto directNullableStrings =
+      BaseVector::create(nullableStrings->type(), directRows.size(), pool());
+  container.extractColumnResident(
+      directRows.data(), directRows.size(), 4, directNullableStrings, true);
+  test::assertEqualVectors(
+      makeNullableFlatVector<std::string>(
+          {std::nullopt, std::nullopt, longNullableValue}),
+      directNullableStrings);
+
+  auto directNullableArrays =
+      BaseVector::create(nullableArrays->type(), directRows.size(), pool());
+  container.extractColumnResident(
+      directRows.data(), directRows.size(), 5, directNullableArrays, true);
+  test::assertEqualVectors(
+      makeNullableArrayVector<int64_t>(
+          std::vector<std::optional<std::vector<std::optional<int64_t>>>>{
+              std::nullopt,
+              std::nullopt,
+              std::vector<std::optional<int64_t>>{4, std::nullopt},
+          }),
+      directNullableArrays);
+
+  const std::vector<const char*> rowsForNumbers{
+      storedRows[0],
+      nullptr,
+      storedRows[1],
+  };
+  const std::vector<vector_size_t> rowNumbers{2, 1, -1, 0};
+  const auto rowNumberRange =
+      folly::Range<const vector_size_t*>(rowNumbers.data(), rowNumbers.size());
+  const vector_size_t resultOffset = 2;
+
+  // Seed prefix values and null bits so non-zero resultOffset coverage proves
+  // extraction only mutates the requested suffix.
+  auto rowNumberBigints =
+      makeNullableFlatVector<int64_t>({101, std::nullopt, 901, 902, 903, 904});
+  container.extractColumnResident(
+      rowsForNumbers.data(),
+      rowNumberRange,
+      0,
+      resultOffset,
+      rowNumberBigints,
+      true);
+  test::assertEqualVectors(
+      makeNullableFlatVector<int64_t>(
+          {101, std::nullopt, 20, std::nullopt, std::nullopt, 10}),
+      rowNumberBigints);
+
+  auto rowNumberStrings = makeNullableFlatVector<std::string>(
+      {"prefix-string",
+       std::nullopt,
+       "stale-0",
+       "stale-1",
+       "stale-2",
+       "stale-3"});
+  container.extractColumnResident(
+      rowsForNumbers.data(),
+      rowNumberRange,
+      1,
+      resultOffset,
+      rowNumberStrings,
+      true);
+  test::assertEqualVectors(
+      makeNullableFlatVector<std::string>(
+          {"prefix-string",
+           std::nullopt,
+           longValue,
+           std::nullopt,
+           std::nullopt,
+           "alpha"}),
+      rowNumberStrings);
+
+  auto rowNumberNullableIntegers =
+      makeNullableFlatVector<int32_t>({501, std::nullopt, 601, 602, 603, 604});
+  container.extractColumnResident(
+      rowsForNumbers.data(),
+      rowNumberRange,
+      2,
+      resultOffset,
+      rowNumberNullableIntegers,
+      true);
+  test::assertEqualVectors(
+      makeNullableFlatVector<int32_t>(
+          {501, std::nullopt, 7, std::nullopt, std::nullopt, std::nullopt}),
+      rowNumberNullableIntegers);
+
+  auto rowNumberArrays = makeNullableArrayVector<int64_t>(
+      std::vector<std::optional<std::vector<std::optional<int64_t>>>>{
+          std::vector<std::optional<int64_t>>{9},
+          std::nullopt,
+          std::vector<std::optional<int64_t>>{90},
+          std::vector<std::optional<int64_t>>{91},
+          std::vector<std::optional<int64_t>>{92},
+          std::vector<std::optional<int64_t>>{93},
+      });
+  container.extractColumnResident(
+      rowsForNumbers.data(),
+      rowNumberRange,
+      3,
+      resultOffset,
+      rowNumberArrays,
+      true);
+  test::assertEqualVectors(
+      makeNullableArrayVector<int64_t>(
+          std::vector<std::optional<std::vector<std::optional<int64_t>>>>{
+              std::vector<std::optional<int64_t>>{9},
+              std::nullopt,
+              std::vector<std::optional<int64_t>>{3},
+              std::nullopt,
+              std::nullopt,
+              std::vector<std::optional<int64_t>>{1, 2},
+          }),
+      rowNumberArrays);
+
+  auto rowNumberNullableStrings = makeNullableFlatVector<std::string>(
+      {"prefix-nullable", std::nullopt, "old-0", "old-1", "old-2", "old-3"});
+  container.extractColumnResident(
+      rowsForNumbers.data(),
+      rowNumberRange,
+      4,
+      resultOffset,
+      rowNumberNullableStrings,
+      true);
+  test::assertEqualVectors(
+      makeNullableFlatVector<std::string>(
+          {"prefix-nullable",
+           std::nullopt,
+           longNullableValue,
+           std::nullopt,
+           std::nullopt,
+           std::nullopt}),
+      rowNumberNullableStrings);
+
+  auto* rowNumberNullableStringFlat =
+      rowNumberNullableStrings->asFlatVector<StringView>();
+  ASSERT_NE(nullptr, rowNumberNullableStringFlat);
+  EXPECT_EQ("prefix-nullable", rowNumberNullableStringFlat->valueAt(0).str());
+  EXPECT_TRUE(rowNumberNullableStringFlat->isNullAt(1));
+  EXPECT_EQ(
+      longNullableValue,
+      rowNumberNullableStringFlat->valueAt(resultOffset).str());
+  EXPECT_TRUE(rowNumberNullableStringFlat->isNullAt(resultOffset + 1));
+  EXPECT_TRUE(rowNumberNullableStringFlat->isNullAt(resultOffset + 2));
+  EXPECT_TRUE(rowNumberNullableStringFlat->isNullAt(resultOffset + 3));
+
+  auto rowNumberNullableArrays = makeNullableArrayVector<int64_t>(
+      std::vector<std::optional<std::vector<std::optional<int64_t>>>>{
+          std::vector<std::optional<int64_t>>{8},
+          std::nullopt,
+          std::vector<std::optional<int64_t>>{80},
+          std::vector<std::optional<int64_t>>{81},
+          std::vector<std::optional<int64_t>>{82},
+          std::vector<std::optional<int64_t>>{83},
+      });
+  container.extractColumnResident(
+      rowsForNumbers.data(),
+      rowNumberRange,
+      5,
+      resultOffset,
+      rowNumberNullableArrays,
+      true);
+  test::assertEqualVectors(
+      makeNullableArrayVector<int64_t>(
+          std::vector<std::optional<std::vector<std::optional<int64_t>>>>{
+              std::vector<std::optional<int64_t>>{8},
+              std::nullopt,
+              std::vector<std::optional<int64_t>>{4, std::nullopt},
+              std::nullopt,
+              std::nullopt,
+              std::nullopt,
+          }),
+      rowNumberNullableArrays);
+}
+
 TEST_F(BmRowContainerTest, RejectsTooManyKeyColumns) {
   EXPECT_THROW(
       BmRowContainer(
