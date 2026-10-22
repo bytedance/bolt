@@ -40,6 +40,7 @@ BmRowContainer::BmRowContainer(
     std::shared_ptr<memory::MemoryPool> allocationPool,
     uint64_t chunkHeapTargetBytes)
     : types_(std::move(types)),
+      numKeyColumns_(numKeyColumns),
       layout_(types_, nullable, numKeyColumns, rowBlockSize),
       bufferManager_(std::move(bufferManager)),
       allocationPool_(

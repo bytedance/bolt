@@ -113,6 +113,18 @@ class BmRowContainer {
     return layout_.isNull(row, column);
   }
 
+  FOLLY_ALWAYS_INLINE int32_t numColumns() const {
+    return static_cast<int32_t>(types_.size());
+  }
+
+  FOLLY_ALWAYS_INLINE int32_t numKeyColumns() const {
+    return static_cast<int32_t>(numKeyColumns_);
+  }
+
+  FOLLY_ALWAYS_INLINE const BmRowLayout& layout() const {
+    return layout_;
+  }
+
   void extractColumnResident(
       const char* const* rows,
       int32_t numRows,
@@ -347,6 +359,7 @@ class BmRowContainer {
   }
 
   std::vector<TypePtr> types_;
+  uint32_t numKeyColumns_{0};
   BmRowLayout layout_;
   std::shared_ptr<memory::bm::BufferManager> bufferManager_;
   std::shared_ptr<memory::MemoryPool> allocationPool_;
