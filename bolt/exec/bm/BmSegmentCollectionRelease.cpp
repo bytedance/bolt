@@ -16,6 +16,8 @@
 
 #include "bolt/exec/bm/BmSegmentCollection.h"
 
+#include "bolt/common/base/CheckedArithmetic.h"
+
 namespace bytedance::bolt::exec::bm {
 
 void BmSegmentCollection::releaseChunkBlocks(ChunkData& chunk) {
@@ -114,6 +116,27 @@ BmSegmentCollection::activeSegmentLiveChunksAndBytes(
     totalBytes += chunk.rowBlock.size + chunk.heapAllocatedBytes;
   }
   return {liveChunks, totalBytes};
+}
+
+uint64_t BmSegmentCollection::logicalUsedBytes(
+    folly::Range<const SegmentId*> segments) const {
+  uint64_t bytes = 0;
+  for (const auto segmentId : segments) {
+    const auto& segment = segmentData(segmentId);
+    for (const auto& chunkPtr : segment.chunks) {
+      const auto& chunk = *chunkPtr;
+      if (chunk.consumed) {
+        continue;
+      }
+      bytes = checkedPlus<uint64_t>(
+          bytes, chunk.rowBlock.used, "BM segment row logical used bytes");
+      for (const auto& block : chunk.heapBlocks) {
+        bytes = checkedPlus<uint64_t>(
+            bytes, block.used, "BM segment heap logical used bytes");
+      }
+    }
+  }
+  return bytes;
 }
 
 } // namespace bytedance::bolt::exec::bm

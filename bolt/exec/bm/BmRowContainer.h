@@ -209,6 +209,7 @@ class BmRowContainer {
   SegmentId activeSegmentId(PartitionId partition = kDefaultPartition) const;
   RowNumber activeSegmentNextRowNumber(
       PartitionId partition = kDefaultPartition) const;
+  uint64_t logicalUsedBytes(folly::Range<const SegmentId*> segments) const;
   uint32_t rowSize() const;
 
   // Returns the estimated stored row width of the chunk containing rowNumber

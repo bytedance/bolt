@@ -246,4 +246,9 @@ std::optional<uint64_t> BmRowContainer::estimateChunkRowSize(
       (heapBytes + chunk.meta.rowCount - 1) / chunk.meta.rowCount;
 }
 
+uint64_t BmRowContainer::logicalUsedBytes(
+    folly::Range<const SegmentId*> segments) const {
+  return segments_.logicalUsedBytes(segments);
+}
+
 } // namespace bytedance::bolt::exec::bm
