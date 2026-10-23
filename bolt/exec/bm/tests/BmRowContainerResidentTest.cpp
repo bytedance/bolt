@@ -557,6 +557,207 @@ TEST_F(BmRowContainerTest, RowLayoutMatchesOldRowContainerPacking) {
   EXPECT_EQ(13, layout.rowSize());
 }
 
+TEST_F(BmRowContainerTest, RowLayoutConditionallyAddsJoinMetadata) {
+  BmRowLayout baseLayout({BIGINT(), INTEGER()}, {true, false}, 0, 4 << 20);
+  BmRowLayout duplicateLayout(
+      {BIGINT(), INTEGER()},
+      {true, false},
+      0,
+      4 << 20,
+      {.nextRowPointer = true});
+  BmRowLayout probedLayout(
+      {BIGINT(), INTEGER()}, {true, false}, 0, 4 << 20, {.probedFlag = true});
+  BmRowLayout fullLayout(
+      {BIGINT(), INTEGER()},
+      {true, false},
+      0,
+      4 << 20,
+      {.nextRowPointer = true, .probedFlag = true});
+  const auto alignedBaseSize = static_cast<uint32_t>(
+      ((baseLayout.rowSize() + alignof(char*) - 1) / alignof(char*)) *
+      alignof(char*));
+
+  EXPECT_FALSE(baseLayout.hasNextRowPointer());
+  EXPECT_FALSE(baseLayout.hasProbedFlag());
+  EXPECT_EQ(13, baseLayout.rowSize());
+
+  EXPECT_TRUE(duplicateLayout.hasNextRowPointer());
+  EXPECT_FALSE(duplicateLayout.hasProbedFlag());
+  EXPECT_EQ(alignedBaseSize, duplicateLayout.nextRowPointerOffset());
+  EXPECT_EQ(alignedBaseSize + sizeof(char*), duplicateLayout.rowSize());
+
+  EXPECT_FALSE(probedLayout.hasNextRowPointer());
+  EXPECT_TRUE(probedLayout.hasProbedFlag());
+  EXPECT_EQ(baseLayout.rowSize(), probedLayout.rowSize());
+  EXPECT_EQ(baseLayout.column(0).nullByte, probedLayout.column(0).nullByte);
+  EXPECT_EQ(baseLayout.column(0).nullMask, probedLayout.column(0).nullMask);
+  EXPECT_EQ(0, probedLayout.probedFlagByteOffset());
+  EXPECT_EQ(0x2, probedLayout.probedFlagMask());
+
+  EXPECT_TRUE(fullLayout.hasNextRowPointer());
+  EXPECT_TRUE(fullLayout.hasProbedFlag());
+  EXPECT_EQ(
+      duplicateLayout.nextRowPointerOffset(),
+      fullLayout.nextRowPointerOffset());
+  EXPECT_EQ(duplicateLayout.rowSize(), fullLayout.rowSize());
+  EXPECT_EQ(
+      probedLayout.probedFlagByteOffset(), fullLayout.probedFlagByteOffset());
+  EXPECT_EQ(probedLayout.probedFlagMask(), fullLayout.probedFlagMask());
+}
+
+TEST_F(BmRowContainerTest, RowLayoutProbedFlagCanGrowNullBitmapBeforeColumns) {
+  BmRowLayout baseLayout(
+      {
+          TINYINT(),
+          TINYINT(),
+          TINYINT(),
+          TINYINT(),
+          TINYINT(),
+          TINYINT(),
+          TINYINT(),
+          TINYINT(),
+      },
+      {true, true, true, true, true, true, true, true},
+      0,
+      4 << 20);
+  BmRowLayout probedLayout(
+      {
+          TINYINT(),
+          TINYINT(),
+          TINYINT(),
+          TINYINT(),
+          TINYINT(),
+          TINYINT(),
+          TINYINT(),
+          TINYINT(),
+      },
+      {true, true, true, true, true, true, true, true},
+      0,
+      4 << 20,
+      {.probedFlag = true});
+
+  EXPECT_EQ(9, baseLayout.rowSize());
+  EXPECT_EQ(10, probedLayout.rowSize());
+  EXPECT_EQ(1, baseLayout.column(0).offset);
+  EXPECT_EQ(2, probedLayout.column(0).offset);
+  EXPECT_EQ(baseLayout.column(0).nullByte, probedLayout.column(0).nullByte);
+  EXPECT_EQ(baseLayout.column(0).nullMask, probedLayout.column(0).nullMask);
+  EXPECT_EQ(baseLayout.column(7).nullByte, probedLayout.column(7).nullByte);
+  EXPECT_EQ(baseLayout.column(7).nullMask, probedLayout.column(7).nullMask);
+  EXPECT_EQ(1, probedLayout.probedFlagByteOffset());
+  EXPECT_EQ(0x1, probedLayout.probedFlagMask());
+}
+
+TEST_F(
+    BmRowContainerTest,
+    RowLayoutProbedFlagCreatesSharedBitmapWithoutNullableColumns) {
+  BmRowLayout baseLayout({BIGINT(), INTEGER()}, {false, false}, 0, 4 << 20);
+  BmRowLayout probedLayout(
+      {BIGINT(), INTEGER()}, {false, false}, 0, 4 << 20, {.probedFlag = true});
+
+  EXPECT_EQ(12, baseLayout.rowSize());
+  EXPECT_EQ(13, probedLayout.rowSize());
+  EXPECT_EQ(0, baseLayout.column(0).offset);
+  EXPECT_EQ(1, probedLayout.column(0).offset);
+  EXPECT_EQ(8, baseLayout.column(1).offset);
+  EXPECT_EQ(9, probedLayout.column(1).offset);
+  EXPECT_EQ(0, probedLayout.probedFlagByteOffset());
+  EXPECT_EQ(0x1, probedLayout.probedFlagMask());
+
+  std::vector<char> row(probedLayout.rowSize(), static_cast<char>(0x7f));
+  probedLayout.initializeNulls(row.data());
+  EXPECT_EQ(0, row[0]);
+  for (size_t i = 1; i < row.size(); ++i) {
+    EXPECT_EQ(static_cast<char>(0x7f), row[i]);
+  }
+}
+
+TEST_F(
+    BmRowContainerTest,
+    RowLayoutMetadataCombinationsPreserveValuesAndGuards) {
+  for (uint32_t nullableCount : {0, 1, 7, 8, 9, 16}) {
+    std::vector<TypePtr> types(nullableCount + 1, TINYINT());
+    std::vector<bool> nullable(nullableCount + 1, true);
+    types.back() = INTEGER();
+    nullable.back() = false;
+    for (uint32_t flags = 0; flags < 8; ++flags) {
+      SCOPED_TRACE(
+          ::testing::Message()
+          << "nullable=" << nullableCount << " flags=" << flags);
+      const bool next = (flags & 1) != 0;
+      const bool probed = (flags & 2) != 0;
+      const bool cached = (flags & 4) != 0;
+      BmRowLayout layout(types, nullable, 0, 4096, {next, probed, cached});
+      EXPECT_EQ(next, layout.hasNextRowPointer());
+      EXPECT_EQ(probed, layout.hasProbedFlag());
+      EXPECT_EQ(cached, layout.hasCachedHash());
+      const uint32_t nullBytes = (nullableCount + probed + 7) / 8;
+      const auto payloadEnd =
+          layout.column(nullableCount).offset + sizeof(int32_t);
+      if (next) {
+        EXPECT_EQ(0, layout.nextRowPointerOffset() % alignof(char*));
+        EXPECT_GE(layout.nextRowPointerOffset(), payloadEnd);
+      }
+      if (cached) {
+        EXPECT_EQ(0, layout.cachedHashOffset() % alignof(uint64_t));
+        EXPECT_GE(layout.cachedHashOffset(), payloadEnd);
+        if (next) {
+          EXPECT_GE(
+              layout.cachedHashOffset(),
+              layout.nextRowPointerOffset() + sizeof(char*));
+        }
+      }
+      if (probed) {
+        EXPECT_EQ(nullableCount / 8, layout.probedFlagByteOffset());
+        EXPECT_EQ(1u << (nullableCount % 8), layout.probedFlagMask());
+      }
+      constexpr uint32_t guard = 13;
+      constexpr char marker = 0x5a;
+      for (bool batch : {false, true}) {
+        const uint32_t count = batch ? 3 : 1;
+        const auto stride = layout.rowSize() + 5;
+        std::vector<char> bytes(guard * 2 + count * stride, marker);
+        auto* first = bytes.data() + guard;
+        if (batch) {
+          layout.initializeNullsRange(first, count, stride);
+        } else {
+          layout.initializeNulls(first);
+        }
+        for (uint32_t row = 0; row < count; ++row) {
+          for (uint32_t byte = 0; byte < stride; ++byte) {
+            const bool clear = byte < nullBytes ||
+                ((next || cached) && byte >= payloadEnd &&
+                 byte < layout.rowSize());
+            EXPECT_EQ(clear ? 0 : marker, first[row * stride + byte]);
+          }
+        }
+        for (uint32_t i = 0; i < guard; ++i) {
+          EXPECT_EQ(marker, bytes[i]);
+          EXPECT_EQ(marker, bytes[bytes.size() - 1 - i]);
+        }
+      }
+      auto descriptor = layout.makeBlockDescriptor(3);
+      EXPECT_NO_THROW(memory::bm::ValidateBlockDescriptor(
+          *descriptor, layout.rowSize() * 3));
+      const auto& schema =
+          std::get<memory::bm::FixedRowBlockSchema>(descriptor->schema);
+      const auto fields = memory::bm::NormalizeFixedRowFields(schema);
+      uint32_t end = 0;
+      for (const auto& field : fields) {
+        EXPECT_EQ(end, field.offset);
+        end += field.width;
+      }
+      EXPECT_EQ(layout.rowSize(), end);
+      if (next || cached) {
+        EXPECT_EQ(memory::bm::BlockFieldKind::kOpaque, fields.back().kind);
+        EXPECT_LE(
+            fields.back().offset,
+            next ? layout.nextRowPointerOffset() : layout.cachedHashOffset());
+      }
+    }
+  }
+}
+
 TEST_F(BmRowContainerTest, RowLayoutBuildsTypedFixedRowBlockDescriptor) {
   BmRowLayout layout(
       {BOOLEAN(),
@@ -596,7 +797,38 @@ TEST_F(BmRowContainerTest, RowLayoutBuildsTypedFixedRowBlockDescriptor) {
   EXPECT_EQ(memory::bm::BlockFieldKind::kOpaque, schema.fields[9].kind);
 }
 
-TEST_F(BmRowContainerTest, RowLayoutInitializesOnlyNulls) {
+TEST_F(BmRowContainerTest, RowLayoutBuildsJoinMetadataBlockDescriptor) {
+  BmRowLayout layout(
+      {BIGINT(), INTEGER()},
+      {true, false},
+      0,
+      4 << 20,
+      {.nextRowPointer = true, .probedFlag = true});
+
+  auto descriptor = layout.makeBlockDescriptor(3);
+
+  ASSERT_NE(nullptr, descriptor);
+  const auto& schema =
+      std::get<memory::bm::FixedRowBlockSchema>(descriptor->schema);
+  EXPECT_EQ(layout.rowSize(), schema.rowStride);
+  ASSERT_EQ(4, schema.fields.size());
+  EXPECT_EQ(memory::bm::BlockFieldKind::kOpaque, schema.fields[0].kind);
+  EXPECT_EQ(0, schema.fields[0].offset);
+  EXPECT_EQ(1, schema.fields[0].width);
+  EXPECT_EQ(memory::bm::BlockFieldKind::kSignedInteger, schema.fields[1].kind);
+  EXPECT_EQ(memory::bm::BlockFieldKind::kSignedInteger, schema.fields[2].kind);
+  EXPECT_EQ(memory::bm::BlockFieldKind::kOpaque, schema.fields[3].kind);
+  EXPECT_EQ(layout.nextRowPointerOffset(), schema.fields[3].offset);
+  EXPECT_EQ(sizeof(char*), schema.fields[3].width);
+
+  const auto normalized = memory::bm::NormalizeFixedRowFields(schema);
+  ASSERT_EQ(4, normalized.size());
+  EXPECT_EQ(memory::bm::BlockFieldKind::kOpaque, normalized[3].kind);
+  EXPECT_EQ(13, normalized[3].offset);
+  EXPECT_EQ(layout.rowSize() - 13, normalized[3].width);
+}
+
+TEST_F(BmRowContainerTest, RowLayoutInitializesNullBitmapAndJoinTailOnly) {
   {
     BmRowLayout layout({BIGINT(), INTEGER()}, {false, false}, 0, 4 << 20);
     std::vector<char> row(layout.rowSize(), static_cast<char>(0x7f));
@@ -624,6 +856,34 @@ TEST_F(BmRowContainerTest, RowLayoutInitializesOnlyNulls) {
          i < layout.column(1).offset + layout.column(1).width;
          ++i) {
       EXPECT_EQ(static_cast<char>(0x7f), row[i]);
+    }
+  }
+
+  {
+    BmRowLayout baseLayout({BIGINT(), INTEGER()}, {true, false}, 0, 4 << 20);
+    BmRowLayout layout(
+        {BIGINT(), INTEGER()},
+        {true, false},
+        0,
+        4 << 20,
+        {.nextRowPointer = true, .probedFlag = true});
+    std::vector<char> row(layout.rowSize(), static_cast<char>(0x7f));
+
+    layout.initializeNulls(row.data());
+
+    EXPECT_EQ(0, row[0]);
+    for (uint32_t i = layout.column(0).offset;
+         i < layout.column(0).offset + layout.column(0).width;
+         ++i) {
+      EXPECT_EQ(static_cast<char>(0x7f), row[i]);
+    }
+    for (uint32_t i = layout.column(1).offset;
+         i < layout.column(1).offset + layout.column(1).width;
+         ++i) {
+      EXPECT_EQ(static_cast<char>(0x7f), row[i]);
+    }
+    for (uint32_t i = baseLayout.rowSize(); i < layout.rowSize(); ++i) {
+      EXPECT_EQ(0, row[i]);
     }
   }
 }

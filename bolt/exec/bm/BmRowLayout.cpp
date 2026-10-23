@@ -66,7 +66,8 @@ BmRowLayout::BmRowLayout(
     const std::vector<TypePtr>& types,
     const std::vector<bool>& nullable,
     uint32_t numKeyColumns,
-    uint32_t rowBlockSize) {
+    uint32_t rowBlockSize,
+    BmJoinMetadataOptions joinMetadata) {
   BOLT_CHECK_EQ(types.size(), nullable.size());
   BOLT_CHECK_LE(numKeyColumns, types.size());
   uint32_t nullBits = 0;
@@ -74,6 +75,9 @@ BmRowLayout::BmRowLayout(
     if (isNullable) {
       ++nullBits;
     }
+  }
+  if (joinMetadata.probedFlag) {
+    ++nullBits;
   }
   nullBytes_ = bits::nbytes(nullBits);
   fixedRowSize_ = nullBytes_;
@@ -130,19 +134,44 @@ BmRowLayout::BmRowLayout(
     }
     fixedRowSize_ += width;
   }
+  if (joinMetadata.probedFlag) {
+    joinMetadata_.probedFlagBitOffset = nullOffset;
+  }
+  if (joinMetadata.nextRowPointer || joinMetadata.cachedHash) {
+    joinMetadata_.tailInitOffset = fixedRowSize_;
+  }
+  if (joinMetadata.nextRowPointer) {
+    fixedRowSize_ = bits::roundUp(fixedRowSize_, alignof(char*));
+    joinMetadata_.nextRowPointerOffset = fixedRowSize_;
+    fixedRowSize_ += sizeof(char*);
+  }
+  if (joinMetadata.cachedHash) {
+    fixedRowSize_ = bits::roundUp(fixedRowSize_, alignof(uint64_t));
+    joinMetadata_.cachedHashOffset = fixedRowSize_;
+    fixedRowSize_ += sizeof(uint64_t);
+  }
   BOLT_CHECK_LE(fixedRowSize_, rowBlockSize);
 }
 
 std::shared_ptr<const memory::bm::BlockDescriptor>
 BmRowLayout::makeBlockDescriptor(uint32_t elementCount) const {
+  const auto metadataOffset = joinMetadata_.metadataOffset();
+  const auto hasMetadata = metadataOffset != JoinMetadataLayout::kAbsentOffset;
   std::vector<memory::bm::BlockFieldSchema> fields;
-  fields.reserve(columns_.size() + (nullBytes_ == 0 ? 0 : 1));
+  fields.reserve(
+      columns_.size() + (nullBytes_ == 0 ? 0 : 1) + (hasMetadata ? 1 : 0));
   if (nullBytes_ != 0) {
     fields.push_back({memory::bm::BlockFieldKind::kOpaque, 0, nullBytes_});
   }
   for (const auto& column : columns_) {
     fields.push_back(
         {blockFieldKind(column.type->kind()), column.offset, column.width});
+  }
+  if (hasMetadata) {
+    fields.push_back(
+        {memory::bm::BlockFieldKind::kOpaque,
+         metadataOffset,
+         fixedRowSize_ - metadataOffset});
   }
   return std::make_shared<const memory::bm::BlockDescriptor>(
       memory::bm::BlockDescriptor{
