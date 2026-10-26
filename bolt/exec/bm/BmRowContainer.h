@@ -75,7 +75,8 @@ class BmRowContainer {
   void appendBatch(
       const RowVectorPtr& input,
       PartitionId partition = kDefaultPartition,
-      std::vector<char*>* rows = nullptr);
+      std::vector<char*>* rows = nullptr,
+      folly::Range<const uint64_t*> fullHashes = {});
 
   FOLLY_ALWAYS_INLINE void store(
       RowWriteContext& context,
@@ -322,6 +323,9 @@ class BmRowContainer {
       const DecodedVector& decoded,
       folly::Range<const BatchAppendRange*> ranges,
       const ColumnStorePlan& column);
+  void storeCachedHashesBatchRanges(
+      folly::Range<const BatchAppendRange*> ranges,
+      folly::Range<const uint64_t*> fullHashes);
   template <TypeKind Kind>
   void extractColumnTyped(
       const char* const* rows,

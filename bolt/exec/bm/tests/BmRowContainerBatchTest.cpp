@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstring>
 #include <iterator>
 #include <limits>
 #include <optional>
@@ -656,9 +657,21 @@ TEST_F(BmRowContainerDiskIoTest, AppendBatchOwnsStringsAfterInputRelease) {
     }
     auto input = makeRowVector({values});
     BmRowContainer container(
-        {type}, {false}, 0, bufferManager_, MemoryTag::kTesting, 128, 64);
+        {type},
+        {false},
+        0,
+        bufferManager_,
+        MemoryTag::kTesting,
+        128,
+        64,
+        nullptr,
+        0,
+        false,
+        false,
+        true);
+    const std::array<uint64_t, 3> hashes{101, 202, 303};
     std::vector<char*> rows;
-    container.appendBatch(input, kDefaultPartition, &rows);
+    container.appendBatch(input, kDefaultPartition, &rows, hashes);
 
     // Overwrite the borrowed source bytes before releasing all input vectors.
     // An accidentally retained input StringView would observe the new bytes.
@@ -674,6 +687,14 @@ TEST_F(BmRowContainerDiskIoTest, AppendBatchOwnsStringsAfterInputRelease) {
       container.extractColumnResident(
           storedRows.data(), storedRows.size(), 0, actual);
       test::assertEqualVectors(expected, actual);
+      for (size_t row = 0; row < storedRows.size(); ++row) {
+        uint64_t actualHash = 0;
+        std::memcpy(
+            &actualHash,
+            storedRows[row] + container.layout().cachedHashOffset(),
+            sizeof(actualHash));
+        EXPECT_EQ(hashes[row], actualHash);
+      }
     };
     check(rows);
 
@@ -2054,7 +2075,40 @@ TEST_F(BmRowContainerDiskIoTest, SpeculativeSpillExcludesUncommittedTail) {
   test::assertEqualVectors(arrays, result);
 }
 
-TEST_F(BmRowContainerTest, NullableBatchEncodingsPreserveSharedNulls) {
+TEST_F(BmRowContainerTest, CachedHashStoresExactValues) {
+  BmRowContainer container(
+      {BIGINT(), VARCHAR()},
+      {false, false},
+      1,
+      bufferManager_,
+      MemoryTag::kTesting,
+      128,
+      64,
+      nullptr,
+      0,
+      false,
+      false,
+      true);
+  auto input = makeRowVector({
+      makeFlatVector<int64_t>({1, 2, 3}),
+      makeFlatVector<std::string>({"alpha", "bravo", "charlie"}),
+  });
+  const std::array<uint64_t, 3> hashes{
+      0x1111222233334444ULL, 0x5555666677778888ULL, 0x9999aaaabbbbccccULL};
+
+  std::vector<char*> rows;
+  container.appendBatch(input, kDefaultPartition, &rows, hashes);
+
+  ASSERT_EQ(3, rows.size());
+  const auto offset = container.layout().cachedHashOffset();
+  for (auto i = 0; i < rows.size(); ++i) {
+    uint64_t actual = 0;
+    std::memcpy(&actual, rows[i] + offset, sizeof(actual));
+    EXPECT_EQ(hashes[i], actual);
+  }
+}
+
+TEST_F(BmRowContainerTest, NullableBatchEncodingsPreserveSharedNullsAndHashes) {
   constexpr vector_size_t kRows = 19;
   for (int32_t encoding = 0; encoding < 3; ++encoding) {
     SCOPED_TRACE(encoding);
@@ -2067,7 +2121,12 @@ TEST_F(BmRowContainerTest, NullableBatchEncodingsPreserveSharedNulls) {
         bufferManager_,
         MemoryTag::kTesting,
         256,
-        128);
+        128,
+        nullptr,
+        0,
+        true,
+        true,
+        true);
     std::vector<char*> rows;
     // Switch from no nulls to mixed nulls and back without changing layout.
     for (int32_t batch = 0; batch < 3; ++batch) {
@@ -2103,8 +2162,12 @@ TEST_F(BmRowContainerTest, NullableBatchEncodingsPreserveSharedNulls) {
         }
       }
       auto input = makeRowVector(columns);
+      std::vector<uint64_t> hashes(kRows);
+      for (vector_size_t row = 0; row < kRows; ++row) {
+        hashes[row] = 0xfedc000000000000ULL + batch * kRows + row;
+      }
       const auto begin = rows.size();
-      container.appendBatch(input, kDefaultPartition, &rows);
+      container.appendBatch(input, kDefaultPartition, &rows, hashes);
       ASSERT_EQ(begin + kRows, rows.size());
       for (auto column = 0; column < types.size(); ++column) {
         auto result = BaseVector::create(types[column], kRows, pool());
@@ -2112,8 +2175,161 @@ TEST_F(BmRowContainerTest, NullableBatchEncodingsPreserveSharedNulls) {
             rows.data() + begin, kRows, column, result, true);
         test::assertEqualVectors(columns[column], result);
       }
+      for (vector_size_t row = 0; row < kRows; ++row) {
+        uint64_t actual = 0;
+        std::memcpy(
+            &actual,
+            rows[begin + row] + container.layout().cachedHashOffset(),
+            sizeof(actual));
+        EXPECT_EQ(hashes[row], actual);
+      }
     }
   }
+}
+
+TEST_F(BmRowContainerTest, CachedHashGuardRejectsMismatchAndNonCachedInput) {
+  auto input = makeRowVector({
+      makeFlatVector<int64_t>({1, 2, 3}),
+  });
+  BmRowContainer cached(
+      {BIGINT()},
+      {false},
+      1,
+      bufferManager_,
+      MemoryTag::kTesting,
+      128,
+      64,
+      nullptr,
+      0,
+      false,
+      false,
+      true);
+  const std::array<uint64_t, 2> tooFew{11, 22};
+  EXPECT_THROW(
+      cached.appendBatch(input, kDefaultPartition, nullptr, tooFew),
+      BoltRuntimeError);
+  const std::array<uint64_t, 4> tooMany{11, 22, 33, 44};
+  EXPECT_THROW(
+      cached.appendBatch(input, kDefaultPartition, nullptr, tooMany),
+      BoltRuntimeError);
+  auto empty = std::static_pointer_cast<RowVector>(input->slice(0, 0));
+  EXPECT_NO_THROW(cached.appendBatch(empty, kDefaultPartition, nullptr, {}));
+  EXPECT_THROW(
+      cached.appendBatch(empty, kDefaultPartition, nullptr, tooFew),
+      BoltRuntimeError);
+
+  BmRowContainer nonCached(
+      {BIGINT()}, {false}, 1, bufferManager_, MemoryTag::kTesting, 128, 64);
+  const std::array<uint64_t, 3> hashes{11, 22, 33};
+  EXPECT_THROW(
+      nonCached.appendBatch(input, kDefaultPartition, nullptr, hashes),
+      BoltRuntimeError);
+  EXPECT_THROW(
+      nonCached.appendBatch(empty, kDefaultPartition, nullptr, tooFew),
+      BoltRuntimeError);
+}
+
+TEST_F(BmRowContainerDiskIoTest, CachedHashReadbackSurvivesStringRebase) {
+  BmRowContainer container(
+      {BIGINT(), VARCHAR()},
+      {false, false},
+      1,
+      bufferManager_,
+      MemoryTag::kTesting,
+      128,
+      64,
+      nullptr,
+      0,
+      false,
+      false,
+      true);
+  auto input = makeRowVector({
+      makeFlatVector<int64_t>({1, 2, 3, 4}),
+      makeFlatVector<std::string>(
+          {std::string(40, 'a'),
+           std::string(41, 'b'),
+           std::string(42, 'c'),
+           std::string(43, 'd')}),
+  });
+  const std::array<uint64_t, 4> hashes{101, 202, 303, 404};
+  container.appendBatch(input, kDefaultPartition, nullptr, hashes);
+  auto segment = container.spillActiveSegment();
+  auto window = container.beginReadOnlyWindowReadSegments({&segment, 1});
+  auto rowIds = window.listRowIds();
+  auto rows = window.loadRowsScoped({rowIds.data(), rowIds.size()});
+  ASSERT_EQ(hashes.size(), rows.size());
+  rows.reset();
+  EXPECT_GT(window.evictLoadedChunks(), 0);
+
+  rows = window.loadRowsScoped({rowIds.data(), rowIds.size()});
+  const auto offset = container.layout().cachedHashOffset();
+  for (auto i = 0; i < rows.size(); ++i) {
+    uint64_t actual = 0;
+    std::memcpy(&actual, rows.data()[i] + offset, sizeof(actual));
+    EXPECT_EQ(hashes[i], actual);
+  }
+}
+
+TEST_F(
+    BmRowContainerDiskIoTest,
+    CachedHashWithHeapTargetSealsAndPreservesHashes) {
+  constexpr vector_size_t kRows = 96;
+  constexpr uint32_t kHeapBlockSize = 512;
+  constexpr uint64_t kChunkHeapTarget = 1024;
+  BmRowContainer container(
+      {BIGINT(), VARCHAR()},
+      {true, true},
+      1,
+      bufferManager_,
+      MemoryTag::kTesting,
+      16384,
+      kHeapBlockSize,
+      nullptr,
+      kChunkHeapTarget,
+      false,
+      false,
+      true);
+  // Nullable columns with null-free input exercise the null-free fixed/string
+  // fast paths together with piecewise heap-target sealing and cached hashes.
+  auto ids = makeFlatVector<int64_t>(kRows, [](auto row) { return 500 + row; });
+  auto strings = makeFlatVector<std::string>(kRows, [](auto row) {
+    return std::string(40 + (row % 7), static_cast<char>('a' + (row % 26)));
+  });
+  auto input = makeRowVector({ids, strings});
+  std::vector<uint64_t> hashes(kRows);
+  for (vector_size_t row = 0; row < kRows; ++row) {
+    hashes[row] = 0xabcdef0000000000ULL + row * 131;
+  }
+
+  std::vector<char*> rows;
+  container.appendBatch(input, kDefaultPartition, &rows, hashes);
+  ASSERT_EQ(kRows, rows.size());
+  EXPECT_GT(container.heapTargetSealedChunks(), 0);
+
+  const auto checkRows = [&](const auto& storedRows) {
+    ASSERT_EQ(kRows, storedRows.size());
+    for (column_index_t col = 0; col < 2; ++col) {
+      auto actual = BaseVector::create(input->childAt(col)->type(), kRows, pool());
+      container.extractColumnResident(storedRows.data(), kRows, col, actual);
+      test::assertEqualVectors(input->childAt(col), actual);
+    }
+    const auto offset = container.layout().cachedHashOffset();
+    for (vector_size_t row = 0; row < kRows; ++row) {
+      uint64_t actualHash = 0;
+      std::memcpy(
+          &actualHash, storedRows.data()[row] + offset, sizeof(actualHash));
+      EXPECT_EQ(hashes[row], actualHash);
+    }
+  };
+  checkRows(rows);
+
+  auto segment = container.spillActiveSegment();
+  auto window = container.beginReadOnlyWindowReadSegments({&segment, 1});
+  auto rowIds = window.listRowIds();
+  ASSERT_EQ(kRows, rowIds.size());
+  EXPECT_GT(chunkRowCounts(rowIds).size(), 1);
+  auto loaded = window.loadRowsScoped({rowIds.data(), rowIds.size()});
+  checkRows(loaded);
 }
 
 } // namespace

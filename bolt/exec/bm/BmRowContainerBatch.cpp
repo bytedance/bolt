@@ -246,11 +246,20 @@ bool sameColumnType(const Type& lhs, const Type& rhs) {
 void BmRowContainer::appendBatch(
     const RowVectorPtr& input,
     PartitionId partition,
-    std::vector<char*>* rows) {
+    std::vector<char*>* rows,
+    folly::Range<const uint64_t*> fullHashes) {
   BOLT_CHECK_NOT_NULL(input);
   BOLT_CHECK_EQ(input->childrenSize(), types_.size());
   auto* inputRow = input->as<RowVector>();
   BOLT_CHECK_NOT_NULL(inputRow);
+  if (layout_.hasCachedHash()) {
+    BOLT_CHECK_EQ(
+        fullHashes.size(),
+        input->size(),
+        "Cached hash append requires one hash per input row");
+  } else {
+    BOLT_CHECK(fullHashes.empty(), "Unexpected cached hashes for layout");
+  }
 
   if (input->size() == 0) {
     return;
@@ -337,6 +346,7 @@ void BmRowContainer::appendBatch(
       DecodedVector decoded(*inputRow->childAt(column), allRows);
       storeColumn(decoded, column, rangeView);
     }
+    storeCachedHashesBatchRanges(rangeView, fullHashes);
     segments_.sealChunkAtBatchBoundary(segment);
     return;
   }
@@ -358,8 +368,28 @@ void BmRowContainer::appendBatch(
     for (auto column = 0; column < inputRow->childrenSize(); ++column) {
       storeColumn(decodedColumns[column], column, rangeView);
     }
+    storeCachedHashesBatchRanges(rangeView, fullHashes);
     segments_.sealChunkAtBatchBoundary(segment);
     sourceBegin += range.rowCount;
+  }
+}
+
+void BmRowContainer::storeCachedHashesBatchRanges(
+    folly::Range<const BatchAppendRange*> ranges,
+    folly::Range<const uint64_t*> fullHashes) {
+  if (!layout_.hasCachedHash()) {
+    return;
+  }
+  const auto rowStride = segments_.rowStride();
+  const auto offset = layout_.cachedHashOffset();
+  for (const auto& range : ranges) {
+    auto* row = range.rowBegin;
+    auto source = range.sourceBegin;
+    for (vector_size_t i = 0; i < range.rowCount; ++i) {
+      std::memcpy(row + offset, &fullHashes[source], sizeof(uint64_t));
+      row += rowStride;
+      ++source;
+    }
   }
 }
 
