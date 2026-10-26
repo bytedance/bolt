@@ -281,7 +281,11 @@ void BmRowContainer::appendBatch(
     }
     const bool mayHaveNulls = plan.nullable && decoded.mayHaveNulls();
     if (plan.stringKind) {
-      storeStringColumnBatchRanges(decoded, ranges, plan);
+      if (mayHaveNulls) {
+        storeStringColumnBatchRanges<true>(decoded, ranges, plan);
+      } else {
+        storeStringColumnBatchRanges<false>(decoded, ranges, plan);
+      }
       return;
     }
 
@@ -522,6 +526,7 @@ void BmRowContainer::storeFixedColumnBatchRangesWithNullsTyped(
   }
 }
 
+template <bool mayHaveNulls>
 void BmRowContainer::storeStringColumnBatchRanges(
     const DecodedVector& decoded,
     folly::Range<const BatchAppendRange*> ranges,
@@ -529,7 +534,7 @@ void BmRowContainer::storeStringColumnBatchRanges(
   BOLT_DCHECK(column.stringKind);
   const auto rowStride = segments_.rowStride();
   const auto nullMask = static_cast<char>(column.nullMask);
-  const auto* values = decoded.isIdentityMapping() && !column.nullable
+  const auto* values = decoded.isIdentityMapping() && !mayHaveNulls
       ? decoded.data<StringView>()
       : nullptr;
   for (const auto& range : ranges) {
@@ -537,7 +542,7 @@ void BmRowContainer::storeStringColumnBatchRanges(
     auto* row = range.rowBegin;
     auto source = range.sourceBegin;
     for (vector_size_t i = 0; i < range.rowCount; ++i) {
-      if (column.nullable) {
+      if constexpr (mayHaveNulls) {
         auto& nullByte = row[column.nullByte];
         if (decoded.isNullAt(source)) {
           nullByte |= nullMask;
@@ -549,7 +554,7 @@ void BmRowContainer::storeStringColumnBatchRanges(
       } else {
         BOLT_DCHECK(
             !decoded.isNullAt(source),
-            "Column {} is not nullable",
+            "Batch column {} must not contain nulls",
             column.type->toString());
       }
 

@@ -313,6 +313,7 @@ class BmRowContainer {
       const DecodedVector& decoded,
       folly::Range<const BatchAppendRange*> ranges,
       const ColumnStorePlan& column);
+  template <bool mayHaveNulls>
   void storeStringColumnBatchRanges(
       const DecodedVector& decoded,
       folly::Range<const BatchAppendRange*> ranges,

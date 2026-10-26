@@ -2054,5 +2054,67 @@ TEST_F(BmRowContainerDiskIoTest, SpeculativeSpillExcludesUncommittedTail) {
   test::assertEqualVectors(arrays, result);
 }
 
+TEST_F(BmRowContainerTest, NullableBatchEncodingsPreserveSharedNulls) {
+  constexpr vector_size_t kRows = 19;
+  for (int32_t encoding = 0; encoding < 3; ++encoding) {
+    SCOPED_TRACE(encoding);
+    const std::vector<TypePtr> types{
+        BIGINT(), BOOLEAN(), HUGEINT(), VARCHAR(), VARCHAR()};
+    BmRowContainer container(
+        types,
+        std::vector<bool>(types.size(), true),
+        1,
+        bufferManager_,
+        MemoryTag::kTesting,
+        256,
+        128);
+    std::vector<char*> rows;
+    // Switch from no nulls to mixed nulls and back without changing layout.
+    for (int32_t batch = 0; batch < 3; ++batch) {
+      SCOPED_TRACE(batch);
+      auto isNull = [batch](vector_size_t row) {
+        return batch == 1 && row % 3 == 0;
+      };
+      std::vector<VectorPtr> columns{
+          makeFlatVector<int64_t>(
+              kRows, [](auto row) { return 100 + row; }, isNull),
+          makeFlatVector<bool>(kRows, [](auto row) { return row % 3 == 0; }),
+          makeFlatVector<int128_t>(
+              kRows, [](auto row) { return (int128_t{1} << 80) + row; }),
+          makeFlatVector<std::string>(
+              kRows,
+              [](auto row) {
+                return row % 2 == 0 ? std::string(40 + row, 'a') : "inline";
+              }),
+          makeFlatVector<std::string>(
+              kRows,
+              [](auto row) { return std::string(60 + row, 'b'); },
+              isNull)};
+      for (auto& column : columns) {
+        if (encoding == 1) {
+          column = BaseVector::wrapInDictionary(
+              nullptr,
+              makeIndices(kRows, [](auto row) { return kRows - row - 1; }),
+              kRows,
+              column);
+        } else if (encoding == 2) {
+          column =
+              BaseVector::wrapInConstant(kRows, batch == 1 ? 0 : 1, column);
+        }
+      }
+      auto input = makeRowVector(columns);
+      const auto begin = rows.size();
+      container.appendBatch(input, kDefaultPartition, &rows);
+      ASSERT_EQ(begin + kRows, rows.size());
+      for (auto column = 0; column < types.size(); ++column) {
+        auto result = BaseVector::create(types[column], kRows, pool());
+        container.extractColumnResident(
+            rows.data() + begin, kRows, column, result, true);
+        test::assertEqualVectors(columns[column], result);
+      }
+    }
+  }
+}
+
 } // namespace
 } // namespace bytedance::bolt::exec::bm
