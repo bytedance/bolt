@@ -78,6 +78,19 @@ class BmRowContainer {
       std::vector<char*>* rows = nullptr,
       folly::Range<const uint64_t*> fullHashes = {});
 
+  /// Used during hash join restore/repartition to append loaded BM rows to
+  /// child partitions without materializing a RowVector and reserializing
+  /// complex values. Multiple batches can be appended before finalizing a
+  /// child partition.
+  /// Deep-copies resident rows with this exact layout. The caller retains
+  /// source pins and excludes target reclamation until the batch completes.
+  /// Serialized complex values are copied verbatim. Cached hashes survive;
+  /// table links and probed flags are reset. On failure, discard the target
+  /// round: its private segment may contain partially copied rows.
+  void appendResidentRows(
+      folly::Range<const char* const*> rows,
+      PartitionId partition = kDefaultPartition);
+
   FOLLY_ALWAYS_INLINE void store(
       RowWriteContext& context,
       const DecodedVector& decoded,
