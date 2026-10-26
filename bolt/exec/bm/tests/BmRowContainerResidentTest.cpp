@@ -557,6 +557,52 @@ TEST_F(BmRowContainerTest, RowLayoutMatchesOldRowContainerPacking) {
   EXPECT_EQ(13, layout.rowSize());
 }
 
+TEST_F(BmRowContainerTest, ConstructorForwardsOptionalJoinMetadata) {
+  const std::vector<TypePtr> types{BIGINT(), VARCHAR()};
+  const std::vector<bool> nullable{true, true};
+  BmRowContainer defaults(
+      types, nullable, 1, bufferManager_, MemoryTag::kTesting, 128, 64);
+  EXPECT_FALSE(defaults.layout().hasNextRowPointer());
+  EXPECT_FALSE(defaults.layout().hasProbedFlag());
+  EXPECT_FALSE(defaults.layout().hasCachedHash());
+
+  auto input = makeRowVector({
+      makeNullableFlatVector<int64_t>({7, std::nullopt, -11}),
+      makeNullableFlatVector<std::string>(
+          {std::string(80, 'x'), "inline", std::nullopt}),
+  });
+  for (uint32_t flags = 0; flags < 8; ++flags) {
+    SCOPED_TRACE(flags);
+    const bool next = (flags & 1) != 0;
+    const bool probed = (flags & 2) != 0;
+    const bool cached = (flags & 4) != 0;
+    BmRowContainer container(
+        types,
+        nullable,
+        1,
+        bufferManager_,
+        MemoryTag::kTesting,
+        128,
+        64,
+        nullptr,
+        0,
+        next,
+        probed,
+        cached);
+    EXPECT_EQ(next, container.layout().hasNextRowPointer());
+    EXPECT_EQ(probed, container.layout().hasProbedFlag());
+    EXPECT_EQ(cached, container.layout().hasCachedHash());
+
+    auto rows = storeAll(container, input);
+    ASSERT_EQ(input->size(), rows.size());
+    for (column_index_t column = 0; column < types.size(); ++column) {
+      auto result = BaseVector::create(types[column], rows.size(), pool());
+      container.extractColumnResident(rows.data(), rows.size(), column, result);
+      test::assertEqualVectors(input->childAt(column), result);
+    }
+  }
+}
+
 TEST_F(BmRowContainerTest, RowLayoutConditionallyAddsJoinMetadata) {
   BmRowLayout baseLayout({BIGINT(), INTEGER()}, {true, false}, 0, 4 << 20);
   BmRowLayout duplicateLayout(

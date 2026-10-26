@@ -54,7 +54,10 @@ class BmRowContainer {
       uint32_t heapBlockSize = static_cast<uint32_t>(
           memory::bm::allocateSizeBytes(memory::bm::AllocateSize::kLarge)),
       std::shared_ptr<memory::MemoryPool> allocationPool = nullptr,
-      uint64_t chunkHeapTargetBytes = 0);
+      uint64_t chunkHeapTargetBytes = 0,
+      bool hasNextRowPointer = false,
+      bool hasProbedFlag = false,
+      bool hasCachedHash = false);
 
   uint64_t heapTargetSealedChunks() const {
     return segments_.heapTargetSealedChunks();

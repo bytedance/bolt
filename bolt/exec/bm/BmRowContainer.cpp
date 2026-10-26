@@ -38,10 +38,20 @@ BmRowContainer::BmRowContainer(
     uint32_t rowBlockSize,
     uint32_t heapBlockSize,
     std::shared_ptr<memory::MemoryPool> allocationPool,
-    uint64_t chunkHeapTargetBytes)
+    uint64_t chunkHeapTargetBytes,
+    bool hasNextRowPointer,
+    bool hasProbedFlag,
+    bool hasCachedHash)
     : types_(std::move(types)),
       numKeyColumns_(numKeyColumns),
-      layout_(types_, nullable, numKeyColumns, rowBlockSize),
+      layout_(
+          types_,
+          nullable,
+          numKeyColumns,
+          rowBlockSize,
+          {.nextRowPointer = hasNextRowPointer,
+           .probedFlag = hasProbedFlag,
+           .cachedHash = hasCachedHash}),
       bufferManager_(std::move(bufferManager)),
       allocationPool_(
           allocationPool != nullptr ? std::move(allocationPool)
