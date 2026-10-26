@@ -15,6 +15,8 @@
  */
 
 #include "bolt/connectors/paimon/PaimonConnector.h"
+#include <new>
+#include "bolt/common/memory/Memory.h"
 
 #include <algorithm>
 #include <mutex>
@@ -70,28 +72,39 @@ std::unique_ptr<DataSource> PaimonConnector::createDataSource(
         columnHandles,
     std::shared_ptr<ConnectorQueryCtx> queryCtx,
     const core::QueryConfig& queryConfig) {
-  auto configs = config_ == nullptr
-      ? std::unordered_map<std::string, std::string>{}
-      : config_->rawConfigsCopy();
-  for (const auto& [key, value] :
-       queryCtx->sessionProperties()->rawConfigsCopy()) {
-    configs[key] = value;
+  const char* stage = "copy/merge connector and session configuration";
+  try {
+    auto configs = config_ == nullptr
+        ? std::unordered_map<std::string, std::string>{}
+        : config_->rawConfigsCopy();
+    for (const auto& [key, value] :
+         queryCtx->sessionProperties()->rawConfigsCopy()) {
+      configs[key] = value;
+    }
+    auto mergedConfig =
+        std::make_shared<config::ConfigBase>(std::move(configs));
+    auto paimonConfig = std::make_shared<PaimonConfig>(mergedConfig);
+    stage = "allocate/construct PaimonDataSource";
+    return std::make_unique<PaimonDataSource>(
+        outputType,
+        tableHandle,
+        columnHandles,
+        queryCtx,
+        queryConfig,
+        paimonConfig);
+  } catch (const std::bad_alloc& e) {
+    BOLT_MEM_ALLOC_ERROR(
+        fmt::format(
+            "Paimon createDataSource allocation failed: stage={}, error={}",
+            stage,
+            e.what()));
   }
-  auto mergedConfig = std::make_shared<config::ConfigBase>(std::move(configs));
-  auto paimonConfig = std::make_shared<PaimonConfig>(mergedConfig);
-  return std::make_unique<PaimonDataSource>(
-      outputType,
-      tableHandle,
-      columnHandles,
-      queryCtx,
-      queryConfig,
-      paimonConfig);
 }
 
-PaimonConnectorFactory::PaimonConnectorFactory()
+PaimonConnectorFactory::PaimonConnectorFactory() try
     : ConnectorFactory(kPaimonConnectorName) {
   LOG(INFO)
-      << "[PAIMON] PaimonConnectorFactory constructed, registering factories";
+      << "[PAIMON] PaimonConnectorFactory constructed, registering factories [alloc-diag-v2-20260923]";
   // Register paimon factories (parquet format, avro format, Bolt filesystem)
   // so they are available when paimon-cpp resolves format identifiers. Using
   // explicit calls avoids linker stripping of REGISTER_PAIMON_FACTORY's static
@@ -99,6 +112,11 @@ PaimonConnectorFactory::PaimonConnectorFactory()
   EnsurePaimonParquetFormatRegistered();
   ensureAvroFormatFactoryRegistered();
   EnsurePaimonBoltFileSystemRegistered();
+} catch (const std::bad_alloc& e) {
+  BOLT_MEM_ALLOC_ERROR(
+      fmt::format(
+          "Paimon factory construction/registration allocation failed: error={}",
+          e.what()));
 }
 
 } // namespace bytedance::bolt::connector::paimon
