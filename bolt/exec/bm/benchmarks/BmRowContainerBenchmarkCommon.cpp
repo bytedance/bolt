@@ -698,9 +698,8 @@ void storeInputBatchOldBatch(
 void storeInputBatchBmBatch(
     BmRowContainer& container,
     const RowVectorPtr& batch,
-    std::vector<char*>* rows,
-    BmBatchStringStoreMode stringStoreMode) {
-  container.appendBatch(batch, kDefaultPartition, rows, stringStoreMode);
+    std::vector<char*>* rows) {
+  container.appendBatch(batch, kDefaultPartition, rows);
 }
 
 void storeReusableInputBatchesOld(
@@ -742,13 +741,12 @@ void storeReusableInputBatchesBmBatch(
     BmRowContainer& container,
     const ReusableInputBatches& input,
     const BenchmarkOptions& options,
-    std::vector<char*>* rows,
-    BmBatchStringStoreMode stringStoreMode) {
+    std::vector<char*>* rows) {
   if (rows != nullptr) {
     rows->reserve(rowCount(options));
   }
   storeReusableInputBatches(input, rowCount(options), [&](const auto& batch) {
-    storeInputBatchBmBatch(container, batch, rows, stringStoreMode);
+    storeInputBatchBmBatch(container, batch, rows);
   });
 }
 
@@ -1111,8 +1109,7 @@ void warmupStoreBatchOld(const BenchmarkOptions& options) {
 
 void warmupStoreBatchBm(
     const BenchmarkOptions& options,
-    uint64_t chunkHeapTargetBytes,
-    BmBatchStringStoreMode stringStoreMode) {
+    uint64_t chunkHeapTargetBytes) {
   if (!shouldWarmupBenchmarks()) {
     return;
   }
@@ -1122,8 +1119,7 @@ void warmupStoreBatchBm(
   auto container = makeBmRowContainer(
       warmup.dataset, context.bufferManager, chunkHeapTargetBytes);
   auto input = makeReusableInputBatches(context.pool.get(), warmup);
-  storeReusableInputBatchesBmBatch(
-      *container, input, warmup, nullptr, stringStoreMode);
+  storeReusableInputBatchesBmBatch(*container, input, warmup, nullptr);
   folly::doNotOptimizeAway(container->numRows());
 }
 

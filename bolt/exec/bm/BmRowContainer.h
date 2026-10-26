@@ -67,12 +67,12 @@ class BmRowContainer {
 
   // Appends all rows from input through a batch-only writer. This path reserves
   // contiguous row ranges and stores columns by range; appendRow() + store()
-  // keeps its separate row-wise path.
+  // keeps its separate row-wise path. String payloads are copied into storage
+  // owned by this container.
   void appendBatch(
       const RowVectorPtr& input,
       PartitionId partition = kDefaultPartition,
-      std::vector<char*>* rows = nullptr,
-      BmBatchStringStoreMode stringStoreMode = BmBatchStringStoreMode::kCopy);
+      std::vector<char*>* rows = nullptr);
 
   FOLLY_ALWAYS_INLINE void store(
       RowWriteContext& context,
@@ -313,8 +313,7 @@ class BmRowContainer {
   void storeStringColumnBatchRanges(
       const DecodedVector& decoded,
       folly::Range<const BatchAppendRange*> ranges,
-      const ColumnStorePlan& column,
-      BmBatchStringStoreMode stringStoreMode);
+      const ColumnStorePlan& column);
   void storeComplexColumnBatchRanges(
       const DecodedVector& decoded,
       folly::Range<const BatchAppendRange*> ranges,

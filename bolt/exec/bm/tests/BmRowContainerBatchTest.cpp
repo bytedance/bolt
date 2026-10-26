@@ -643,6 +643,46 @@ TEST_F(BmRowContainerTest, AppendBatchStoresNonInlineStringsAcrossChunks) {
   EXPECT_EQ(std::string(45, 'f'), varcharFlat->valueAt(5).str());
 }
 
+TEST_F(BmRowContainerDiskIoTest, AppendBatchOwnsStringsAfterInputRelease) {
+  const std::array<TypePtr, 2> types{VARCHAR(), VARBINARY()};
+  for (const auto& type : types) {
+    std::vector<std::string> source{
+        "inline", std::string(40, 'a'), std::string(80, '\0')};
+    auto expected = makeFlatVector<std::string>(source, type);
+    auto values = BaseVector::create(type, source.size(), pool());
+    for (vector_size_t row = 0; row < source.size(); ++row) {
+      values->asFlatVector<StringView>()->setNoCopy(
+          row, StringView(source[row]));
+    }
+    auto input = makeRowVector({values});
+    BmRowContainer container(
+        {type}, {false}, 0, bufferManager_, MemoryTag::kTesting, 128, 64);
+    std::vector<char*> rows;
+    container.appendBatch(input, kDefaultPartition, &rows);
+
+    // Overwrite the borrowed source bytes before releasing all input vectors.
+    // An accidentally retained input StringView would observe the new bytes.
+    for (auto& value : source) {
+      std::fill(value.begin(), value.end(), 'z');
+    }
+    input.reset();
+    values.reset();
+
+    const auto check = [&](const auto& storedRows) {
+      ASSERT_EQ(expected->size(), storedRows.size());
+      auto actual = BaseVector::create(type, storedRows.size(), pool());
+      container.extractColumnResident(
+          storedRows.data(), storedRows.size(), 0, actual);
+      test::assertEqualVectors(expected, actual);
+    };
+    check(rows);
+
+    auto segment = container.spillActiveSegment();
+    auto session = container.beginBulkReadSegments({&segment, 1});
+    check(session.loadRows());
+  }
+}
+
 TEST_F(BmRowContainerTest, AppendBatchStoresMultipleNonInlineStringColumns) {
   BmRowContainer container(
       {BIGINT(), VARCHAR(), VARCHAR()},
@@ -1280,12 +1320,11 @@ TEST_F(BmRowContainerTest, BatchHeapTargetSealsAtTheTarget) {
   constexpr uint64_t kBatchHeapBytes = 9 * kHeapBlockSize;
   constexpr uint32_t kRowBlockSize = 16384;
   const auto exercise = [&](uint64_t target,
-                            BmBatchStringStoreMode mode,
                             uint32_t rowBlockSize,
                             const std::vector<size_t>& expectedChunkRows,
                             uint64_t expectedHeapSeals) {
     SCOPED_TRACE(
-        fmt::format("target={} mode={}", target, static_cast<int>(mode)));
+        fmt::format("target={} rowBlockSize={}", target, rowBlockSize));
     BmRowContainer container(
         {VARCHAR(), VARCHAR()},
         {false, false},
@@ -1297,8 +1336,8 @@ TEST_F(BmRowContainerTest, BatchHeapTargetSealsAtTheTarget) {
         nullptr,
         target);
     std::vector<char*> rows;
-    container.appendBatch(input, kDefaultPartition, &rows, mode);
-    container.appendBatch(next, kDefaultPartition, nullptr, mode);
+    container.appendBatch(input, kDefaultPartition, &rows);
+    container.appendBatch(next, kDefaultPartition, nullptr);
     EXPECT_EQ(expectedHeapSeals, container.heapTargetSealedChunks());
     const auto segment = container.activeSegmentId();
     auto session = container.beginReadOnlyWindowReadSegments({&segment, 1});
@@ -1309,20 +1348,13 @@ TEST_F(BmRowContainerTest, BatchHeapTargetSealsAtTheTarget) {
       test::assertEqualVectors(input->childAt(column), result);
     }
   };
-  const auto copy = BmBatchStringStoreMode::kCopy;
-  exercise(kBatchHeapBytes - 1, copy, kRowBlockSize, {65, 1}, 1);
-  exercise(kBatchHeapBytes, copy, kRowBlockSize, {65, 1}, 1);
-  exercise(kBatchHeapBytes + 1, copy, kRowBlockSize, {66}, 0);
+  exercise(kBatchHeapBytes - 1, kRowBlockSize, {65, 1}, 1);
+  exercise(kBatchHeapBytes, kRowBlockSize, {65, 1}, 1);
+  exercise(kBatchHeapBytes + 1, kRowBlockSize, {66}, 0);
   // A naturally full row block does not count as an early heap seal.
   const BmRowLayout layout(
       {VARCHAR(), VARCHAR()}, {false, false}, 0, kRowBlockSize);
-  exercise(kBatchHeapBytes, copy, 65 * layout.rowSize(), {65, 1}, 0);
-  exercise(
-      1,
-      BmBatchStringStoreMode::kReferenceInputStringForBenchmark,
-      kRowBlockSize,
-      {66},
-      0);
+  exercise(kBatchHeapBytes, 65 * layout.rowSize(), {65, 1}, 0);
 }
 
 TEST_F(BmRowContainerTest, BatchHeapEstimateStartsFreshAfterSealing) {

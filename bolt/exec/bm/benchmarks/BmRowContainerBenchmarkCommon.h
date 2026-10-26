@@ -176,8 +176,7 @@ void storeInputBatchOldBatch(
 void storeInputBatchBmBatch(
     BmRowContainer& container,
     const RowVectorPtr& batch,
-    std::vector<char*>* rows = nullptr,
-    BmBatchStringStoreMode stringStoreMode = BmBatchStringStoreMode::kCopy);
+    std::vector<char*>* rows = nullptr);
 
 void storeReusableInputBatchesOld(
     RowContainer& container,
@@ -200,8 +199,7 @@ void storeReusableInputBatchesBmBatch(
     BmRowContainer& container,
     const ReusableInputBatches& input,
     const BenchmarkOptions& options,
-    std::vector<char*>* rows = nullptr,
-    BmBatchStringStoreMode stringStoreMode = BmBatchStringStoreMode::kCopy);
+    std::vector<char*>* rows = nullptr);
 
 std::unique_ptr<RowContainer> makeOldRowContainer(
     DatasetKind dataset,
@@ -301,8 +299,7 @@ void warmupStoreBatchOld(const BenchmarkOptions& options);
 
 void warmupStoreBatchBm(
     const BenchmarkOptions& options,
-    uint64_t chunkHeapTargetBytes,
-    BmBatchStringStoreMode stringStoreMode);
+    uint64_t chunkHeapTargetBytes);
 
 void warmupReadOld(const BenchmarkOptions& options);
 

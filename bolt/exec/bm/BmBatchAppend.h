@@ -33,11 +33,4 @@ struct BatchAppendRange {
   vector_size_t rowCount{0};
 };
 
-enum class BmBatchStringStoreMode {
-  kCopy,
-  // Benchmark-only mode. Stored StringViews reference the input vectors, so the
-  // resulting container must not outlive those vectors and must not spill.
-  kReferenceInputStringForBenchmark,
-};
-
 } // namespace bytedance::bolt::exec::bm
