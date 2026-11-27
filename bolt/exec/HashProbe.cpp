@@ -2059,7 +2059,12 @@ void HashProbe::resetHashTable() {
   // created at init phase, and the actual number of drivers might change
   // dynamically. Therefore, we cannot reset hash table once one hashProbe
   // operator finishes. Otherwise, the task might hang.
+  // In mixed grouped execution mode, all split groups share a single
+  // ungrouped HashJoinBridge, so we cannot reset the shared bridge when one
+  // split group finishes probing.
   if (operatorCtx_->task()->numDrivers(operatorCtx_->driverCtx()) == 1 &&
+      !operatorCtx_->task()->isMixedExecutionModeHashJoin(
+          operatorCtx_->driverCtx(), planNodeId()) &&
       isFinished() &&
       FOLLY_LIKELY(
           !operatorCtx_->driverCtx()->queryConfig().morselDrivenEnabled())) {

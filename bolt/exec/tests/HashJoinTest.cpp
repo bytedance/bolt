@@ -10346,4 +10346,189 @@ TEST_F(HashJoinTest, outputBatchCombineCarryoverBoundary) {
   }
 }
 
+TEST_F(HashJoinTest, mixedGroupedExecutionMultipleSplitGroupsSingleDriver) {
+  constexpr int32_t kNumGroups = 4;
+  std::vector<RowVectorPtr> probeByGroup = {
+      makeRowVector(
+          {"t0", "t1"},
+          {makeNullableFlatVector<int32_t>({0, 4, std::nullopt, 8}),
+           makeFlatVector<int64_t>({10, 11, 12, 13})}),
+      makeRowVector(
+          {"t0", "t1"},
+          {makeNullableFlatVector<int32_t>({1, 5, 1}),
+           makeFlatVector<int64_t>({20, 21, 22})}),
+      makeRowVector(
+          {"t0", "t1"},
+          {makeNullableFlatVector<int32_t>({2, 6, std::nullopt}),
+           makeFlatVector<int64_t>({30, 31, 32})}),
+      makeRowVector(
+          {"t0", "t1"},
+          {makeNullableFlatVector<int32_t>({3, 7, 11}),
+           makeFlatVector<int64_t>({40, 41, 42})}),
+  };
+
+  auto buildVector = makeRowVector(
+      {"u0", "u1"},
+      {makeNullableFlatVector<int32_t>({0, 1, 1, 3, 4, 7, std::nullopt}),
+       makeFlatVector<int64_t>({100, 101, 102, 103, 104, 105, 106})});
+
+  // Partition build rows by key % kNumGroups for the unmixed grouped check.
+  std::vector<RowVectorPtr> buildByGroup = {
+      makeRowVector(
+          {"u0", "u1"},
+          {makeNullableFlatVector<int32_t>({0, 4, std::nullopt}),
+           makeFlatVector<int64_t>({100, 104, 106})}),
+      makeRowVector(
+          {"u0", "u1"},
+          {makeNullableFlatVector<int32_t>({1, 1}),
+           makeFlatVector<int64_t>({101, 102})}),
+      RowVector::createEmpty(buildVector->type(), pool()),
+      makeRowVector(
+          {"u0", "u1"},
+          {makeNullableFlatVector<int32_t>({3, 7}),
+           makeFlatVector<int64_t>({103, 105})}),
+  };
+
+  std::vector<std::shared_ptr<TempFilePath>> probeFiles;
+  std::vector<std::shared_ptr<TempFilePath>> groupedBuildFiles;
+  probeFiles.reserve(kNumGroups);
+  groupedBuildFiles.reserve(kNumGroups);
+  for (int32_t g = 0; g < kNumGroups; ++g) {
+    probeFiles.push_back(TempFilePath::create());
+    writeToFile(probeFiles.back()->path, {probeByGroup[g]});
+    groupedBuildFiles.push_back(TempFilePath::create());
+    writeToFile(groupedBuildFiles.back()->path, {buildByGroup[g]});
+  }
+  auto ungroupedBuildFile = TempFilePath::create();
+  writeToFile(ungroupedBuildFile->path, {buildVector});
+
+  createDuckDbTable("t", probeByGroup);
+  createDuckDbTable("u", {buildVector});
+
+  struct JoinTestCase {
+    core::JoinType joinType;
+    bool nullAware;
+    std::string filter;
+    std::vector<std::string> outputLayout;
+    std::string referenceSql;
+  };
+
+  const std::vector<JoinTestCase> testCases = {
+      {core::JoinType::kInner,
+       false,
+       "",
+       {"t0", "t1", "u1"},
+       "SELECT t.t0, t.t1, u.u1 FROM t INNER JOIN u ON t.t0 = u.u0"},
+      {core::JoinType::kLeftSemiFilter,
+       false,
+       "",
+       {"t0", "t1"},
+       "SELECT t0, t1 FROM t WHERE EXISTS (SELECT 1 FROM u WHERE t.t0 = u.u0)"},
+      {core::JoinType::kLeftSemiFilter,
+       false,
+       "t1 % 2 = 0 AND u1 > 101",
+       {"t0", "t1"},
+       "SELECT t0, t1 FROM t WHERE EXISTS "
+       "(SELECT 1 FROM u WHERE t.t0 = u.u0 AND t.t1 % 2 = 0 AND u.u1 > 101)"},
+      {core::JoinType::kLeftSemiProject,
+       false,
+       "",
+       {"t0", "t1", "match"},
+       "SELECT t0, t1, EXISTS (SELECT 1 FROM u WHERE t.t0 = u.u0) FROM t"},
+      {core::JoinType::kLeftSemiProject,
+       true,
+       "",
+       {"t0", "t1", "match"},
+       "SELECT t0, t1, t0 IN (SELECT u0 FROM u) FROM t"},
+  };
+
+  for (const auto& testCase : testCases) {
+    for (const bool mixedMode : {true, false}) {
+      if (!mixedMode && testCase.nullAware) {
+        continue;
+      }
+      for (const int32_t concurrentGroups : {1, kNumGroups}) {
+        SCOPED_TRACE(fmt::format(
+            "joinType={} nullAware={} mixedMode={} concurrentGroups={}",
+            core::joinTypeName(testCase.joinType),
+            testCase.nullAware,
+            mixedMode,
+            concurrentGroups));
+
+        auto planNodeIdGenerator =
+            std::make_shared<core::PlanNodeIdGenerator>();
+        core::PlanNodeId probeScanId;
+        core::PlanNodeId buildScanId;
+        auto plan = PlanBuilder(planNodeIdGenerator)
+                        .tableScan(asRowType(probeByGroup[0]->type()))
+                        .capturePlanNodeId(probeScanId)
+                        .hashJoin(
+                            {"t0"},
+                            {"u0"},
+                            PlanBuilder(planNodeIdGenerator)
+                                .tableScan(asRowType(buildVector->type()))
+                                .capturePlanNodeId(buildScanId)
+                                .planNode(),
+                            testCase.filter,
+                            testCase.outputLayout,
+                            testCase.joinType,
+                            testCase.nullAware)
+                        .planNode();
+
+        CursorParameters params;
+        params.planNode = plan;
+        params.maxDrivers = 1;
+        params.executionStrategy = core::ExecutionStrategy::kGrouped;
+        params.numSplitGroups = kNumGroups;
+        params.numConcurrentSplitGroups = concurrentGroups;
+        params.groupedExecutionLeafNodeIds = {probeScanId};
+        if (!mixedMode) {
+          params.groupedExecutionLeafNodeIds.insert(buildScanId);
+        }
+
+        auto cursor = TaskCursor::create(params);
+        cursor->start();
+        auto* task = cursor->task().get();
+
+        for (int32_t g = 0; g < kNumGroups; ++g) {
+          task->addSplit(
+              probeScanId,
+              exec::Split(makeHiveConnectorSplit(probeFiles[g]->path), g));
+          task->noMoreSplitsForGroup(probeScanId, g);
+        }
+        task->noMoreSplits(probeScanId);
+
+        if (mixedMode) {
+          task->addSplit(
+              buildScanId,
+              exec::Split(makeHiveConnectorSplit(ungroupedBuildFile->path)));
+        } else {
+          for (int32_t g = 0; g < kNumGroups; ++g) {
+            task->addSplit(
+                buildScanId,
+                exec::Split(
+                    makeHiveConnectorSplit(groupedBuildFiles[g]->path), g));
+            task->noMoreSplitsForGroup(buildScanId, g);
+          }
+        }
+        task->noMoreSplits(buildScanId);
+
+        std::vector<RowVectorPtr> results;
+        while (cursor->moveNext()) {
+          results.push_back(cursor->current());
+        }
+        ASSERT_TRUE(waitForTaskCompletion(task));
+        assertResults(
+            results,
+            asRowType(plan->outputType()),
+            testCase.referenceSql,
+            duckDbQueryRunner_);
+        results.clear();
+        cursor.reset();
+        waitForAllTasksToBeDeleted();
+      }
+    }
+  }
+}
+
 } // namespace
