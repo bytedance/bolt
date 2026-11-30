@@ -742,6 +742,9 @@ void HashProbe::addInput(RowVectorPtr input) {
     BOLT_CHECK_NULL(input_);
     return;
   }
+  BOLT_CHECK(!noMatchDetector_.hasLastMissedRow());
+  BOLT_CHECK(!leftSemiFilterJoinTracker_.hasPendingRow());
+  BOLT_CHECK(!leftSemiProjectJoinTracker_.hasPendingRow());
   input_ = std::move(input);
 
   // Reset passingInputRowsInitialized_ as input_ as changed.
@@ -1263,9 +1266,9 @@ RowVectorPtr HashProbe::getOutput() {
     }
 
     // We are done processing the input batch if there are no more joined rows
-    // to process and the NoMatchDetector isn't carrying forward a row that
-    // still needs to be written to the output.
-    if (!numOut && !noMatchDetector_.hasLastMissedRow()) {
+    // to process and no tracker is carrying forward a row that still needs to
+    // be written to the output.
+    if (!numOut && !hasPendingInputRow()) {
       if (probeRangePartition_ && needLastProbeSideOutput() &&
           !includingMiss_ && joinNode_->filter()) {
         mergeAndSpillProbeMatchFlags();
@@ -1307,20 +1310,22 @@ RowVectorPtr HashProbe::getOutput() {
 RowVectorPtr HashProbe::fillFilterInput(vector_size_t size) {
   std::vector<VectorPtr> filterColumns(filterInputType_->size());
   for (auto projection : filterInputProjections_) {
-    if (std::any_of(
+    if (nullAware_ ||
+        std::any_of(
             projectedInputColumns_.begin(),
             projectedInputColumns_.end(),
             [&](const auto& p) {
               return p.inputChannel == projection.inputChannel;
             })) {
-      // If the column is projected to the output, ensure it's loaded if it's
-      // lazy in case the filter only loads an incomplete subset of the rows
-      // that will be output.
+      // If the column is projected to the output (or reused for null-aware
+      // cross-join filtering), ensure it's loaded if it's lazy in case the
+      // filter only loads an incomplete subset of rows.
       ensureLoaded(projection.inputChannel);
     } else {
       // If the column isn't projected to the output, the Vector will only be
       // reused if we've broken the input batch into multiple output batches,
-      // i.e. if results_ is not at the end of the iterator.
+      // i.e. if results_ is not at the end of the iterator or a tracker still
+      // has a pending input row.
       ensureLoadedIfNotAtEnd(projection.inputChannel);
     }
   }
@@ -1444,7 +1449,14 @@ void HashProbe::applyFilterOnTableRowsForNullAwareJoin(
   std::vector<HybridRowId> outputRowIds;
   BOLT_CHECK(tableRows, "Should not move rows in hash joins");
   char* data[kBatchSize];
+  bool ensureLoadedFilterInputs = true;
   while (auto numRows = iterator(data, kBatchSize)) {
+    if (ensureLoadedFilterInputs) {
+      for (const auto& projection : filterInputProjections_) {
+        ensureLoaded(projection.inputChannel);
+      }
+      ensureLoadedFilterInputs = false;
+    }
     filterTableInput_->resize(numRows);
     filterTableInputRows_.resizeFill(numRows, true);
     if (hybridData != nullptr) {
@@ -1614,6 +1626,7 @@ int32_t HashProbe::evalFilter(int32_t numRows) {
   }
 
   int32_t numPassed = 0;
+  const auto maxOutputRows = static_cast<int32_t>(outputTableRows_.size());
   if (isLeftJoin(joinType_) || isFullJoin(joinType_)) {
     if (probeRangePartition_) {
       if (includingMiss_) {
@@ -1688,7 +1701,7 @@ int32_t HashProbe::evalFilter(int32_t numRows) {
             rawOutputProbeRowMapping[i], addLastMatch);
       }
     }
-    if (results_.atEnd()) {
+    if (results_.atEnd() && numPassed < maxOutputRows) {
       leftSemiFilterJoinTracker_.finish(addLastMatch);
     }
   } else if (isLeftSemiProjectJoin(joinType_)) {
@@ -1698,7 +1711,7 @@ int32_t HashProbe::evalFilter(int32_t numRows) {
     static const char* kPassed = "passed";
 
     if (nullAware_) {
-      leftSemiProjectIsNull_.resize(numRows);
+      leftSemiProjectIsNull_.resize(maxOutputRows);
       leftSemiProjectIsNull_.clearAll();
 
       auto addLast = [&](auto row, std::optional<bool> passed) {
@@ -1724,10 +1737,10 @@ int32_t HashProbe::evalFilter(int32_t numRows) {
                                             : std::optional(false));
         leftSemiProjectJoinTracker_.advance(probeRow, passed, addLast);
       }
-      leftSemiProjectIsNull_.updateBounds();
-      if (results_.atEnd()) {
+      if (results_.atEnd() && numPassed < maxOutputRows) {
         leftSemiProjectJoinTracker_.finish(addLast);
       }
+      leftSemiProjectIsNull_.updateBounds();
     } else {
       auto addLast = [&](auto row, std::optional<bool> passed) {
         outputTableRows_[numPassed] =
@@ -1738,7 +1751,7 @@ int32_t HashProbe::evalFilter(int32_t numRows) {
         leftSemiProjectJoinTracker_.advance(
             rawOutputProbeRowMapping[i], filterPassed(i), addLast);
       }
-      if (results_.atEnd()) {
+      if (results_.atEnd() && numPassed < maxOutputRows) {
         leftSemiProjectJoinTracker_.finish(addLast);
       }
     }
@@ -1772,6 +1785,7 @@ int32_t HashProbe::evalFilter(int32_t numRows) {
       }
     }
   }
+  BOLT_CHECK_LE(numPassed, maxOutputRows);
   return numPassed;
 }
 
@@ -1779,7 +1793,7 @@ void HashProbe::ensureLoadedIfNotAtEnd(column_index_t channel) {
   auto inputChild = input_->childAt(channel);
   bool forceLoaded = input_->containsLazyNotLoaded() &&
       isLazyNotLoaded(*inputChild) && inputChild->containingLazyAndWrapped();
-  if (!forceLoaded && results_.atEnd()) {
+  if (!forceLoaded && results_.atEnd() && !hasPendingInputRow()) {
     return;
   }
 
