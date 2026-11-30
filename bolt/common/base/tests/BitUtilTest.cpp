@@ -113,6 +113,56 @@ simpleCountBits(const uint64_t* bits, int32_t begin, int32_t end) {
   return count;
 }
 
+template <typename T>
+void testExtractBitsBoundaries(T alternating, T continuation, T payload) {
+  constexpr auto kWidth = std::numeric_limits<T>::digits;
+  constexpr T kAllBits = std::numeric_limits<T>::max();
+  constexpr T kHighBit = T{1} << (kWidth - 1);
+  const T masks[] = {
+      T{0},
+      kAllBits,
+      T{1},
+      kHighBit,
+      kHighBit | T{1},
+      alternating,
+      static_cast<T>(~alternating),
+      continuation,
+      payload,
+  };
+  const T inputs[] = {
+      T{0},
+      kAllBits,
+      T{1},
+      kHighBit,
+      kHighBit | T{1},
+      alternating,
+      static_cast<T>(~alternating),
+  };
+  for (T mask : masks) {
+    for (T input : inputs) {
+      T expected = 0;
+      int32_t outputBit = 0;
+      for (int32_t bit = 0; bit < kWidth; ++bit) {
+        if ((mask >> bit) & T{1}) {
+          expected |= ((input >> bit) & T{1}) << outputBit;
+          ++outputBit;
+        }
+      }
+      EXPECT_EQ(expected, extractBits<T>(input, mask))
+          << "input=" << input << ", mask=" << mask;
+    }
+  }
+}
+
+TEST_F(BitUtilTest, extractBits32Boundaries) {
+  testExtractBitsBoundaries<uint32_t>(0xaaaaaaaaU, 0x80808080U, 0x007f7f00U);
+}
+
+TEST_F(BitUtilTest, extractBits64Boundaries) {
+  testExtractBitsBoundaries<uint64_t>(
+      0xaaaaaaaaaaaaaaaaULL, 0x8080808080808080ULL, 0x00007f7f7f000000ULL);
+}
+
 TEST_F(BitUtilTest, countBits) {
   uint64_t data[] = {
       0xff00ff00ffff00ff,
