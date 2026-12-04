@@ -30,7 +30,14 @@
 
 #include "bolt/common/base/MemoryCopy.h"
 #include "bolt/common/base/tests/GTestUtils.h"
+#include "bolt/common/memory/Memory.h"
 #include "bolt/common/memory/MemoryPool.h"
+#include "bolt/common/memory/sparksql/ConfigurationResolver.h"
+#include "bolt/common/memory/sparksql/ExecutionMemoryPool.h"
+#include "bolt/common/memory/sparksql/MemoryTarget.h"
+#include "bolt/common/memory/sparksql/NativeMemoryManagerFactory.h"
+#include "bolt/common/memory/sparksql/Spiller.h"
+#include "bolt/common/memory/sparksql/TaskMemoryManager.h"
 #include "bolt/shuffle/sparksql/BoltShuffleWriter.h"
 #include "bolt/shuffle/sparksql/cell/CellShuffleWriter.h"
 #include "bolt/shuffle/sparksql/tests/CellTestUtils.h"
@@ -3373,6 +3380,424 @@ TEST_F(
   EXPECT_GE(
       halfBatches[0]->childAt(0)->values()->capacity(),
       kMaxBatchRows * sizeof(int64_t));
+}
+
+TEST_F(CellWriterTest, celebornReclaimSucceedsWhenPoolAtCap) {
+  constexpr int32_t kPartitions = 4096;
+  constexpr int64_t kInitialCap = 256 << 20;
+  std::mt19937 rng(113);
+
+  for (const bool enableDict : {false, true}) {
+    SCOPED_TRACE(fmt::format("enableDict={}", enableDict));
+    ShuffleInput input;
+    const auto makeBatch = [&](bool probeBatch) {
+      constexpr vector_size_t kRows = 16384;
+      std::vector<int32_t> pids(kRows);
+      std::vector<int64_t> keys(kRows);
+      std::vector<int32_t> ints(kRows);
+      std::vector<std::string> storage(kRows);
+      std::vector<StringView> strs(kRows);
+      for (vector_size_t row = 0; row < kRows; ++row) {
+        const int32_t pid = row % kPartitions;
+        pids[row] = pid;
+        keys[row] = static_cast<int64_t>(rng());
+        ints[row] = row * 3 - 7;
+        if (probeBatch) {
+          storage[row] = fmt::format("dict_{}", row % 8);
+        } else if (!enableDict || (pid & 1) != 0) {
+          storage[row] = fmt::format("long_{:06d}_", pid) +
+              std::string(240, static_cast<char>('a' + (pid % 26)));
+        } else {
+          storage[row] = fmt::format("dict_{}", (pid + row) % 8);
+        }
+        strs[row] = StringView(storage[row]);
+      }
+      input.data.push_back(makeRowVector(
+          {"k", "i", "s"},
+          {makeFlatVector<int64_t>(keys),
+           makeFlatVector<int32_t>(ints),
+           makeFlatVector<StringView>(strs)}));
+      input.pids.push_back(std::move(pids));
+    };
+
+    makeBatch(/*probeBatch=*/true);
+    for (int i = 0; i < 6; ++i) {
+      makeBatch(/*probeBatch=*/false);
+    }
+
+    auto root = memory::memoryManager()->addRootPool(
+        fmt::format("celebornReclaimAtCap_{}", enableDict), kInitialCap);
+    auto leaf = root->addLeafChild("writer");
+    auto options = writerOptions(kPartitions, /*rss=*/true);
+    options.cellOptions.enableStringDictionary = enableDict;
+    options.cellOptions.cellMemorySpillRatio = 0.0;
+    options.cellOptions.partitionSealBytes = 64 << 20;
+    const auto& client = test::rssClient(options);
+
+    const int64_t spillPoolBefore =
+        memory::spillMemoryPool()->stats().currentBytes;
+    bool reclaimed = false;
+    int64_t freed = 0;
+    int64_t peakBeforeStop = 0;
+    test::WrittenShuffle written;
+    {
+      CellShuffleWriter writer(
+          options, leaf.get(), arrow::default_memory_pool());
+      for (size_t batch = 0; batch < input.data.size(); ++batch) {
+        const auto rv =
+            test::withPid(input.pids[batch], input.data[batch], pool());
+        ASSERT_TRUE(writer.split(rv, 0).ok());
+        if (!reclaimed && leaf->reservedBytes() >= (16 << 20)) {
+          ASSERT_EQ(client.numPushes, 0);
+          static_cast<memory::MemoryPoolImpl*>(root.get())
+              ->testingSetCapacity(root->reservedBytes());
+          const int64_t peakBefore = leaf->peakBytes();
+          ASSERT_TRUE(writer.reclaimFixedSize(1LL << 30, &freed).ok());
+          EXPECT_EQ(leaf->peakBytes(), peakBefore);
+          EXPECT_GE(freed, 8 << 20);
+          EXPECT_GT(client.numPushes, 0);
+          EXPECT_EQ(
+              memory::spillMemoryPool()->stats().currentBytes, spillPoolBefore);
+          static_cast<memory::MemoryPoolImpl*>(root.get())
+              ->testingSetCapacity(kInitialCap);
+          reclaimed = true;
+        }
+      }
+      ASSERT_TRUE(reclaimed);
+      static_cast<memory::MemoryPoolImpl*>(root.get())
+          ->testingSetCapacity(root->reservedBytes());
+      peakBeforeStop = leaf->peakBytes();
+      ASSERT_TRUE(writer.stop().ok());
+      EXPECT_EQ(leaf->peakBytes(), peakBeforeStop);
+      EXPECT_EQ(
+          memory::spillMemoryPool()->stats().currentBytes, spillPoolBefore);
+
+      written.metrics = writer.metrics();
+      written.partitions = test::partitionBytes(
+          options, written.metrics.partitionLengths, &written.pushes);
+    }
+    EXPECT_EQ(leaf->usedBytes(), 0);
+    EXPECT_EQ(root->usedBytes(), 0);
+    if (enableDict) {
+      EXPECT_GT(written.metrics.dictionaryMatchedRows, 0);
+      EXPECT_GT(written.metrics.dictionaryFallbackRows, 0);
+    }
+    test::expectReadsBack(
+        input, written, arrow::Compression::LZ4_FRAME, pool());
+  }
+}
+
+TEST_F(CellWriterTest, celebornSyncReclaimInsideMaybeReserveSucceeds) {
+  class TestShuffleSpiller final : public memory::sparksql::Spiller {
+   public:
+    int64_t spill(memory::sparksql::MemoryTargetWeakPtr /*self*/, int64_t size)
+        override {
+      if (writer == nullptr) {
+        return 0;
+      }
+      int64_t actual = 0;
+      BOLT_CHECK(writer->reclaimFixedSize(size, &actual).ok());
+      ++spillCalls;
+      totalSpilled += actual;
+      if (actual > 0 && holder != nullptr) {
+        holder->shrink(actual);
+      }
+      return actual;
+    }
+
+    const std::set<memory::sparksql::SpillerPhase>& applicablePhases()
+        override {
+      return memory::sparksql::SpillerHelper::phaseSetSpillOnly();
+    }
+
+    CellShuffleWriter* writer{nullptr};
+    memory::sparksql::BoltMemoryManagerHolder* holder{nullptr};
+    int spillCalls{0};
+    int64_t totalSpilled{0};
+  };
+
+  constexpr int32_t kPartitions = 64;
+  constexpr int64_t kTaskPoolBytes = 28 << 20;
+  std::mt19937 rng(127);
+  ShuffleInput input;
+  for (int batch = 0; batch < 12; ++batch) {
+    constexpr vector_size_t kRows = 4160;
+    std::vector<int32_t> pids(kRows);
+    std::vector<int64_t> keys(kRows);
+    std::vector<std::string> storage(kRows);
+    std::vector<StringView> strs(kRows);
+    for (vector_size_t row = 0; row < kRows; ++row) {
+      const int32_t pid = row % kPartitions;
+      pids[row] = pid;
+      keys[row] = static_cast<int64_t>(rng());
+      storage[row] = fmt::format("val_{:04d}_", pid) +
+          std::string(492, static_cast<char>('a' + (pid % 26)));
+      strs[row] = StringView(storage[row]);
+    }
+    input.data.push_back(makeRowVector(
+        {"k", "s"},
+        {makeFlatVector<int64_t>(keys), makeFlatVector<StringView>(strs)}));
+    input.pids.push_back(std::move(pids));
+  }
+
+  auto emp = std::make_shared<memory::sparksql::ExecutionMemoryPool>(
+      /*maxTaskNumber=*/1, memory::sparksql::DynamicMemoryQuotaManagerOption{});
+  emp->setPoolSize(kTaskPoolBytes);
+  auto tmm = std::make_shared<memory::sparksql::TaskMemoryManager>(
+      emp, /*taskAttemptId=*/18);
+  auto spiller = std::make_shared<TestShuffleSpiller>();
+
+  memory::sparksql::NativeMemoryManagerFactoryParam param{
+      .name = "CelebornShuffleWriter_TID_18",
+      .memoryIsolation = false,
+      .conservativeTaskOffHeapMemorySize = 0,
+      .overAcquiredRatio = 0.3,
+      .taskMemoryManager = tmm,
+      .sessionConf = {
+          {memory::sparksql::ConfigurationResolver::kDynamicMemoryQuotaManager,
+           "true"}}};
+  std::unique_ptr<memory::sparksql::BoltMemoryManagerHolder> holder(
+      memory::sparksql::NativeMemoryManagerFactory::create(param, {spiller}));
+  spiller->holder = holder.get();
+
+  auto options = writerOptions(kPartitions, /*rss=*/true);
+  options.cellOptions.enableStringDictionary = false;
+  options.cellOptions.cellMemorySpillRatio = 0.0;
+  options.cellOptions.partitionSealBytes = 64 << 20;
+
+  test::WrittenShuffle written;
+  {
+    auto manager = holder->getManager();
+    auto leafPool = manager->getLeafMemoryPool();
+    CellShuffleWriter writer(
+        options, leafPool.get(), manager->getArrowMemoryPool());
+    spiller->writer = &writer;
+    written = test::writeShuffle(writer, options, input, pool());
+    spiller->writer = nullptr;
+  }
+
+  EXPECT_GT(spiller->spillCalls, 0);
+  EXPECT_GT(spiller->totalSpilled, 0);
+  EXPECT_GT(written.metrics.spillCount, 0);
+  test::expectReadsBack(input, written, arrow::Compression::LZ4_FRAME, pool());
+
+  holder.reset();
+  memory::sparksql::MemoryTargetBuilder::invalidate(tmm, false, 0);
+  tmm.reset();
+  EXPECT_EQ(emp->memoryUsed(), 0);
+}
+
+TEST_F(CellWriterTest, localSealAndStopSucceedAtPoolCapWithCacheOnlyAndDict) {
+  std::mt19937 rng(131);
+
+  // 1. Tiny window where cells_.totalBytes() == 0 (rows live solely in caches)
+  // sealed via SealReason::kComposite (flushOrdinary) and finalized at stop().
+  {
+    constexpr int32_t kTinyPartitions = 8;
+    const std::vector<bool> isComposite = {false, true, false};
+    ShuffleInput input;
+    input.data.push_back(makeRowVector(
+        {"k", "s"},
+        {makeFlatVector<int64_t>({10, 20, 30, 40}),
+         makeFlatVector<std::string>({"aa", "bb", "cc", "dd"})}));
+    input.pids.push_back({0, 1, 2, 3});
+    input.data.push_back(makeRowVector(
+        {"k", "s"},
+        {makeFlatVector<int64_t>({50}),
+         makeFlatVector<std::string>({"comp"})}));
+    input.pids.push_back({4});
+    input.data.push_back(makeRowVector(
+        {"k", "s"},
+        {makeFlatVector<int64_t>({11, 21, 31, 41}),
+         makeFlatVector<std::string>({"ee", "ff", "gg", "hh"})}));
+    input.pids.push_back({0, 1, 2, 3});
+
+    const auto rowType = asRowType(input.data[0]->type());
+    std::vector<std::vector<test::RowRef>> expected[2];
+    for (auto& rows : expected) {
+      rows.resize(kTinyPartitions);
+    }
+    for (size_t batch = 0; batch < isComposite.size(); ++batch) {
+      for (vector_size_t row = 0; row < input.data[batch]->size(); ++row) {
+        expected[isComposite[batch]][input.pids[batch][row]].emplace_back(
+            input.data[batch].get(), row);
+      }
+    }
+
+    auto options = writerOptions(kTinyPartitions, /*rss=*/false);
+    options.cellOptions.enableStringDictionary = false;
+    const auto written = test::writeShuffle(
+        options, input, pool(), [&](size_t batch) -> RowVectorPtr {
+          if (isComposite[batch]) {
+            return test::makeComposite(
+                input.pids[batch], input.data[batch], pool());
+          }
+          return test::withPid(input.pids[batch], input.data[batch], pool());
+        });
+    EXPECT_GE(written.metrics.spillCount, 1);
+
+    const auto codec = test::lz4Codec();
+    for (int32_t pid = 0; pid < kTinyPartitions; ++pid) {
+      const auto reader = test::makeReader(
+          test::partitionStreams(written, pid),
+          rowType,
+          codec.get(),
+          pool(),
+          100,
+          1 << 20);
+      std::vector<RowVectorPtr> batches[2];
+      while (auto batch = reader->next()) {
+        if (RowVector::isComposite(batch)) {
+          batches[1].push_back(test::compositeRows(rowType, batch, pool()));
+        } else {
+          batches[0].push_back(std::move(batch));
+        }
+      }
+      if (pid < 4) {
+        EXPECT_FALSE(batches[0].empty());
+        EXPECT_TRUE(batches[1].empty());
+      } else if (pid == 4) {
+        EXPECT_TRUE(batches[0].empty());
+        EXPECT_FALSE(batches[1].empty());
+      } else {
+        EXPECT_TRUE(batches[0].empty());
+        EXPECT_TRUE(batches[1].empty());
+      }
+      test::expectPartitionRows(expected[0][pid], batches[0], pid, 100);
+      test::expectPartitionRows(expected[1][pid], batches[1], pid, 100);
+    }
+  }
+
+  // 2. Dictionary (both kDict and kFallback) + nullable + all-null columns at
+  // tight pool cap right before stop().
+  {
+    constexpr int32_t kPartitions = 2048;
+    constexpr int64_t kInitialCap = 256 << 20;
+    ShuffleInput input;
+    const auto makeBatch = [&](bool probeBatch) {
+      constexpr vector_size_t kRows = 8192;
+      std::vector<int32_t> pids(kRows);
+      std::vector<std::optional<int64_t>> allNulls(kRows, std::nullopt);
+      std::vector<std::optional<int32_t>> nullableInts(kRows);
+      std::vector<std::string> storage(kRows);
+      std::vector<std::optional<StringView>> strs(kRows);
+      for (vector_size_t row = 0; row < kRows; ++row) {
+        const int32_t pid = row % kPartitions;
+        pids[row] = pid;
+        if (row % 5 != 0) {
+          nullableInts[row] = row * 7;
+        }
+        if (row % 11 == 0) {
+          strs[row] = std::nullopt;
+        } else if (probeBatch) {
+          storage[row] = fmt::format("dict_{}", row % 8);
+          strs[row] = StringView(storage[row]);
+        } else if ((pid & 1) != 0) {
+          storage[row] = fmt::format("fb_{:05d}_", pid) +
+              std::string(180, static_cast<char>('a' + (pid % 26)));
+          strs[row] = StringView(storage[row]);
+        } else {
+          storage[row] = fmt::format("dict_{}", (pid + row) % 8);
+          strs[row] = StringView(storage[row]);
+        }
+      }
+      input.data.push_back(makeRowVector(
+          {"n", "i", "s"},
+          {makeNullableFlatVector<int64_t>(allNulls),
+           makeNullableFlatVector<int32_t>(nullableInts),
+           makeNullableFlatVector<StringView>(strs)}));
+      input.pids.push_back(std::move(pids));
+    };
+
+    makeBatch(/*probeBatch=*/true);
+    makeBatch(/*probeBatch=*/false);
+    makeBatch(/*probeBatch=*/false);
+
+    auto root = memory::memoryManager()->addRootPool(
+        "localStopAtCapWithDict", kInitialCap);
+    auto leaf = root->addLeafChild("writer");
+    auto options = writerOptions(kPartitions, /*rss=*/false);
+    options.cellOptions.enableStringDictionary = true;
+    const int64_t spillPoolBefore =
+        memory::spillMemoryPool()->stats().currentBytes;
+
+    test::WrittenShuffle written;
+    {
+      CellShuffleWriter writer(
+          options, leaf.get(), arrow::default_memory_pool());
+      for (size_t batch = 0; batch < input.data.size(); ++batch) {
+        const auto rv =
+            test::withPid(input.pids[batch], input.data[batch], pool());
+        ASSERT_TRUE(writer.split(rv, 0).ok());
+      }
+      static_cast<memory::MemoryPoolImpl*>(root.get())
+          ->testingSetCapacity(root->reservedBytes());
+      const int64_t peakBeforeStop = leaf->peakBytes();
+      ASSERT_TRUE(writer.stop().ok());
+      EXPECT_EQ(leaf->peakBytes(), peakBeforeStop);
+      EXPECT_EQ(
+          memory::spillMemoryPool()->stats().currentBytes, spillPoolBefore);
+
+      written.metrics = writer.metrics();
+      written.partitions = test::partitionBytes(
+          options, written.metrics.partitionLengths, &written.pushes);
+    }
+    EXPECT_GT(written.metrics.dictionaryMatchedRows, 0);
+    EXPECT_GT(written.metrics.dictionaryFallbackRows, 0);
+    test::expectReadsBack(
+        input, written, arrow::Compression::LZ4_FRAME, pool());
+  }
+
+  // 3. Partial partition seals with shuffleCheckRatio = 1.0 and dictionary
+  // both disabled and enabled.
+  {
+    constexpr int32_t kPartitions = 64;
+    for (const bool enableDict : {false, true}) {
+      SCOPED_TRACE(fmt::format("partialSeal_enableDict={}", enableDict));
+      ShuffleInput input;
+      for (int batch = 0; batch < 4; ++batch) {
+        constexpr vector_size_t kRows = 2048;
+        std::vector<int32_t> pids(kRows);
+        std::vector<int64_t> keys(kRows);
+        std::vector<std::optional<int32_t>> ints(kRows);
+        std::vector<std::string> storage(kRows);
+        std::vector<StringView> strs(kRows);
+        for (vector_size_t row = 0; row < kRows; ++row) {
+          const int32_t pid =
+              (row % 4 == 0) ? 0 : 1 + (row % (kPartitions - 1));
+          pids[row] = pid;
+          keys[row] = static_cast<int64_t>(rng());
+          if (row % 9 != 0) {
+            ints[row] = static_cast<int32_t>(batch * kRows + row);
+          }
+          if (batch == 0 || (enableDict && pid != 0 && (pid & 1) == 0)) {
+            storage[row] = fmt::format("dict_{}", row % 8);
+          } else {
+            storage[row] = fmt::format("fb_{:04d}_", pid) +
+                std::string(160, static_cast<char>('a' + (pid % 26)));
+          }
+          strs[row] = StringView(storage[row]);
+        }
+        input.data.push_back(makeRowVector(
+            {"k", "i", "s"},
+            {makeFlatVector<int64_t>(keys),
+             makeNullableFlatVector<int32_t>(ints),
+             makeFlatVector<StringView>(strs)}));
+        input.pids.push_back(std::move(pids));
+      }
+      auto options = writerOptions(kPartitions, /*rss=*/false);
+      options.cellOptions.enableStringDictionary = enableDict;
+      options.cellOptions.partitionSealBytes = 32 << 10;
+      options.shuffleCheckRatio = 1.0;
+      options.shuffleCheckMaxColumns = 4;
+      options.taskAttemptId = 7;
+
+      const auto written = test::writeShuffle(options, input, pool());
+      EXPECT_GT(written.metrics.spillCount, 0);
+      test::expectReadsBack(
+          input, written, arrow::Compression::LZ4_FRAME, pool());
+    }
+  }
 }
 
 } // namespace

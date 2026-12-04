@@ -72,8 +72,7 @@ CellShuffleWriter::CellShuffleWriter(
         *blocks_,
         &layout_,
         options_.partitionWriterOptions,
-        options_.cellOptions,
-        boltPool_);
+        options_.cellOptions);
   } else {
     // Ordinary and composite outputs share one spill file and memory budget.
     const int64_t spillMemoryBytes = options_.cellOptions.spillMemoryBytes;
@@ -89,8 +88,7 @@ CellShuffleWriter::CellShuffleWriter(
         *spillFile_,
         &layout_,
         options_.cellOptions,
-        options_.partitionWriterOptions,
-        boltPool_);
+        options_.partitionWriterOptions);
     blocks_ = std::move(blocks);
   }
 }
@@ -286,7 +284,9 @@ arrow::Status CellShuffleWriter::splitOrdinary(
     const int64_t cap = memorySpillThresholdBytes_;
     if ((cap > 0 && allocator_->allocatedBytes() + sliceBytes > cap) ||
         !boltPool_->maybeReserve(sliceBytes + pushBytes)) {
-      releaseWindow(SealReason::kReserveFailed);
+      if (splitter_->hasWindowRows()) {
+        releaseWindow(SealReason::kReserveFailed);
+      }
     }
   };
   constexpr int64_t maxBytes = kMaxShuffleWriterBatchBytes;

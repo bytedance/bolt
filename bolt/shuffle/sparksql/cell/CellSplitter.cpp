@@ -618,10 +618,12 @@ void CellSplitter::split(const SplitBatch& batch) {
 }
 
 CellWindowInput CellSplitter::windowInput(
-    ColumnPositionCounts positions) const {
+    ColumnPositionCounts positions,
+    const CellStreamTail* tail) const {
   BOLT_CHECK(positions.empty() || positions.size() == layout_.numColumns());
   CellWindowInput in;
   in.cells = &cells_;
+  in.tail = tail;
   in.nulls = &nulls_;
   in.layout = &layout_;
   in.rowCounts = windowRowCounts_;
@@ -654,13 +656,16 @@ void CellSplitter::releaseCells(const uint8_t* partitionMask) {
   }
 }
 
-void CellSplitter::drainCells(const uint8_t* partitionMask) {
+void CellSplitter::drainCells(
+    const uint8_t* partitionMask,
+    const CellStreamTail* tail) {
   writingOutput_ = true;
   SCOPE_EXIT {
     writingOutput_ = false;
   };
-  // Runs write only data cells; they do not summarize column nulls.
-  auto in = windowInput({});
+  // Runs write only data cells (and staged cache tail when sealing); they do
+  // not summarize column nulls.
+  auto in = windowInput({}, tail);
   in.runPartitions = partitionMask;
   output_.spillCells(in);
   releaseCells(partitionMask);
@@ -742,25 +747,28 @@ uint32_t CellSplitter::sealPartitionsOver(
 void CellSplitter::seal(
     const uint8_t* partitionMask,
     ColumnPositionCounts positions) {
-  // Cache flushes can grow cells and trigger a Run spill. Only protect the
-  // actual output call, after all cache residues have been committed.
-  flushCaches(partitionMask);
+  const TailView tail(*this);
   const bool sealsResident = output_.sealsResidentCells();
-  if (!sealsResident && cells_.totalBytes() > 0) {
-    drainCells(partitionMask);
+  if (!sealsResident) {
+    // Always drain when sealing a non-resident output even if
+    // cells_.totalBytes() == 0, because unspilled tail bytes may live
+    // solely in caches.
+    drainCells(partitionMask, &tail);
   }
   {
     writingOutput_ = true;
     SCOPE_EXIT {
       writingOutput_ = false;
     };
-    auto in = windowInput(positions);
+    auto in = windowInput(positions, sealsResident ? &tail : nullptr);
     in.sealPartitions = partitionMask;
     output_.sealPayloads(in);
   }
   if (sealsResident) {
     releaseCells(partitionMask);
   }
+  observeCachesForCheck(partitionMask);
+  commitDictStatsAndClearCaches(partitionMask);
   if (partitionMask == nullptr) {
     resetWindow();
   } else {
@@ -773,16 +781,29 @@ void CellSplitter::finish(
     ShuffleWriterMetrics& metrics,
     ColumnPositionCounts positions) {
   BOLT_CHECK(!writingOutput_, "cannot finish during output");
-  if (hasWindowRows()) {
-    flushCaches();
+  const bool hasRows = hasWindowRows();
+  if (hasRows) {
+    observeCachesForCheck(nullptr);
   }
   if (streamCheck_ != nullptr) {
     streamCheck_->finishStream();
   }
 
-  // Capture utilization after cache flushes, before resident data is released.
+  const TailView tail(*this);
+  uint64_t dataBytes = cells_.totalBytes();
+  if (hasRows) {
+    for (uint32_t pid = 0; pid < numPartitions_; ++pid) {
+      if (windowRowCounts_[pid] == 0) {
+        continue;
+      }
+      for (uint32_t s = 0; s < numStreams_; ++s) {
+        dataBytes += tail.tailBytes(pid, s);
+      }
+    }
+  }
+
+  // Capture utilization including staged tail bytes, before release.
   const int64_t chunkBytes = allocator_.allocatedBytes();
-  const int64_t dataBytes = static_cast<int64_t>(cells_.totalBytes());
   const auto* pool = arena_.pool();
   LOG(INFO) << "CellShuffleWriter memory: chunks=" << (chunkBytes >> 20)
             << "MB, data=" << (dataBytes >> 20) << "MB ("
@@ -792,13 +813,19 @@ void CellSplitter::finish(
             << "MB, pool used=" << (pool->usedBytes() >> 20)
             << "MB, pool peak=" << (pool->peakBytes() >> 20) << "MB";
 
-  writingOutput_ = true;
-  SCOPE_EXIT {
-    writingOutput_ = false;
-  };
-  // Preserve direct output of the resident window, even if earlier Runs
-  // exist. Finalization does not force an extra spill or sealed window.
-  output_.finalize(windowInput(positions), metrics);
+  {
+    writingOutput_ = true;
+    SCOPE_EXIT {
+      writingOutput_ = false;
+    };
+    // Preserve direct output of the resident window, even if earlier Runs
+    // exist. Finalization does not force an extra spill or sealed window.
+    output_.finalize(
+        windowInput(positions, hasRows ? &tail : nullptr), metrics);
+  }
+  if (hasRows) {
+    commitDictStatsAndClearCaches(nullptr);
+  }
   for (uint32_t col = 0; col < layout_.numColumns(); ++col) {
     if (!isDictEnabled(col)) {
       continue;
@@ -815,82 +842,125 @@ void CellSplitter::finish(
   resetWindow();
 }
 
-void CellSplitter::flushCaches(const uint8_t* partitionMask) {
-  const auto skip = [partitionMask](uint32_t pid) {
-    return partitionMask != nullptr && partitionMask[pid] == 0;
+uint32_t CellSplitter::readStreamTail(
+    uint32_t pid,
+    uint32_t stream,
+    uint8_t* buf,
+    const char*& outData) const {
+  const auto& info = layout_.stream(stream);
+  const uint32_t col = info.column;
+  if (isDictEnabled(col)) {
+    const DictState& st = dictStates_[col][pid];
+    if (st.mode == DictState::Mode::kDict) {
+      if (st.matched == 0) {
+        BOLT_DCHECK_EQ(cursors(stream)[pid], 0);
+        return 0;
+      }
+      if (stream == layout_.firstStream(col)) {
+        const uint8_t len = cursors(stream)[pid];
+        if (len == 0) {
+          return 0;
+        }
+        outData = cacheLine(stream, pid);
+        return len;
+      }
+      const uint32_t serialized = cursors(stream)[pid];
+      ::memcpy(buf, cacheLine(stream, pid), serialized);
+      buf[serialized] = kDictLastMarker;
+      memory::storeUnaligned<uint32_t>(buf + serialized + 1, st.matched);
+      outData = reinterpret_cast<const char*>(buf);
+      return serialized + 5;
+    }
+  }
+
+  const uint8_t len = cursors(stream)[pid];
+  if (len == 0) {
+    return 0;
+  }
+  const char* line = cacheLine(stream, pid);
+  if (info.kind != StreamKind::kEncoded) {
+    outData = line;
+    return len;
+  }
+  const bool full = len == kCacheLineBytes;
+  const auto encode = [&]<typename T>() {
+    const auto* values = reinterpret_cast<const T*>(line);
+    return full ? encodeBlockFull<T>(values, buf)
+                : encodeBlock<T>(values, len / sizeof(T), buf);
   };
-  // Dictionary columns first: a partition still in dictionary mode has raw
-  // index bytes in its length cache (flushed raw, so the generic loop below
-  // sees an empty cursor and cannot re-encode them) and owes the closing
-  // 0xFF framing to its data stream. A partition with no indexed row wrote
-  // nothing and gets no framing (an empty-stream column).
+  uint32_t bytes = 0;
+  switch (layout_.rowType()->childAt(col)->kind()) {
+    case TypeKind::SMALLINT:
+      bytes = encode.template operator()<int16_t>();
+      break;
+    case TypeKind::INTEGER:
+      bytes = encode.template operator()<int32_t>();
+      break;
+    case TypeKind::BIGINT:
+    case TypeKind::TIMESTAMP:
+    case TypeKind::VARCHAR:
+    case TypeKind::VARBINARY:
+      bytes = encode.template operator()<int64_t>();
+      break;
+    default:
+      BOLT_UNREACHABLE();
+  }
+  outData = reinterpret_cast<const char*>(buf);
+  return bytes;
+}
+
+void CellSplitter::observeCachesForCheck(const uint8_t* partitionMask) {
+  if (streamCheck_ == nullptr) {
+    return;
+  }
+  for (uint32_t stream = 0; stream < numStreams_; ++stream) {
+    const auto& info = layout_.stream(stream);
+    if (!streamCheck_->checksColumn(info.column)) {
+      continue;
+    }
+    BOLT_DCHECK(!isDictEnabled(info.column));
+    const uint8_t* cur = cursors(stream);
+    for (uint32_t pid = 0; pid < numPartitions_; ++pid) {
+      if (cur[pid] == 0 ||
+          (partitionMask != nullptr && partitionMask[pid] == 0)) {
+        continue;
+      }
+      streamCheck_->beforeStreamFlush(
+          info.column, pid, cacheLine(stream, pid), cur[pid]);
+    }
+  }
+}
+
+void CellSplitter::commitDictStatsAndClearCaches(const uint8_t* partitionMask) {
   for (uint32_t col = 0; col < layout_.numColumns(); ++col) {
     if (!isDictEnabled(col)) {
       continue;
     }
-    const uint32_t lengthStream = layout_.firstStream(col);
-    const uint32_t dataStream = lengthStream + 1;
-    uint8_t* lengthCur = cursors(lengthStream);
-    uint8_t* dataCur = cursors(dataStream);
-    auto* states = dictStates_[col].data();
+    const auto* states = dictStates_[col].data();
+    auto& stats = dictStats_[col];
     for (uint32_t pid = 0; pid < numPartitions_; ++pid) {
-      if (skip(pid)) {
+      if (partitionMask != nullptr && partitionMask[pid] == 0) {
         continue;
       }
-      DictState& st = states[pid];
-      if (st.mode != DictState::Mode::kDict) {
-        continue; // demoted: framing closed at demote time
+      if (states[pid].mode == DictState::Mode::kDict &&
+          states[pid].matched > 0) {
+        stats.matchedRows += states[pid].matched;
       }
-      if (st.matched == 0) {
-        continue; // no value this window
-      }
-      if (lengthCur[pid] > 0) {
-        flushRaw(lengthStream, pid, cacheLine(lengthStream, pid), lengthCur);
-      }
-      // Also zeroes the data cursor, so the generic loop below cannot
-      // mistake the dictionary bytes for staged fallback chars.
-      closeDictSegment(dataStream, pid, st, dataCur, /*last=*/true);
     }
   }
+  if (numStreams_ == 0) {
+    return;
+  }
+  if (partitionMask == nullptr) {
+    ::memset(cursors_, 0, static_cast<size_t>(numPartitions_) * numStreams_);
+    return;
+  }
   for (uint32_t stream = 0; stream < numStreams_; ++stream) {
-    const auto& info = layout_.stream(stream);
     uint8_t* cur = cursors(stream);
-    const auto flush = [&]<typename T>() {
-      for (uint32_t pid = 0; pid < numPartitions_; ++pid) {
-        if (cur[pid] == 0 || skip(pid)) {
-          continue;
-        }
-        if (streamCheck_ != nullptr &&
-            streamCheck_->checksColumn(info.column)) {
-          streamCheck_->beforeStreamFlush(
-              info.column, pid, cacheLine(stream, pid), cur[pid]);
-        }
-        if constexpr (std::is_void_v<T>) {
-          flushRaw(stream, pid, cacheLine(stream, pid), cur);
-        } else {
-          flushEncoded<T>(stream, pid, cacheLine(stream, pid), cur);
-        }
+    for (uint32_t pid = 0; pid < numPartitions_; ++pid) {
+      if (partitionMask[pid] != 0) {
+        cur[pid] = 0;
       }
-    };
-    if (info.kind != StreamKind::kEncoded) {
-      flush.template operator()<void>();
-      continue;
-    }
-    switch (layout_.rowType()->childAt(info.column)->kind()) {
-      case TypeKind::SMALLINT:
-        flush.template operator()<int16_t>();
-        break;
-      case TypeKind::INTEGER:
-        flush.template operator()<int32_t>();
-        break;
-      case TypeKind::BIGINT:
-      case TypeKind::TIMESTAMP:
-      case TypeKind::VARCHAR:
-      case TypeKind::VARBINARY:
-        flush.template operator()<int64_t>();
-        break;
-      default:
-        BOLT_UNREACHABLE();
     }
   }
 }

@@ -23,6 +23,7 @@
 
 #include "bolt/common/base/CheckedArithmetic.h"
 #include "bolt/common/base/Exceptions.h"
+#include "bolt/common/memory/Memory.h"
 #include "bolt/shuffle/sparksql/Utils.h"
 #include "bolt/shuffle/sparksql/cell/CellEncoding.h"
 #include "bolt/shuffle/sparksql/cell/CellPayload.h"
@@ -89,8 +90,9 @@ uint64_t uncompressedRunBytes(uint32_t numStreams, uint64_t payloadBytes) {
   return combinedRunHeaderBytes(numStreams) + payloadBytes;
 }
 
-/// Writes partition `pid`'s resident cells to `sink` as one run and returns its
-/// uncompressed payload bytes; nothing written and returns 0 when it has none.
+/// Writes partition `pid`'s resident cells and optional staged cache tail to
+/// `sink` as one run and returns its uncompressed payload bytes; nothing
+/// written and returns 0 when it has none.
 uint64_t writeCells(
     RunCompressor& compressor,
     RunSink& sink,
@@ -99,8 +101,19 @@ uint64_t writeCells(
   return compressor.write(
       sink,
       in.layout->numStreams(),
-      [&](uint32_t s) { return in.cells->bytes(pid, s); },
-      [&](uint32_t s, RunPieceFn fn) { in.cells->scan(pid, s, fn); });
+      [&](uint32_t s) {
+        uint64_t bytes = in.cells->bytes(pid, s);
+        if (in.tail != nullptr) {
+          bytes += in.tail->tailBytes(pid, s);
+        }
+        return bytes;
+      },
+      [&](uint32_t s, RunPieceFn fn) {
+        in.cells->scan(pid, s, fn);
+        if (in.tail != nullptr) {
+          in.tail->scanTail(pid, s, fn);
+        }
+      });
 }
 
 } // namespace
@@ -110,13 +123,12 @@ LocalCellOutput::LocalCellOutput(
     ShuffleSpillFile& spill,
     const CellLayout* layout,
     CellShuffleOptions cellOptions,
-    PartitionWriterOptions options,
-    memory::MemoryPool* pool)
+    PartitionWriterOptions options)
     : PartialSpiller(spill),
       composite_(composite),
       options_(std::move(options)),
       layout_(layout),
-      pool_(pool),
+      spillPool_(memory::spillMemoryPool()),
       compressor_(options_, cellOptions, &compressTimeNs_) {}
 
 void LocalCellOutput::appendSegment(uint32_t pid, SpillSegment segment) {
@@ -209,8 +221,8 @@ void LocalCellOutput::sealPayloads(const CellWindowInput& in) {
     }
     payload.rows = in.rowCounts[pid];
     payload.variableBytes = in.variableBytes[pid];
-    resetBuffer(scratch_, 0, pool_);
-    buildNullBody(in, pid, payload.rows, scratch_, pool_);
+    resetBuffer(scratch_, 0, spillPool_);
+    buildNullBody(in, pid, payload.rows, scratch_, spillPool_);
     payload.nullDecodedSize = compressor_.compressNullBody(scratch_, 0);
     payload.nullOffset = spill_.end();
     const size_t nullBytes = scratch_ ? scratch_->size() : 0;
@@ -226,6 +238,7 @@ void LocalCellOutput::sealPayloads(const CellWindowInput& in) {
   }
   // A seal exists to free memory: hand the workspace capacity back too.
   compressor_.releaseBuffers();
+  scratch_.reset();
   spill_.flush();
   ++numSeals_;
 }
@@ -244,21 +257,21 @@ void LocalCellOutput::writeSealedPayload(
       payload.segmentCount,
       kMaxPayloadRuns);
   const uint32_t runCount = payload.segmentCount;
-  resetBuffer(scratch_, 0, pool_);
+  resetBuffer(scratch_, 0, spillPool_);
   appendBlockKind();
-  appendLe32(scratch_, rows, pool_);
-  appendLe32(scratch_, runCount, pool_);
-  appendLe64(scratch_, payload.variableBytes, pool_);
-  appendLe32(scratch_, payload.nullLength, pool_);
-  appendLe32(scratch_, payload.nullDecodedSize, pool_);
+  appendLe32(scratch_, rows, spillPool_);
+  appendLe32(scratch_, runCount, spillPool_);
+  appendLe64(scratch_, payload.variableBytes, spillPool_);
+  appendLe32(scratch_, payload.nullLength, spillPool_);
+  appendLe32(scratch_, payload.nullDecodedSize, spillPool_);
   const size_t nullAt = scratch_->size();
   resizeBuffer(
-      scratch_, checkedPlus<size_t>(nullAt, payload.nullLength), pool_);
+      scratch_, checkedPlus<size_t>(nullAt, payload.nullLength), spillPool_);
   spill_.read(
       payload.nullOffset,
       scratch_->asMutable<char>() + nullAt,
       payload.nullLength);
-  appendBytes(scratch_, encodingTags.data(), encodingTags.size(), pool_);
+  appendBytes(scratch_, encodingTags.data(), encodingTags.size(), spillPool_);
   // The raw length counts the null body at its decompressed size.
   rawBytesWritten_ += scratch_->size() +
       (payload.nullDecodedSize == 0
@@ -307,10 +320,10 @@ void LocalCellOutput::writeOpenPayload(
       kMaxPayloadRuns);
   const auto runCount = static_cast<uint32_t>(runs);
 
-  resetBuffer(scratch_, 0, pool_);
+  resetBuffer(scratch_, 0, spillPool_);
   appendBlockKind();
   rawBytesWritten_ +=
-      appendPayloadPrefix(in, pid, runCount, compressor_, scratch_, pool_);
+      appendPayloadPrefix(in, pid, runCount, compressor_, scratch_, spillPool_);
   rawBytesWritten_ += scratch_->size();
   out.write(scratch_->as<char>(), scratch_->size());
   // Mid-window spilled runs first (they hold the older blocks), the
@@ -326,7 +339,7 @@ void LocalCellOutput::writeOpenPayload(
 
 void LocalCellOutput::appendBlockKind() {
   const auto kind = static_cast<uint8_t>(ShuffleBlockKind::kCellPayload);
-  appendBytes(scratch_, &kind, 1, pool_);
+  appendBytes(scratch_, &kind, 1, spillPool_);
 }
 
 void LocalCellOutput::finalize(
@@ -384,11 +397,10 @@ RssCellOutput::RssCellOutput(
     PartitionBlockOutput& blocks,
     const CellLayout* layout,
     const PartitionWriterOptions& options,
-    const CellShuffleOptions& cellOptions,
-    memory::MemoryPool* pool)
+    const CellShuffleOptions& cellOptions)
     : blocks_(blocks),
       layout_(layout),
-      pool_(pool),
+      spillPool_(memory::spillMemoryPool()),
       compressor_(options, cellOptions, &compressTimeNs_),
       rawPartitionLengths_(options.numPartitions, 0) {}
 
@@ -421,14 +433,14 @@ void RssCellOutput::buildPayload(
     BufferPtr& payload) {
   const uint32_t numStreams = layout_->numStreams();
   const uint64_t total = residentBytes(in, pid);
-  resetBuffer(payload, 0, pool_);
+  resetBuffer(payload, 0, spillPool_);
   const auto kind = static_cast<uint8_t>(ShuffleBlockKind::kCellPayload);
-  appendBytes(payload, &kind, 1, pool_);
+  appendBytes(payload, &kind, 1, spillPool_);
   uint64_t raw = appendPayloadPrefix(
-      in, pid, total > 0 ? 1 : 0, compressor_, payload, pool_);
+      in, pid, total > 0 ? 1 : 0, compressor_, payload, spillPool_);
   raw += payload->size();
   if (total > 0) {
-    BufferRunSink sink(payload, pool_);
+    BufferRunSink sink(payload, spillPool_);
     writeCells(compressor_, sink, in, pid);
     raw += uncompressedRunBytes(numStreams, total);
   }
