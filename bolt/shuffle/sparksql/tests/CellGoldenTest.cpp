@@ -853,8 +853,9 @@ TEST_F(CellGoldenTest, flatSchemasKeepTheirBytes) {
   // Wide values are packed at whole bytes (kExactPackMaxBits,
   // kBigintPlainMinBits). The spill records also reflect full-line string
   // staging, including unaligned dictionary fallback tails, which changes
-  // when cell allocations trigger Run spills, and seal()/finish() stream
-  // staged cache tails directly without flushing into cells.
+  // when cell allocations trigger Run spills, and seal()/finish() flush
+  // cache tails into existing cells or a spill-pool tail without allocating
+  // new chunks.
   static const Golden kGolden[] = {
       {"p1_none", 2517475, 0x07f6b3fc3787bd08ULL},
       {"p7_lz4", 2246101, 0x273936088c570966ULL},
