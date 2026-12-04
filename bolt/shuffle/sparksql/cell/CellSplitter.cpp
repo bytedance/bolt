@@ -40,6 +40,9 @@ namespace {
 /// the very last line into this padding rather than past the allocation.
 constexpr size_t kCacheTailPadding = 16;
 
+constexpr size_t kTailScratchBytes =
+    std::max<size_t>(kMaxBlockBytes, kDictSerializedBudget + 1 + 1 + 4);
+
 #if defined(__SSE2__)
 /// The 16-byte probe needle of a value of 8 to 12 characters, inline in its
 /// StringView: [size][chars][zeros]. The view's 16 bytes are (size u32)
@@ -619,7 +622,7 @@ void CellSplitter::split(const SplitBatch& batch) {
 
 CellWindowInput CellSplitter::windowInput(
     ColumnPositionCounts positions,
-    const CellStreamTail* tail) const {
+    const CellSplitter* tail) const {
   BOLT_CHECK(positions.empty() || positions.size() == layout_.numColumns());
   CellWindowInput in;
   in.cells = &cells_;
@@ -658,7 +661,7 @@ void CellSplitter::releaseCells(const uint8_t* partitionMask) {
 
 void CellSplitter::drainCells(
     const uint8_t* partitionMask,
-    const CellStreamTail* tail) {
+    const CellSplitter* tail) {
   writingOutput_ = true;
   SCOPE_EXIT {
     writingOutput_ = false;
@@ -747,20 +750,19 @@ uint32_t CellSplitter::sealPartitionsOver(
 void CellSplitter::seal(
     const uint8_t* partitionMask,
     ColumnPositionCounts positions) {
-  const TailView tail(*this);
   const bool sealsResident = output_.sealsResidentCells();
   if (!sealsResident) {
     // Always drain when sealing a non-resident output even if
     // cells_.totalBytes() == 0, because unspilled tail bytes may live
     // solely in caches.
-    drainCells(partitionMask, &tail);
+    drainCells(partitionMask, this);
   }
   {
     writingOutput_ = true;
     SCOPE_EXIT {
       writingOutput_ = false;
     };
-    auto in = windowInput(positions, sealsResident ? &tail : nullptr);
+    auto in = windowInput(positions, sealsResident ? this : nullptr);
     in.sealPartitions = partitionMask;
     output_.sealPayloads(in);
   }
@@ -789,7 +791,6 @@ void CellSplitter::finish(
     streamCheck_->finishStream();
   }
 
-  const TailView tail(*this);
   uint64_t dataBytes = cells_.totalBytes();
   if (hasRows) {
     for (uint32_t pid = 0; pid < numPartitions_; ++pid) {
@@ -797,7 +798,7 @@ void CellSplitter::finish(
         continue;
       }
       for (uint32_t s = 0; s < numStreams_; ++s) {
-        dataBytes += tail.tailBytes(pid, s);
+        dataBytes += tailBytes(pid, s);
       }
     }
   }
@@ -820,8 +821,7 @@ void CellSplitter::finish(
     };
     // Preserve direct output of the resident window, even if earlier Runs
     // exist. Finalization does not force an extra spill or sealed window.
-    output_.finalize(
-        windowInput(positions, hasRows ? &tail : nullptr), metrics);
+    output_.finalize(windowInput(positions, hasRows ? this : nullptr), metrics);
   }
   if (hasRows) {
     commitDictStatsAndClearCaches(nullptr);
@@ -840,6 +840,22 @@ void CellSplitter::finish(
   }
   releaseCells(nullptr);
   resetWindow();
+}
+
+uint32_t CellSplitter::tailBytes(uint32_t pid, uint32_t stream) const {
+  uint8_t buf[kTailScratchBytes];
+  const char* data = nullptr;
+  return readStreamTail(pid, stream, buf, data);
+}
+
+void CellSplitter::scanTail(uint32_t pid, uint32_t stream, RunPieceFn fn)
+    const {
+  uint8_t buf[kTailScratchBytes];
+  const char* data = nullptr;
+  const uint32_t bytes = readStreamTail(pid, stream, buf, data);
+  if (bytes > 0) {
+    fn(data, bytes);
+  }
 }
 
 uint32_t CellSplitter::readStreamTail(

@@ -27,6 +27,7 @@
 #include <type_traits>
 
 #include <fmt/format.h>
+#include <folly/ScopeGuard.h>
 
 #include "bolt/common/base/MemoryCopy.h"
 #include "bolt/common/base/tests/GTestUtils.h"
@@ -3452,8 +3453,10 @@ TEST_F(CellWriterTest, celebornReclaimSucceedsWhenPoolAtCap) {
           static_cast<memory::MemoryPoolImpl*>(root.get())
               ->testingSetCapacity(root->reservedBytes());
           const int64_t peakBefore = leaf->peakBytes();
+          const uint64_t cumulativeBefore = leaf->stats().cumulativeBytes;
           ASSERT_TRUE(writer.reclaimFixedSize(1LL << 30, &freed).ok());
           EXPECT_EQ(leaf->peakBytes(), peakBefore);
+          EXPECT_EQ(leaf->stats().cumulativeBytes, cumulativeBefore);
           EXPECT_GE(freed, 8 << 20);
           EXPECT_GT(client.numPushes, 0);
           EXPECT_EQ(
@@ -3467,8 +3470,10 @@ TEST_F(CellWriterTest, celebornReclaimSucceedsWhenPoolAtCap) {
       static_cast<memory::MemoryPoolImpl*>(root.get())
           ->testingSetCapacity(root->reservedBytes());
       peakBeforeStop = leaf->peakBytes();
+      const uint64_t cumulativeBeforeStop = leaf->stats().cumulativeBytes;
       ASSERT_TRUE(writer.stop().ok());
       EXPECT_EQ(leaf->peakBytes(), peakBeforeStop);
+      EXPECT_EQ(leaf->stats().cumulativeBytes, cumulativeBeforeStop);
       EXPECT_EQ(
           memory::spillMemoryPool()->stats().currentBytes, spillPoolBefore);
 
@@ -3543,47 +3548,53 @@ TEST_F(CellWriterTest, celebornSyncReclaimInsideMaybeReserveSucceeds) {
   auto emp = std::make_shared<memory::sparksql::ExecutionMemoryPool>(
       /*maxTaskNumber=*/1, memory::sparksql::DynamicMemoryQuotaManagerOption{});
   emp->setPoolSize(kTaskPoolBytes);
-  auto tmm = std::make_shared<memory::sparksql::TaskMemoryManager>(
-      emp, /*taskAttemptId=*/18);
-  auto spiller = std::make_shared<TestShuffleSpiller>();
-
-  memory::sparksql::NativeMemoryManagerFactoryParam param{
-      .name = "CelebornShuffleWriter_TID_18",
-      .memoryIsolation = false,
-      .conservativeTaskOffHeapMemorySize = 0,
-      .overAcquiredRatio = 0.3,
-      .taskMemoryManager = tmm,
-      .sessionConf = {
-          {memory::sparksql::ConfigurationResolver::kDynamicMemoryQuotaManager,
-           "true"}}};
-  std::unique_ptr<memory::sparksql::BoltMemoryManagerHolder> holder(
-      memory::sparksql::NativeMemoryManagerFactory::create(param, {spiller}));
-  spiller->holder = holder.get();
-
-  auto options = writerOptions(kPartitions, /*rss=*/true);
-  options.cellOptions.enableStringDictionary = false;
-  options.cellOptions.cellMemorySpillRatio = 0.0;
-  options.cellOptions.partitionSealBytes = 64 << 20;
 
   test::WrittenShuffle written;
   {
+    auto tmm = std::make_shared<memory::sparksql::TaskMemoryManager>(
+        emp, /*taskAttemptId=*/18);
+    SCOPE_EXIT {
+      memory::sparksql::MemoryTargetBuilder::invalidate(tmm, false, 0);
+    };
+    auto spiller = std::make_shared<TestShuffleSpiller>();
+
+    memory::sparksql::NativeMemoryManagerFactoryParam param{
+        .name = "CelebornShuffleWriter_TID_18",
+        .memoryIsolation = false,
+        .conservativeTaskOffHeapMemorySize = 0,
+        .overAcquiredRatio = 0.3,
+        .taskMemoryManager = tmm,
+        .sessionConf = {
+            {memory::sparksql::ConfigurationResolver::
+                 kDynamicMemoryQuotaManager,
+             "true"}}};
+    std::unique_ptr<memory::sparksql::BoltMemoryManagerHolder> holder(
+        memory::sparksql::NativeMemoryManagerFactory::create(param, {spiller}));
+    spiller->holder = holder.get();
+    SCOPE_EXIT {
+      spiller->holder = nullptr;
+    };
+
+    auto options = writerOptions(kPartitions, /*rss=*/true);
+    options.cellOptions.enableStringDictionary = false;
+    options.cellOptions.cellMemorySpillRatio = 0.0;
+    options.cellOptions.partitionSealBytes = 64 << 20;
+
     auto manager = holder->getManager();
     auto leafPool = manager->getLeafMemoryPool();
     CellShuffleWriter writer(
         options, leafPool.get(), manager->getArrowMemoryPool());
     spiller->writer = &writer;
+    SCOPE_EXIT {
+      spiller->writer = nullptr;
+    };
     written = test::writeShuffle(writer, options, input, pool());
-    spiller->writer = nullptr;
+    EXPECT_GT(spiller->spillCalls, 0);
+    EXPECT_GT(spiller->totalSpilled, 0);
   }
 
-  EXPECT_GT(spiller->spillCalls, 0);
-  EXPECT_GT(spiller->totalSpilled, 0);
   EXPECT_GT(written.metrics.spillCount, 0);
   test::expectReadsBack(input, written, arrow::Compression::LZ4_FRAME, pool());
-
-  holder.reset();
-  memory::sparksql::MemoryTargetBuilder::invalidate(tmm, false, 0);
-  tmm.reset();
   EXPECT_EQ(emp->memoryUsed(), 0);
 }
 
@@ -3733,8 +3744,10 @@ TEST_F(CellWriterTest, localSealAndStopSucceedAtPoolCapWithCacheOnlyAndDict) {
       static_cast<memory::MemoryPoolImpl*>(root.get())
           ->testingSetCapacity(root->reservedBytes());
       const int64_t peakBeforeStop = leaf->peakBytes();
+      const uint64_t cumulativeBeforeStop = leaf->stats().cumulativeBytes;
       ASSERT_TRUE(writer.stop().ok());
       EXPECT_EQ(leaf->peakBytes(), peakBeforeStop);
+      EXPECT_EQ(leaf->stats().cumulativeBytes, cumulativeBeforeStop);
       EXPECT_EQ(
           memory::spillMemoryPool()->stats().currentBytes, spillPoolBefore);
 
@@ -3794,6 +3807,25 @@ TEST_F(CellWriterTest, localSealAndStopSucceedAtPoolCapWithCacheOnlyAndDict) {
 
       const auto written = test::writeShuffle(options, input, pool());
       EXPECT_GT(written.metrics.spillCount, 0);
+      const auto type = asRowType(input.data[0]->type());
+      const auto codec = test::lz4Codec();
+      const auto expectedRows = input.rowsOf(kPartitions);
+      EXPECT_GT(
+          test::payloadRowCounts(
+              written.partitions[0], type, codec.get(), pool())
+              .size(),
+          1u);
+      EXPECT_EQ(expectedRows[1].size(), 96u);
+      EXPECT_EQ(
+          test::payloadRowCounts(
+              written.partitions[1], type, codec.get(), pool()),
+          (std::vector<vector_size_t>{
+              static_cast<vector_size_t>(expectedRows[1].size())}));
+      EXPECT_EQ(
+          test::payloadRowCounts(
+              written.partitions[2], type, codec.get(), pool()),
+          (std::vector<vector_size_t>{
+              static_cast<vector_size_t>(expectedRows[2].size())}));
       test::expectReadsBack(
           input, written, arrow::Compression::LZ4_FRAME, pool());
     }

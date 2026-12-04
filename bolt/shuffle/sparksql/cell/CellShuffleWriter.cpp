@@ -25,6 +25,7 @@
 #include <folly/lang/Bits.h>
 
 #include "bolt/common/base/BitUtil.h"
+#include "bolt/common/memory/Memory.h"
 #include "bolt/common/memory/sparksql/ExecutionMemoryPool.h"
 #include "bolt/shuffle/sparksql/cell/CellOutput.h"
 #include "bolt/shuffle/sparksql/cell/CellPayload.h"
@@ -72,7 +73,8 @@ CellShuffleWriter::CellShuffleWriter(
         *blocks_,
         &layout_,
         options_.partitionWriterOptions,
-        options_.cellOptions);
+        options_.cellOptions,
+        memory::spillMemoryPool());
   } else {
     // Ordinary and composite outputs share one spill file and memory budget.
     const int64_t spillMemoryBytes = options_.cellOptions.spillMemoryBytes;
@@ -88,7 +90,8 @@ CellShuffleWriter::CellShuffleWriter(
         *spillFile_,
         &layout_,
         options_.cellOptions,
-        options_.partitionWriterOptions);
+        options_.partitionWriterOptions,
+        memory::spillMemoryPool());
     blocks_ = std::move(blocks);
   }
 }

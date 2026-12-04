@@ -25,6 +25,7 @@
 #include "bolt/core/Metaprogramming.h"
 #include "bolt/shuffle/sparksql/cell/CellEncoding.h"
 #include "bolt/shuffle/sparksql/cell/CellOutput.h"
+#include "bolt/shuffle/sparksql/cell/CellSplitter.h"
 #include "bolt/shuffle/sparksql/cell/RunCompressor.h"
 #include "bolt/shuffle/sparksql/compression/Codec.h"
 #include "bolt/vector/FlatVector.h"

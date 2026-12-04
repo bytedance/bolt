@@ -36,20 +36,7 @@ namespace bytedance::bolt::shuffle::sparksql::cell {
 /// call returns.
 using ColumnPositionCounts = std::span<const uint32_t* const>;
 
-/// Read-only view of staged cache residues appended after resident cells
-/// when sealing or finalizing a window. Must be idempotent because
-/// RunCompressor may scan a stream twice when compression does not shrink.
-class CellStreamTail {
- public:
-  virtual ~CellStreamTail() = default;
-
-  /// Encoded/framed tail bytes pending in caches for (pid, stream).
-  virtual uint32_t tailBytes(uint32_t pid, uint32_t stream) const = 0;
-
-  /// Emits the exact tailBytes(pid, stream) bytes for (pid, stream) to `fn`.
-  /// Emits nothing when tailBytes(pid, stream) == 0.
-  virtual void scanTail(uint32_t pid, uint32_t stream, RunPieceFn fn) const = 0;
-};
+class CellSplitter;
 
 /// What an output backend reads from the splitter when draining or sealing:
 /// the live window state. Borrowed for the duration of a call. A
@@ -59,7 +46,7 @@ struct CellWindowInput {
   const DataCells* cells;
   /// Staged cache residues appended after `cells` for each stream; non-null
   /// only for seal and finalize calls, null for mid-window Run spills.
-  const CellStreamTail* tail = nullptr;
+  const CellSplitter* tail = nullptr;
   const NullCells* nulls;
   const CellLayout* layout;
   /// Per partition: rows and string bytes of its open payload.
@@ -143,15 +130,16 @@ class LocalCellOutput final : public CellOutput, public PartialSpiller {
   /// `composite` holds the task's CompositeRowVector blocks, merged after
   /// this output's payloads in every partition; both share `spill`, which must
   /// outlive them. `options` gives the codec, the data file and the spill
-  /// directories. Transient scratch buffers and compression workspaces come
-  /// from the spill pool so seals and merges never allocate from the task
+  /// directories. `pool` supplies transient scratch buffers; callers should
+  /// pass the spill pool so seals and merges never allocate from the task
   /// pool.
   LocalCellOutput(
       PartialSpiller& composite,
       ShuffleSpillFile& spill,
       const CellLayout* layout,
       CellShuffleOptions cellOptions,
-      PartitionWriterOptions options);
+      PartitionWriterOptions options,
+      memory::MemoryPool* pool);
 
   void spillCells(const CellWindowInput& in) override;
   void sealPayloads(const CellWindowInput& in) override;
@@ -237,7 +225,7 @@ class LocalCellOutput final : public CellOutput, public PartialSpiller {
   PartialSpiller& composite_;
   const PartitionWriterOptions options_;
   const CellLayout* const layout_;
-  memory::MemoryPool* const spillPool_;
+  memory::MemoryPool* const pool_;
   /// Time metrics align with the V1/V2 partition writers and never
   /// overlap: compress = codec calls only; write = fwrite/fflush moments
   /// on the data file; evict = fwrite/fflush moments on the spill file.
@@ -282,14 +270,15 @@ class LocalCellOutput final : public CellOutput, public PartialSpiller {
 class RssCellOutput final : public CellOutput {
  public:
   /// `blocks` must outlive this object. `options` gives the codec and
-  /// `cellOptions` its mode. The single-partition push buffer and compression
-  /// workspaces come from the spill pool so seals/reclaims never allocate
-  /// from the task pool.
+  /// `cellOptions` its mode. `pool` supplies the single-partition push buffer;
+  /// callers should pass the spill pool so seals/reclaims never allocate from
+  /// the task pool.
   RssCellOutput(
       PartitionBlockOutput& blocks,
       const CellLayout* layout,
       const PartitionWriterOptions& options,
-      const CellShuffleOptions& cellOptions);
+      const CellShuffleOptions& cellOptions,
+      memory::MemoryPool* pool);
 
   bool sealsResidentCells() const override {
     return true;
@@ -315,7 +304,7 @@ class RssCellOutput final : public CellOutput {
 
   PartitionBlockOutput& blocks_;
   const CellLayout* const layout_;
-  memory::MemoryPool* const spillPool_;
+  memory::MemoryPool* const pool_;
   uint64_t compressTimeNs_{0};
   RunCompressor compressor_;
 

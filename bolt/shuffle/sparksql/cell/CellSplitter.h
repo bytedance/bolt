@@ -16,7 +16,6 @@
 
 #pragma once
 
-#include <algorithm>
 #include <optional>
 #include <span>
 
@@ -222,38 +221,20 @@ class CellSplitter {
   /// the first split.
   void enableDictionary(uint32_t col);
 
+  /// Read-only, allocation-free view of staged cache residues for `(pid,
+  /// stream)` used during seal and finish. Must be idempotent because
+  /// RunCompressor may scan a stream twice when compression does not shrink.
+  uint32_t tailBytes(uint32_t pid, uint32_t stream) const;
+
+  /// Emits the exact tailBytes(pid, stream) bytes for `(pid, stream)` to `fn`.
+  /// Emits nothing when tailBytes(pid, stream) == 0.
+  void scanTail(uint32_t pid, uint32_t stream, RunPieceFn fn) const;
+
  private:
-  /// Read-only view of staged cache residues for seal() and finish().
-  class TailView final : public CellStreamTail {
-   public:
-    explicit TailView(const CellSplitter& splitter) : splitter_(splitter) {}
-
-    uint32_t tailBytes(uint32_t pid, uint32_t stream) const override {
-      uint8_t buf[kTailScratchBytes];
-      const char* data = nullptr;
-      return splitter_.readStreamTail(pid, stream, buf, data);
-    }
-
-    void scanTail(uint32_t pid, uint32_t stream, RunPieceFn fn) const override {
-      uint8_t buf[kTailScratchBytes];
-      const char* data = nullptr;
-      const uint32_t bytes = splitter_.readStreamTail(pid, stream, buf, data);
-      if (bytes > 0) {
-        fn(data, bytes);
-      }
-    }
-
-   private:
-    static constexpr size_t kTailScratchBytes =
-        std::max<size_t>(kMaxBlockBytes, kDictSerializedBudget + 1 + 1 + 4);
-    const CellSplitter& splitter_;
-  };
-
   /// Encodes/frames the staged cache residue of `(pid, stream)` without
   /// mutating splitter state or allocating from any pool. Uses `buf` (at least
-  /// `TailView::kTailScratchBytes` bytes) when encoding/framing and sets
-  /// `outData` to either `buf` or the cache line; returns byte count (0 if
-  /// empty).
+  /// `kTailScratchBytes` bytes) when encoding/framing and sets `outData` to
+  /// either `buf` or the cache line; returns byte count (0 if empty).
   uint32_t readStreamTail(
       uint32_t pid,
       uint32_t stream,
@@ -278,7 +259,7 @@ class CellSplitter {
   /// partitions' cells (and optional staged cache tail) and recycles them.
   void drainCells(
       const uint8_t* partitionMask,
-      const CellStreamTail* tail = nullptr);
+      const CellSplitter* tail = nullptr);
 
   /// Recycles cells for the marked partitions (all when null) and clears
   /// their resident byte counts in lockstep.
@@ -289,7 +270,7 @@ class CellSplitter {
 
   CellWindowInput windowInput(
       ColumnPositionCounts positions,
-      const CellStreamTail* tail = nullptr) const;
+      const CellSplitter* tail = nullptr) const;
 
   const uint32_t* windowRowCounts(const SplitBatch& batch) const {
     return batch.windowRowCounts != nullptr ? batch.windowRowCounts

@@ -23,10 +23,10 @@
 
 #include "bolt/common/base/CheckedArithmetic.h"
 #include "bolt/common/base/Exceptions.h"
-#include "bolt/common/memory/Memory.h"
 #include "bolt/shuffle/sparksql/Utils.h"
 #include "bolt/shuffle/sparksql/cell/CellEncoding.h"
 #include "bolt/shuffle/sparksql/cell/CellPayload.h"
+#include "bolt/shuffle/sparksql/cell/CellSplitter.h"
 #include "bolt/shuffle/sparksql/compression/Compression.h"
 
 namespace bytedance::bolt::shuffle::sparksql::cell {
@@ -123,12 +123,13 @@ LocalCellOutput::LocalCellOutput(
     ShuffleSpillFile& spill,
     const CellLayout* layout,
     CellShuffleOptions cellOptions,
-    PartitionWriterOptions options)
+    PartitionWriterOptions options,
+    memory::MemoryPool* pool)
     : PartialSpiller(spill),
       composite_(composite),
       options_(std::move(options)),
       layout_(layout),
-      spillPool_(memory::spillMemoryPool()),
+      pool_(pool),
       compressor_(options_, cellOptions, &compressTimeNs_) {}
 
 void LocalCellOutput::appendSegment(uint32_t pid, SpillSegment segment) {
@@ -221,8 +222,8 @@ void LocalCellOutput::sealPayloads(const CellWindowInput& in) {
     }
     payload.rows = in.rowCounts[pid];
     payload.variableBytes = in.variableBytes[pid];
-    resetBuffer(scratch_, 0, spillPool_);
-    buildNullBody(in, pid, payload.rows, scratch_, spillPool_);
+    resetBuffer(scratch_, 0, pool_);
+    buildNullBody(in, pid, payload.rows, scratch_, pool_);
     payload.nullDecodedSize = compressor_.compressNullBody(scratch_, 0);
     payload.nullOffset = spill_.end();
     const size_t nullBytes = scratch_ ? scratch_->size() : 0;
@@ -257,21 +258,21 @@ void LocalCellOutput::writeSealedPayload(
       payload.segmentCount,
       kMaxPayloadRuns);
   const uint32_t runCount = payload.segmentCount;
-  resetBuffer(scratch_, 0, spillPool_);
+  resetBuffer(scratch_, 0, pool_);
   appendBlockKind();
-  appendLe32(scratch_, rows, spillPool_);
-  appendLe32(scratch_, runCount, spillPool_);
-  appendLe64(scratch_, payload.variableBytes, spillPool_);
-  appendLe32(scratch_, payload.nullLength, spillPool_);
-  appendLe32(scratch_, payload.nullDecodedSize, spillPool_);
+  appendLe32(scratch_, rows, pool_);
+  appendLe32(scratch_, runCount, pool_);
+  appendLe64(scratch_, payload.variableBytes, pool_);
+  appendLe32(scratch_, payload.nullLength, pool_);
+  appendLe32(scratch_, payload.nullDecodedSize, pool_);
   const size_t nullAt = scratch_->size();
   resizeBuffer(
-      scratch_, checkedPlus<size_t>(nullAt, payload.nullLength), spillPool_);
+      scratch_, checkedPlus<size_t>(nullAt, payload.nullLength), pool_);
   spill_.read(
       payload.nullOffset,
       scratch_->asMutable<char>() + nullAt,
       payload.nullLength);
-  appendBytes(scratch_, encodingTags.data(), encodingTags.size(), spillPool_);
+  appendBytes(scratch_, encodingTags.data(), encodingTags.size(), pool_);
   // The raw length counts the null body at its decompressed size.
   rawBytesWritten_ += scratch_->size() +
       (payload.nullDecodedSize == 0
@@ -320,10 +321,10 @@ void LocalCellOutput::writeOpenPayload(
       kMaxPayloadRuns);
   const auto runCount = static_cast<uint32_t>(runs);
 
-  resetBuffer(scratch_, 0, spillPool_);
+  resetBuffer(scratch_, 0, pool_);
   appendBlockKind();
   rawBytesWritten_ +=
-      appendPayloadPrefix(in, pid, runCount, compressor_, scratch_, spillPool_);
+      appendPayloadPrefix(in, pid, runCount, compressor_, scratch_, pool_);
   rawBytesWritten_ += scratch_->size();
   out.write(scratch_->as<char>(), scratch_->size());
   // Mid-window spilled runs first (they hold the older blocks), the
@@ -339,7 +340,7 @@ void LocalCellOutput::writeOpenPayload(
 
 void LocalCellOutput::appendBlockKind() {
   const auto kind = static_cast<uint8_t>(ShuffleBlockKind::kCellPayload);
-  appendBytes(scratch_, &kind, 1, spillPool_);
+  appendBytes(scratch_, &kind, 1, pool_);
 }
 
 void LocalCellOutput::finalize(
@@ -397,10 +398,11 @@ RssCellOutput::RssCellOutput(
     PartitionBlockOutput& blocks,
     const CellLayout* layout,
     const PartitionWriterOptions& options,
-    const CellShuffleOptions& cellOptions)
+    const CellShuffleOptions& cellOptions,
+    memory::MemoryPool* pool)
     : blocks_(blocks),
       layout_(layout),
-      spillPool_(memory::spillMemoryPool()),
+      pool_(pool),
       compressor_(options, cellOptions, &compressTimeNs_),
       rawPartitionLengths_(options.numPartitions, 0) {}
 
@@ -433,14 +435,14 @@ void RssCellOutput::buildPayload(
     BufferPtr& payload) {
   const uint32_t numStreams = layout_->numStreams();
   const uint64_t total = residentBytes(in, pid);
-  resetBuffer(payload, 0, spillPool_);
+  resetBuffer(payload, 0, pool_);
   const auto kind = static_cast<uint8_t>(ShuffleBlockKind::kCellPayload);
-  appendBytes(payload, &kind, 1, spillPool_);
+  appendBytes(payload, &kind, 1, pool_);
   uint64_t raw = appendPayloadPrefix(
-      in, pid, total > 0 ? 1 : 0, compressor_, payload, spillPool_);
+      in, pid, total > 0 ? 1 : 0, compressor_, payload, pool_);
   raw += payload->size();
   if (total > 0) {
-    BufferRunSink sink(payload, spillPool_);
+    BufferRunSink sink(payload, pool_);
     writeCells(compressor_, sink, in, pid);
     raw += uncompressedRunBytes(numStreams, total);
   }
