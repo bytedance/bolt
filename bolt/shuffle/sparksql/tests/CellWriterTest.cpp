@@ -3833,6 +3833,97 @@ TEST_F(CellWriterTest, localSealAndStopSucceedAtPoolCapWithCacheOnlyAndDict) {
           input, written, arrow::Compression::LZ4_FRAME, pool());
     }
   }
+
+  // 4. Local cache-only seal with in-memory spill enabled at pool cap:
+  // ShuffleSpillFile::takeBlock()'s maybeReserve() falls back cleanly to disk
+  // without allocating from leaf or OOMing, and every partition reads back.
+  {
+    constexpr int32_t kPartitions = 4;
+    const int64_t spillPoolBefore =
+        memory::spillMemoryPool()->stats().currentBytes;
+    ShuffleInput input;
+    input.data.push_back(makeRowVector(
+        {"k", "s"},
+        {makeFlatVector<int64_t>({10, 20, 30, 40}),
+         makeFlatVector<std::string>({"p0", "p1", "p2", "p3"})}));
+    input.pids.push_back({0, 1, 2, 3});
+
+    auto options = writerOptions(kPartitions, /*rss=*/false);
+    options.cellOptions.enableStringDictionary = false;
+    options.cellOptions.spillMemoryBytes = 16 << 20;
+    const auto rowType = asRowType(input.data[0]->type());
+
+    auto root = memory::memoryManager()->addRootPool(
+        "localSealInMemSpillAtCap", /*maxMemory=*/32 << 20);
+    auto leaf = root->addLeafChild("writer");
+    test::WrittenShuffle written;
+    {
+      const auto layout = CellLayout::create(rowType);
+      ShuffleSpillFile spillFile(
+          options.partitionWriterOptions,
+          "cell",
+          leaf.get(),
+          options.cellOptions.spillMemoryBytes);
+      LocalBlockOutput blocks(options.partitionWriterOptions, spillFile);
+      LocalCellOutput output(
+          blocks,
+          spillFile,
+          &layout,
+          options.cellOptions,
+          options.partitionWriterOptions,
+          memory::spillMemoryPool());
+      ChunkAllocator allocator(
+          leaf.get(), /*chunkBytes=*/4096, /*cellBytes=*/128);
+      CellSplitter splitter(
+          layout, kPartitions, allocator, output, *leaf, false);
+
+      std::vector<DecodedVector> decoded;
+      decoded.reserve(rowType->size());
+      for (uint32_t c = 0; c < rowType->size(); ++c) {
+        decoded.emplace_back(*input.data[0]->childAt(c));
+      }
+      const std::vector<uint32_t> pids{0, 1, 2, 3};
+      const std::vector<uint32_t> pidCounts(kPartitions, 1);
+      const std::vector<NullClass> nullClasses(
+          rowType->size(), NullClass::kNoNulls);
+      SplitBatch batch;
+      batch.decoded = decoded;
+      batch.row2Partition = pids;
+      batch.partition2RowCount = pidCounts;
+      batch.nullClass = nullClasses;
+      splitter.split(batch);
+
+      ASSERT_TRUE(splitter.hasWindowRows());
+      ASSERT_EQ(splitter.cellDataBytes(), 0u);
+      ASSERT_EQ(spillFile.peakBytes(), 0);
+
+      static_cast<memory::MemoryPoolImpl*>(root.get())
+          ->testingSetCapacity(root->reservedBytes());
+      const int64_t peakBefore = leaf->peakBytes();
+      const uint64_t cumulativeBefore = leaf->stats().cumulativeBytes;
+
+      splitter.sealWindow({});
+      EXPECT_EQ(leaf->peakBytes(), peakBefore);
+      EXPECT_EQ(leaf->stats().cumulativeBytes, cumulativeBefore);
+      EXPECT_EQ(spillFile.peakBytes(), 0);
+      EXPECT_GT(spillFile.directBytes(), 0u);
+      EXPECT_EQ(
+          memory::spillMemoryPool()->stats().currentBytes, spillPoolBefore);
+
+      splitter.finish(written.metrics, {});
+      EXPECT_EQ(leaf->peakBytes(), peakBefore);
+      EXPECT_EQ(leaf->stats().cumulativeBytes, cumulativeBefore);
+      EXPECT_EQ(
+          memory::spillMemoryPool()->stats().currentBytes, spillPoolBefore);
+    }
+    EXPECT_EQ(leaf->usedBytes(), 0);
+    EXPECT_EQ(root->usedBytes(), 0);
+    EXPECT_EQ(written.metrics.spillCount, 1);
+    written.partitions =
+        test::partitionBytes(options, written.metrics.partitionLengths);
+    test::expectReadsBack(
+        input, written, arrow::Compression::LZ4_FRAME, pool());
+  }
 }
 
 TEST_F(CellWriterTest, cellStreamTailAndDataCellsTryAppend) {
@@ -3977,7 +4068,8 @@ TEST_F(CellWriterTest, cellStreamTailAndDataCellsTryAppend) {
           const RowVectorPtr& batchVector,
           std::vector<uint32_t> pids,
           const std::string& poolName,
-          const std::function<void(const CellWindowInput&, int64_t)>&
+          bool expectOverflow,
+          const std::function<void(const CellWindowInput&, int64_t, uint64_t)>&
               checkOnSeal) {
         const int64_t spillPoolBefore =
             memory::spillMemoryPool()->stats().currentBytes;
@@ -3987,9 +4079,10 @@ TEST_F(CellWriterTest, cellStreamTailAndDataCellsTryAppend) {
         {
           const auto layout = CellLayout::create(rowType);
           bool sealed = false;
+          uint64_t spillCumulativeBefore = 0;
           SpyCellOutput output([&](const CellWindowInput& in) {
             sealed = true;
-            checkOnSeal(in, spillPoolBefore);
+            checkOnSeal(in, spillPoolBefore, spillCumulativeBefore);
           });
           ChunkAllocator allocator(leaf.get(), /*chunkBytes=*/4096, cellBytes);
           CellSplitter splitter(
@@ -4016,9 +4109,16 @@ TEST_F(CellWriterTest, cellStreamTailAndDataCellsTryAppend) {
           static_cast<memory::MemoryPoolImpl*>(root.get())
               ->testingSetCapacity(root->reservedBytes());
           const uint64_t cumulativeBefore = leaf->stats().cumulativeBytes;
+          spillCumulativeBefore =
+              memory::spillMemoryPool()->stats().cumulativeBytes;
           splitter.sealWindow({});
           EXPECT_TRUE(sealed);
           EXPECT_EQ(leaf->stats().cumulativeBytes, cumulativeBefore);
+          if (!expectOverflow) {
+            EXPECT_EQ(
+                memory::spillMemoryPool()->stats().cumulativeBytes,
+                spillCumulativeBefore);
+          }
         }
         EXPECT_EQ(leaf->usedBytes(), 0);
         EXPECT_EQ(root->usedBytes(), 0);
@@ -4043,10 +4143,16 @@ TEST_F(CellWriterTest, cellStreamTailAndDataCellsTryAppend) {
         batch,
         std::vector<uint32_t>(kRows, 0),
         "tailAllFit",
-        [](const CellWindowInput& in, int64_t spillPoolBefore) {
+        /*expectOverflow=*/false,
+        [](const CellWindowInput& in,
+           int64_t spillPoolBefore,
+           uint64_t spillCumulativeBefore) {
           EXPECT_EQ(in.tail, nullptr);
           EXPECT_EQ(
               memory::spillMemoryPool()->stats().currentBytes, spillPoolBefore);
+          EXPECT_EQ(
+              memory::spillMemoryPool()->stats().cumulativeBytes,
+              spillCumulativeBefore);
           EXPECT_GT(in.cells->bytes(0, 0), 0u);
           EXPECT_EQ(in.cells->bytes(0, 1), 10 * sizeof(double));
         });
@@ -4066,10 +4172,16 @@ TEST_F(CellWriterTest, cellStreamTailAndDataCellsTryAppend) {
         batch,
         std::vector<uint32_t>(kRows, 0),
         "tailTryReserveMissTryAppendHit",
-        [](const CellWindowInput& in, int64_t spillPoolBefore) {
+        /*expectOverflow=*/false,
+        [](const CellWindowInput& in,
+           int64_t spillPoolBefore,
+           uint64_t spillCumulativeBefore) {
           EXPECT_EQ(in.tail, nullptr);
           EXPECT_EQ(
               memory::spillMemoryPool()->stats().currentBytes, spillPoolBefore);
+          EXPECT_EQ(
+              memory::spillMemoryPool()->stats().cumulativeBytes,
+              spillCumulativeBefore);
           EXPECT_GT(in.cells->bytes(0, 0), 4u);
         });
   }
@@ -4105,10 +4217,16 @@ TEST_F(CellWriterTest, cellStreamTailAndDataCellsTryAppend) {
         batch,
         std::move(pids),
         "tailMixedOverflow",
-        [&](const CellWindowInput& in, int64_t spillPoolBefore) {
+        /*expectOverflow=*/true,
+        [&](const CellWindowInput& in,
+            int64_t spillPoolBefore,
+            uint64_t spillCumulativeBefore) {
           ASSERT_NE(in.tail, nullptr);
           EXPECT_GT(
               memory::spillMemoryPool()->stats().currentBytes, spillPoolBefore);
+          EXPECT_GT(
+              memory::spillMemoryPool()->stats().cumulativeBytes,
+              spillCumulativeBefore);
 
           // pid 0: BIGINT fits in DataCells; DOUBLE fills 128 B cell and
           // overflows 16 B to tail.

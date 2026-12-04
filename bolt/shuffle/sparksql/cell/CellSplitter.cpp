@@ -120,7 +120,8 @@ FOLLY_ALWAYS_INLINE void CellSplitter::flushEncoded(
     uint32_t stream,
     uint32_t pid,
     const char* line,
-    uint8_t* cur) {
+    uint8_t* cur,
+    CellStreamTail* tail) {
   const auto* values = reinterpret_cast<const T*>(line);
   const bool full = cur[pid] == kCacheLineBytes;
   // Common case: encode straight into the tail cell (reserve allocates
@@ -139,8 +140,7 @@ FOLLY_ALWAYS_INLINE void CellSplitter::flushEncoded(
   const uint32_t bytes = full
       ? encodeBlockFull<T>(values, block)
       : encodeBlock<T>(values, cur[pid] / sizeof(T), block);
-  cells_.append(pid, stream, block, bytes);
-  bumpPartitionBytes(pid, bytes);
+  appendOrTail(pid, stream, block, bytes, tail);
   cur[pid] = 0;
 }
 
@@ -148,9 +148,9 @@ void CellSplitter::flushRaw(
     uint32_t stream,
     uint32_t pid,
     const char* line,
-    uint8_t* cur) {
-  cells_.append(pid, stream, line, cur[pid]);
-  bumpPartitionBytes(pid, cur[pid]);
+    uint8_t* cur,
+    CellStreamTail* tail) {
+  appendOrTail(pid, stream, line, cur[pid], tail);
   cur[pid] = 0;
 }
 
@@ -793,15 +793,17 @@ void CellSplitter::finish(
     streamCheck_->finishStream();
   }
 
-  // Capture utilization including overflow tail bytes, before release.
+  // Capture utilization before resident data is released; exclude spill-pool
+  // overflow tail bytes from the chunk utilization ratio.
   const int64_t chunkBytes = allocator_.allocatedBytes();
-  const int64_t dataBytes =
-      static_cast<int64_t>(cells_.totalBytes() + tail.totalBytes());
+  const int64_t dataBytes = static_cast<int64_t>(cells_.totalBytes());
+  const int64_t tailBytes = static_cast<int64_t>(tail.totalBytes());
   const auto* pool = arena_.pool();
   LOG(INFO) << "CellShuffleWriter memory: chunks=" << (chunkBytes >> 20)
             << "MB, data=" << (dataBytes >> 20) << "MB ("
             << (chunkBytes > 0 ? 100.0 * dataBytes / chunkBytes : 0.0)
-            << "% utilization), caches=" << (arena_.allocatedBytes() >> 20)
+            << "% utilization), tail=" << (tailBytes >> 20)
+            << "MB, caches=" << (arena_.allocatedBytes() >> 20)
             << "MB, nulls=" << (nulls_.footprintBytes() >> 20)
             << "MB, pool used=" << (pool->usedBytes() >> 20)
             << "MB, pool peak=" << (pool->peakBytes() >> 20) << "MB";
@@ -838,15 +840,6 @@ void CellSplitter::flushCaches(
   const auto skip = [partitionMask](uint32_t pid) {
     return partitionMask != nullptr && partitionMask[pid] == 0;
   };
-  const auto appendOrTail =
-      [&](uint32_t pid, uint32_t stream, const void* data, uint32_t bytes) {
-        if (cells_.tryAppend(pid, stream, data, bytes)) {
-          bumpPartitionBytes(pid, bytes);
-        } else {
-          tail.append(pid, stream, data, bytes);
-        }
-      };
-
   // Dictionary columns first: a partition still in dictionary mode has raw
   // index bytes in its length cache (flushed raw, so the generic loop below
   // sees an empty cursor and cannot re-encode them) and owes the closing
@@ -861,7 +854,6 @@ void CellSplitter::flushCaches(
     uint8_t* lengthCur = cursors(lengthStream);
     uint8_t* dataCur = cursors(dataStream);
     auto* states = dictStates_[col].data();
-    auto& stats = dictStats_[col];
     for (uint32_t pid = 0; pid < numPartitions_; ++pid) {
       if (skip(pid)) {
         continue;
@@ -876,23 +868,12 @@ void CellSplitter::flushCaches(
         continue; // no value this window
       }
       if (lengthCur[pid] > 0) {
-        appendOrTail(
-            pid, lengthStream, cacheLine(lengthStream, pid), lengthCur[pid]);
-        lengthCur[pid] = 0;
+        flushRaw(
+            lengthStream, pid, cacheLine(lengthStream, pid), lengthCur, &tail);
       }
-      const uint32_t serialized = dataCur[pid];
-      uint8_t buf[kDictSerializedBudget + 1 + 1 + 4];
-      ::memcpy(buf, cacheLine(dataStream, pid), serialized);
-      buf[serialized] = kDictLastMarker;
-      memory::storeUnaligned<uint32_t>(buf + serialized + 1, st.matched);
-      appendOrTail(pid, dataStream, buf, serialized + 5);
-      stats.matchedRows += st.matched;
-      st.matched = 0;
-      st.entryCount = 0;
-      st.uniformLen = DictState::kUniformUnset;
-      // Zeroes the data cursor so the generic loop below cannot mistake the
-      // dictionary bytes for staged fallback chars.
-      dataCur[pid] = 0;
+      // Also zeroes the data cursor, so the generic loop below cannot
+      // mistake the dictionary bytes for staged fallback chars.
+      closeDictSegment(dataStream, pid, st, dataCur, /*last=*/true, &tail);
     }
   }
 
@@ -901,36 +882,19 @@ void CellSplitter::flushCaches(
     uint8_t* cur = cursors(stream);
     const auto flush = [&]<typename T>() {
       for (uint32_t pid = 0; pid < numPartitions_; ++pid) {
-        const uint8_t len = cur[pid];
-        if (len == 0 || skip(pid)) {
+        if (cur[pid] == 0 || skip(pid)) {
           continue;
         }
-        const char* line = cacheLine(stream, pid);
         if (streamCheck_ != nullptr &&
             streamCheck_->checksColumn(info.column)) {
-          streamCheck_->beforeStreamFlush(info.column, pid, line, len);
+          streamCheck_->beforeStreamFlush(
+              info.column, pid, cacheLine(stream, pid), cur[pid]);
         }
         if constexpr (std::is_void_v<T>) {
-          appendOrTail(pid, stream, line, len);
+          flushRaw(stream, pid, cacheLine(stream, pid), cur, &tail);
         } else {
-          const auto* values = reinterpret_cast<const T*>(line);
-          const bool full = len == kCacheLineBytes;
-          if (auto* dst = reinterpret_cast<uint8_t*>(
-                  cells_.tryReserve(pid, stream, kMaxBlockBytes))) {
-            const uint32_t bytes = full
-                ? encodeBlockFull<T>(values, dst)
-                : encodeBlock<T>(values, len / sizeof(T), dst);
-            cells_.commit(pid, stream, bytes);
-            bumpPartitionBytes(pid, bytes);
-          } else {
-            uint8_t block[kMaxBlockBytes];
-            const uint32_t bytes = full
-                ? encodeBlockFull<T>(values, block)
-                : encodeBlock<T>(values, len / sizeof(T), block);
-            appendOrTail(pid, stream, block, bytes);
-          }
+          flushEncoded<T>(stream, pid, cacheLine(stream, pid), cur, &tail);
         }
-        cur[pid] = 0;
       }
     };
     if (info.kind != StreamKind::kEncoded) {
@@ -1025,7 +989,8 @@ void CellSplitter::closeDictSegment(
     uint32_t pid,
     DictState& st,
     uint8_t* dataCur,
-    bool last) {
+    bool last,
+    CellStreamTail* tail) {
   // The whole framing lands in one append: DataCells::append copies only
   // after every needed cell is held, so a spill fired inside the grow sees
   // none of these bytes and the dictionary never crosses a Run boundary.
@@ -1035,8 +1000,7 @@ void CellSplitter::closeDictSegment(
   buf[serialized] = last ? kDictLastMarker : kDictMoreMarker;
   memory::storeUnaligned<uint32_t>(buf + serialized + 1, st.matched);
   const uint32_t bytes = serialized + 5;
-  cells_.append(pid, dataStream, buf, bytes);
-  bumpPartitionBytes(pid, bytes);
+  appendOrTail(pid, dataStream, buf, bytes, tail);
   auto& stats = dictStats_[layout_.stream(dataStream).column];
   stats.matchedRows += st.matched;
   st.matched = 0;
