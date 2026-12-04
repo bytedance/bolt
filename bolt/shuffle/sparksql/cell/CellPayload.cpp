@@ -25,7 +25,6 @@
 #include "bolt/core/Metaprogramming.h"
 #include "bolt/shuffle/sparksql/cell/CellEncoding.h"
 #include "bolt/shuffle/sparksql/cell/CellOutput.h"
-#include "bolt/shuffle/sparksql/cell/CellSplitter.h"
 #include "bolt/shuffle/sparksql/cell/RunCompressor.h"
 #include "bolt/shuffle/sparksql/compression/Codec.h"
 #include "bolt/vector/FlatVector.h"
@@ -1865,7 +1864,7 @@ uint64_t residentBytes(const CellWindowInput& in, uint32_t pid) {
   for (uint32_t s = 0; s < in.layout->numStreams(); ++s) {
     total += in.cells->bytes(pid, s);
     if (in.tail != nullptr) {
-      total += in.tail->tailBytes(pid, s);
+      total += in.tail->bytes(pid, s);
     }
   }
   return total;

@@ -36,7 +36,81 @@ namespace bytedance::bolt::shuffle::sparksql::cell {
 /// call returns.
 using ColumnPositionCounts = std::span<const uint32_t* const>;
 
-class CellSplitter;
+/// Spill-pool-backed buffer holding encoded/framed stream tail residues that
+/// did not fit into existing `DataCells` tail cells during `seal()` or
+/// `finish()`. Allocated lazily on the first overflow so windows whose cache
+/// residues fit in `DataCells` incur zero allocations.
+class CellStreamTail {
+ public:
+  CellStreamTail(
+      uint32_t numPartitions,
+      uint32_t numStreams,
+      memory::MemoryPool* pool)
+      : numPartitions_(numPartitions), numStreams_(numStreams), pool_(pool) {}
+
+  void append(uint32_t pid, uint32_t stream, const void* data, uint32_t bytes);
+
+  bool empty() const {
+    return data_ == nullptr || data_->size() == 0;
+  }
+
+  uint64_t totalBytes() const {
+    return data_ == nullptr ? 0 : static_cast<uint64_t>(data_->size());
+  }
+
+  void reset() {
+    data_.reset();
+    entries_.clear();
+    pidToSlot_.clear();
+    numSlots_ = 0;
+  }
+
+  uint32_t bytes(uint32_t pid, uint32_t stream) const {
+    BOLT_DCHECK_LT(pid, numPartitions_);
+    BOLT_DCHECK_LT(stream, numStreams_);
+    if (pidToSlot_.empty()) {
+      return 0;
+    }
+    const uint32_t slot = pidToSlot_[pid];
+    if (slot == kNoSlot) {
+      return 0;
+    }
+    return static_cast<uint32_t>(
+        entries_[static_cast<size_t>(slot) * numStreams_ + stream] &
+        kLengthMask);
+  }
+
+  void scan(uint32_t pid, uint32_t stream, RunPieceFn fn) const {
+    BOLT_DCHECK_LT(pid, numPartitions_);
+    BOLT_DCHECK_LT(stream, numStreams_);
+    if (pidToSlot_.empty()) {
+      return;
+    }
+    const uint32_t slot = pidToSlot_[pid];
+    if (slot == kNoSlot) {
+      return;
+    }
+    const uint64_t entry =
+        entries_[static_cast<size_t>(slot) * numStreams_ + stream];
+    const uint32_t len = static_cast<uint32_t>(entry & kLengthMask);
+    if (len > 0) {
+      fn(data_->as<char>() + (entry >> kLengthBits), len);
+    }
+  }
+
+ private:
+  static constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
+  static constexpr uint32_t kLengthBits = 8;
+  static constexpr uint64_t kLengthMask = (uint64_t{1} << kLengthBits) - 1;
+
+  const uint32_t numPartitions_;
+  const uint32_t numStreams_;
+  memory::MemoryPool* const pool_;
+  uint32_t numSlots_{0};
+  std::vector<uint32_t> pidToSlot_;
+  std::vector<uint64_t> entries_;
+  BufferPtr data_;
+};
 
 /// What an output backend reads from the splitter when draining or sealing:
 /// the live window state. Borrowed for the duration of a call. A
@@ -44,9 +118,10 @@ class CellSplitter;
 /// single payloads, so they may have opened at different times.
 struct CellWindowInput {
   const DataCells* cells;
-  /// Staged cache residues appended after `cells` for each stream; non-null
-  /// only for seal and finalize calls, null for mid-window Run spills.
-  const CellSplitter* tail = nullptr;
+  /// Overflow cache residues appended after `cells` for each stream when they
+  /// do not fit in existing tail cells; null when no tail overflowed or for
+  /// mid-window Run spills.
+  const CellStreamTail* tail = nullptr;
   const NullCells* nulls;
   const CellLayout* layout;
   /// Per partition: rows and string bytes of its open payload.
@@ -95,9 +170,9 @@ class CellOutput {
   /// Closes the payloads of the partitions the input names (every
   /// partition by default): records their null bodies and row counts.
   /// The other partitions' payloads stay open. Precondition
-  /// (splitter-orchestrated): staged cache residues are supplied via
-  /// `in.tail` (or already drained via spillCells() with `in.tail`), and
-  /// resident cells are drained unless sealsResidentCells().
+  /// (splitter-orchestrated): cache residues have been flushed (into `in.cells`
+  /// when they fit, or into `in.tail` / already drained via `spillCells()` with
+  /// `in.tail`), and resident cells are drained unless `sealsResidentCells()`.
   virtual void sealPayloads(const CellWindowInput& in) = 0;
 
   /// Final merge. Writes any unsealed window partitions with rows directly

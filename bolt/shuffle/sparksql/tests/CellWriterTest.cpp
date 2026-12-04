@@ -41,6 +41,7 @@
 #include "bolt/common/memory/sparksql/TaskMemoryManager.h"
 #include "bolt/shuffle/sparksql/BoltShuffleWriter.h"
 #include "bolt/shuffle/sparksql/cell/CellShuffleWriter.h"
+#include "bolt/shuffle/sparksql/cell/CellSplitter.h"
 #include "bolt/shuffle/sparksql/tests/CellTestUtils.h"
 #include "bolt/vector/tests/utils/VectorTestBase.h"
 
@@ -99,7 +100,9 @@ std::vector<T> valuesOfEveryWidth(std::mt19937_64& rng) {
 class CellWriterTest : public testing::Test, public bolt::test::VectorTestBase {
  protected:
   static void SetUpTestSuite() {
-    memory::MemoryManager::testingSetInstance({});
+    memory::MemoryManager::Options options;
+    options.trackDefaultUsage = true;
+    memory::MemoryManager::testingSetInstance(options);
   }
 
   void SetUp() override {
@@ -3829,6 +3832,323 @@ TEST_F(CellWriterTest, localSealAndStopSucceedAtPoolCapWithCacheOnlyAndDict) {
       test::expectReadsBack(
           input, written, arrow::Compression::LZ4_FRAME, pool());
     }
+  }
+}
+
+TEST_F(CellWriterTest, cellStreamTailAndDataCellsTryAppend) {
+  // 1. DataCells::tryAppend never allocates chunks or cells.
+  {
+    ChunkAllocator allocator(pool(), /*chunkBytes=*/4096, /*cellBytes=*/64);
+    DataCells cells(pool(), &allocator, /*numPartitions=*/2, /*numStreams=*/1);
+
+    EXPECT_FALSE(cells.tryAppend(0, 0, "abc", 3));
+    EXPECT_EQ(allocator.allocatedBytes(), 0);
+    EXPECT_EQ(cells.bytes(0, 0), 0u);
+
+    EXPECT_TRUE(cells.tryAppend(0, 0, nullptr, 0));
+    EXPECT_EQ(allocator.allocatedBytes(), 0);
+    EXPECT_EQ(cells.bytes(0, 0), 0u);
+
+    const std::string head(40, 'a');
+    cells.append(0, 0, head.data(), static_cast<uint32_t>(head.size()));
+    EXPECT_EQ(allocator.allocatedBytes(), 4096);
+    EXPECT_EQ(allocator.usedBytes(), 64);
+    EXPECT_EQ(cells.bytes(0, 0), 40u);
+
+    EXPECT_TRUE(cells.tryAppend(0, 0, nullptr, 0));
+    EXPECT_EQ(cells.bytes(0, 0), 40u);
+
+    const std::string part(16, 'b');
+    EXPECT_TRUE(
+        cells.tryAppend(0, 0, part.data(), static_cast<uint32_t>(part.size())));
+    EXPECT_EQ(cells.bytes(0, 0), 56u);
+    EXPECT_EQ(allocator.usedBytes(), 64);
+
+    const std::string over(9, 'c');
+    EXPECT_FALSE(
+        cells.tryAppend(0, 0, over.data(), static_cast<uint32_t>(over.size())));
+    EXPECT_EQ(cells.bytes(0, 0), 56u);
+    EXPECT_EQ(allocator.usedBytes(), 64);
+
+    const std::string exact(8, 'd');
+    EXPECT_TRUE(cells.tryAppend(
+        0, 0, exact.data(), static_cast<uint32_t>(exact.size())));
+    EXPECT_EQ(cells.bytes(0, 0), 64u);
+    EXPECT_EQ(allocator.usedBytes(), 64);
+
+    EXPECT_FALSE(cells.tryAppend(0, 0, "x", 1));
+    EXPECT_EQ(cells.bytes(0, 0), 64u);
+
+    std::string scanned;
+    cells.scan(0, 0, [&](const char* data, uint32_t bytes) {
+      scanned.append(data, bytes);
+    });
+    EXPECT_EQ(scanned, head + part + exact);
+  }
+
+  // 2. CellStreamTail allocates lazily on the spill pool, supports sparse
+  // idempotent reads, and returns all spill-pool bytes on reset().
+  {
+    const int64_t spillPoolBefore =
+        memory::spillMemoryPool()->stats().currentBytes;
+    CellStreamTail tail(
+        /*numPartitions=*/16, /*numStreams=*/3, memory::spillMemoryPool());
+    EXPECT_TRUE(tail.empty());
+    EXPECT_EQ(tail.totalBytes(), 0u);
+    EXPECT_EQ(tail.bytes(0, 0), 0u);
+    uint32_t emptyVisits = 0;
+    tail.scan(5, 2, [&](const char*, uint32_t) { ++emptyVisits; });
+    EXPECT_EQ(emptyVisits, 0u);
+    EXPECT_EQ(memory::spillMemoryPool()->stats().currentBytes, spillPoolBefore);
+
+    const std::string maxResidue(kMaxBlockBytes, 'x');
+    const std::string smallResidue = "hello-tail";
+    tail.append(
+        5, 2, maxResidue.data(), static_cast<uint32_t>(maxResidue.size()));
+    tail.append(
+        12, 0, smallResidue.data(), static_cast<uint32_t>(smallResidue.size()));
+    tail.append(12, 1, nullptr, 0);
+
+    EXPECT_FALSE(tail.empty());
+    EXPECT_EQ(tail.totalBytes(), maxResidue.size() + smallResidue.size());
+    EXPECT_EQ(tail.bytes(5, 2), maxResidue.size());
+    EXPECT_EQ(tail.bytes(12, 0), smallResidue.size());
+    EXPECT_EQ(tail.bytes(12, 1), 0u);
+    EXPECT_EQ(tail.bytes(0, 0), 0u);
+    EXPECT_GT(memory::spillMemoryPool()->stats().currentBytes, spillPoolBefore);
+
+    const auto readStream = [&](uint32_t pid, uint32_t stream) {
+      std::string out;
+      tail.scan(pid, stream, [&](const char* data, uint32_t bytes) {
+        out.append(data, bytes);
+      });
+      return out;
+    };
+    EXPECT_EQ(readStream(5, 2), maxResidue);
+    EXPECT_EQ(readStream(5, 2), maxResidue);
+    EXPECT_EQ(readStream(12, 0), smallResidue);
+    EXPECT_EQ(readStream(12, 0), smallResidue);
+    EXPECT_TRUE(readStream(12, 1).empty());
+    EXPECT_TRUE(readStream(0, 1).empty());
+
+    tail.reset();
+    EXPECT_TRUE(tail.empty());
+    EXPECT_EQ(tail.totalBytes(), 0u);
+    EXPECT_EQ(tail.bytes(5, 2), 0u);
+    EXPECT_EQ(memory::spillMemoryPool()->stats().currentBytes, spillPoolBefore);
+  }
+
+  // 3. CellSplitter::sealWindow fits tail residues into DataCells when they fit
+  // (including encoded residues when tryReserve misses) and overflows only
+  // non-fitting residues to spillMemoryPool() without touching the task pool.
+  class SpyCellOutput final : public CellOutput {
+   public:
+    explicit SpyCellOutput(std::function<void(const CellWindowInput&)> onSeal)
+        : onSeal_(std::move(onSeal)) {}
+
+    bool sealsResidentCells() const override {
+      return true;
+    }
+
+    void spillCells(const CellWindowInput& /*in*/) override {}
+
+    void sealPayloads(const CellWindowInput& in) override {
+      if (onSeal_) {
+        onSeal_(in);
+      }
+    }
+
+    void finalize(
+        const CellWindowInput& /*in*/,
+        ShuffleWriterMetrics& /*metrics*/) override {}
+
+    int64_t bytesEvicted() const override {
+      return 0;
+    }
+
+   private:
+    std::function<void(const CellWindowInput&)> onSeal_;
+  };
+
+  const auto runSealScenario =
+      [&](const RowTypePtr& rowType,
+          uint32_t cellBytes,
+          uint32_t numPartitions,
+          const RowVectorPtr& batchVector,
+          std::vector<uint32_t> pids,
+          const std::string& poolName,
+          const std::function<void(const CellWindowInput&, int64_t)>&
+              checkOnSeal) {
+        const int64_t spillPoolBefore =
+            memory::spillMemoryPool()->stats().currentBytes;
+        auto root = memory::memoryManager()->addRootPool(
+            poolName, /*maxMemory=*/32 << 20);
+        auto leaf = root->addLeafChild("splitter");
+        {
+          const auto layout = CellLayout::create(rowType);
+          bool sealed = false;
+          SpyCellOutput output([&](const CellWindowInput& in) {
+            sealed = true;
+            checkOnSeal(in, spillPoolBefore);
+          });
+          ChunkAllocator allocator(leaf.get(), /*chunkBytes=*/4096, cellBytes);
+          CellSplitter splitter(
+              layout, numPartitions, allocator, output, *leaf, false);
+
+          std::vector<DecodedVector> decoded;
+          decoded.reserve(rowType->size());
+          for (uint32_t c = 0; c < rowType->size(); ++c) {
+            decoded.emplace_back(*batchVector->childAt(c));
+          }
+          std::vector<uint32_t> pidCounts(numPartitions, 0);
+          for (uint32_t pid : pids) {
+            ++pidCounts[pid];
+          }
+          std::vector<NullClass> nullClasses(
+              rowType->size(), NullClass::kNoNulls);
+          SplitBatch batch;
+          batch.decoded = decoded;
+          batch.row2Partition = pids;
+          batch.partition2RowCount = pidCounts;
+          batch.nullClass = nullClasses;
+          splitter.split(batch);
+
+          static_cast<memory::MemoryPoolImpl*>(root.get())
+              ->testingSetCapacity(root->reservedBytes());
+          const uint64_t cumulativeBefore = leaf->stats().cumulativeBytes;
+          splitter.sealWindow({});
+          EXPECT_TRUE(sealed);
+          EXPECT_EQ(leaf->stats().cumulativeBytes, cumulativeBefore);
+        }
+        EXPECT_EQ(leaf->usedBytes(), 0);
+        EXPECT_EQ(root->usedBytes(), 0);
+        EXPECT_EQ(
+            memory::spillMemoryPool()->stats().currentBytes, spillPoolBefore);
+      };
+
+  // 3a. All residues fit in existing DataCells tail cells: tail is omitted and
+  // spillMemoryPool() sees zero allocations.
+  {
+    const auto rowType = ROW({{"k", BIGINT()}, {"d", DOUBLE()}});
+    constexpr vector_size_t kRows = 10;
+    auto batch = makeRowVector(
+        {"k", "d"},
+        {makeFlatVector<int64_t>(kRows, [](auto row) { return row; }),
+         makeFlatVector<double>(
+             kRows, [](auto row) { return 10.0 + static_cast<double>(row); })});
+    runSealScenario(
+        rowType,
+        /*cellBytes=*/128,
+        /*numPartitions=*/2,
+        batch,
+        std::vector<uint32_t>(kRows, 0),
+        "tailAllFit",
+        [](const CellWindowInput& in, int64_t spillPoolBefore) {
+          EXPECT_EQ(in.tail, nullptr);
+          EXPECT_EQ(
+              memory::spillMemoryPool()->stats().currentBytes, spillPoolBefore);
+          EXPECT_GT(in.cells->bytes(0, 0), 0u);
+          EXPECT_EQ(in.cells->bytes(0, 1), 10 * sizeof(double));
+        });
+  }
+
+  // 3b. Encoded stream misses tryReserve(kMaxBlockBytes=73) when cellBytes=64
+  // but still fits in tailLeft via tryAppend(): tail remains nullptr.
+  {
+    const auto rowType = ROW({{"k", BIGINT()}});
+    constexpr vector_size_t kRows = 10;
+    auto batch = makeRowVector(
+        {"k"}, {makeFlatVector<int64_t>(kRows, [](auto row) { return row; })});
+    runSealScenario(
+        rowType,
+        /*cellBytes=*/64,
+        /*numPartitions=*/2,
+        batch,
+        std::vector<uint32_t>(kRows, 0),
+        "tailTryReserveMissTryAppendHit",
+        [](const CellWindowInput& in, int64_t spillPoolBefore) {
+          EXPECT_EQ(in.tail, nullptr);
+          EXPECT_EQ(
+              memory::spillMemoryPool()->stats().currentBytes, spillPoolBefore);
+          EXPECT_GT(in.cells->bytes(0, 0), 4u);
+        });
+  }
+
+  // 3c. Mixed fit + full-cell (tailLeft == 0) overflow + cache-only overflow
+  // + empty partition.
+  {
+    const auto rowType = ROW({{"k", BIGINT()}, {"d", DOUBLE()}});
+    std::vector<uint32_t> pids;
+    std::vector<int64_t> keys;
+    std::vector<double> doubles;
+    std::vector<std::vector<double>> expectedDoubles(4);
+    const auto addRows = [&](uint32_t pid, uint32_t count) {
+      for (uint32_t i = 0; i < count; ++i) {
+        pids.push_back(pid);
+        keys.push_back(static_cast<int64_t>(i));
+        const double val = static_cast<double>(pid * 100 + i) + 0.5;
+        doubles.push_back(val);
+        expectedDoubles[pid].push_back(val);
+      }
+    };
+    addRows(0, 18);
+    addRows(1, 10);
+    addRows(2, 3);
+
+    auto batch = makeRowVector(
+        {"k", "d"},
+        {makeFlatVector<int64_t>(keys), makeFlatVector<double>(doubles)});
+    runSealScenario(
+        rowType,
+        /*cellBytes=*/128,
+        /*numPartitions=*/4,
+        batch,
+        std::move(pids),
+        "tailMixedOverflow",
+        [&](const CellWindowInput& in, int64_t spillPoolBefore) {
+          ASSERT_NE(in.tail, nullptr);
+          EXPECT_GT(
+              memory::spillMemoryPool()->stats().currentBytes, spillPoolBefore);
+
+          // pid 0: BIGINT fits in DataCells; DOUBLE fills 128 B cell and
+          // overflows 16 B to tail.
+          EXPECT_GT(in.cells->bytes(0, 0), 0u);
+          EXPECT_EQ(in.tail->bytes(0, 0), 0u);
+          EXPECT_EQ(in.cells->bytes(0, 1), 128u);
+          EXPECT_EQ(in.tail->bytes(0, 1), 16u);
+
+          // pid 1: both streams fit in DataCells.
+          EXPECT_GT(in.cells->bytes(1, 0), 0u);
+          EXPECT_EQ(in.tail->bytes(1, 0), 0u);
+          EXPECT_EQ(in.cells->bytes(1, 1), 80u);
+          EXPECT_EQ(in.tail->bytes(1, 1), 0u);
+
+          // pid 2: cache-only, both streams overflow to tail.
+          EXPECT_EQ(in.cells->bytes(2, 0), 0u);
+          EXPECT_GT(in.tail->bytes(2, 0), 0u);
+          EXPECT_EQ(in.cells->bytes(2, 1), 0u);
+          EXPECT_EQ(in.tail->bytes(2, 1), 24u);
+
+          // pid 3: empty partition.
+          EXPECT_EQ(in.cells->bytes(3, 0), 0u);
+          EXPECT_EQ(in.tail->bytes(3, 0), 0u);
+          EXPECT_EQ(in.cells->bytes(3, 1), 0u);
+          EXPECT_EQ(in.tail->bytes(3, 1), 0u);
+
+          for (uint32_t pid : {0u, 1u, 2u}) {
+            std::string raw;
+            in.cells->scan(pid, 1, [&](const char* data, uint32_t bytes) {
+              raw.append(data, bytes);
+            });
+            in.tail->scan(pid, 1, [&](const char* data, uint32_t bytes) {
+              raw.append(data, bytes);
+            });
+            ASSERT_EQ(raw.size(), expectedDoubles[pid].size() * sizeof(double));
+            std::vector<double> actual(expectedDoubles[pid].size());
+            ::memcpy(actual.data(), raw.data(), raw.size());
+            EXPECT_EQ(actual, expectedDoubles[pid]);
+          }
+        });
   }
 }
 

@@ -221,33 +221,13 @@ class CellSplitter {
   /// the first split.
   void enableDictionary(uint32_t col);
 
-  /// Read-only, allocation-free view of staged cache residues for `(pid,
-  /// stream)` used during seal and finish. Must be idempotent because
-  /// RunCompressor may scan a stream twice when compression does not shrink.
-  uint32_t tailBytes(uint32_t pid, uint32_t stream) const;
-
-  /// Emits the exact tailBytes(pid, stream) bytes for `(pid, stream)` to `fn`.
-  /// Emits nothing when tailBytes(pid, stream) == 0.
-  void scanTail(uint32_t pid, uint32_t stream, RunPieceFn fn) const;
-
  private:
-  /// Encodes/frames the staged cache residue of `(pid, stream)` without
-  /// mutating splitter state or allocating from any pool. Uses `buf` (at least
-  /// `kTailScratchBytes` bytes) when encoding/framing and sets `outData` to
-  /// either `buf` or the cache line; returns byte count (0 if empty).
-  uint32_t readStreamTail(
-      uint32_t pid,
-      uint32_t stream,
-      uint8_t* buf,
-      const char*& outData) const;
-
-  /// Notifies `streamCheck_` of staged cache residues for selected partitions
-  /// (`partitionMask` == nullptr selects all).
-  void observeCachesForCheck(const uint8_t* partitionMask);
-
-  /// Commits matched dictionary row counts and zeroes cache cursors for
-  /// selected partitions (`partitionMask` == nullptr selects all).
-  void commitDictStatsAndClearCaches(const uint8_t* partitionMask);
+  /// Encodes/frames staged cache residues for selected partitions
+  /// (`partitionMask` == nullptr selects all), notifies `streamCheck_`, commits
+  /// matched dictionary row counts, and clears cache cursors. Appends residues
+  /// into existing `DataCells` tail cells when they fit (allocating nothing)
+  /// and overflows remaining residues into `tail`.
+  void flushCaches(const uint8_t* partitionMask, CellStreamTail& tail);
 
   /// Clears nulls, row counts and dictionary state after successful output.
   void resetWindow();
@@ -256,10 +236,10 @@ class CellSplitter {
   void resetPartitions(const uint8_t* partitionMask);
 
   /// The Run step of spillAll()/spill() or local seal(): writes the marked
-  /// partitions' cells (and optional staged cache tail) and recycles them.
+  /// partitions' cells (and optional overflow cache tail) and recycles them.
   void drainCells(
       const uint8_t* partitionMask,
-      const CellSplitter* tail = nullptr);
+      const CellStreamTail* tail = nullptr);
 
   /// Recycles cells for the marked partitions (all when null) and clears
   /// their resident byte counts in lockstep.
@@ -270,7 +250,7 @@ class CellSplitter {
 
   CellWindowInput windowInput(
       ColumnPositionCounts positions,
-      const CellSplitter* tail = nullptr) const;
+      const CellStreamTail* tail = nullptr) const;
 
   const uint32_t* windowRowCounts(const SplitBatch& batch) const {
     return batch.windowRowCounts != nullptr ? batch.windowRowCounts

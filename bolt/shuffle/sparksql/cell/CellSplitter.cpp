@@ -27,6 +27,7 @@
 #endif
 
 #include "bolt/common/base/MemoryCopy.h"
+#include "bolt/common/memory/Memory.h"
 #include "bolt/shuffle/sparksql/cell/CellEncoding.h"
 #include "bolt/shuffle/sparksql/cell/CellShuffleCheck.h"
 
@@ -39,9 +40,6 @@ namespace {
 /// line reads up to 15 bytes past it: into the neighbouring line, or for
 /// the very last line into this padding rather than past the allocation.
 constexpr size_t kCacheTailPadding = 16;
-
-constexpr size_t kTailScratchBytes =
-    std::max<size_t>(kMaxBlockBytes, kDictSerializedBudget + 1 + 1 + 4);
 
 #if defined(__SSE2__)
 /// The 16-byte probe needle of a value of 8 to 12 characters, inline in its
@@ -622,7 +620,7 @@ void CellSplitter::split(const SplitBatch& batch) {
 
 CellWindowInput CellSplitter::windowInput(
     ColumnPositionCounts positions,
-    const CellSplitter* tail) const {
+    const CellStreamTail* tail) const {
   BOLT_CHECK(positions.empty() || positions.size() == layout_.numColumns());
   CellWindowInput in;
   in.cells = &cells_;
@@ -661,7 +659,7 @@ void CellSplitter::releaseCells(const uint8_t* partitionMask) {
 
 void CellSplitter::drainCells(
     const uint8_t* partitionMask,
-    const CellSplitter* tail) {
+    const CellStreamTail* tail) {
   writingOutput_ = true;
   SCOPE_EXIT {
     writingOutput_ = false;
@@ -750,27 +748,31 @@ uint32_t CellSplitter::sealPartitionsOver(
 void CellSplitter::seal(
     const uint8_t* partitionMask,
     ColumnPositionCounts positions) {
+  CellStreamTail tail(numPartitions_, numStreams_, memory::spillMemoryPool());
+  flushCaches(partitionMask, tail);
+  const CellStreamTail* tailPtr = tail.empty() ? nullptr : &tail;
   const bool sealsResident = output_.sealsResidentCells();
   if (!sealsResident) {
-    // Always drain when sealing a non-resident output even if
-    // cells_.totalBytes() == 0, because unspilled tail bytes may live
-    // solely in caches.
-    drainCells(partitionMask, this);
+    if (cells_.totalBytes() > 0 || tailPtr != nullptr) {
+      drainCells(partitionMask, tailPtr);
+    }
+    // Overflow tail residues are now in the spilled run; release them before
+    // building the null body.
+    tail.reset();
+    tailPtr = nullptr;
   }
   {
     writingOutput_ = true;
     SCOPE_EXIT {
       writingOutput_ = false;
     };
-    auto in = windowInput(positions, sealsResident ? this : nullptr);
+    auto in = windowInput(positions, sealsResident ? tailPtr : nullptr);
     in.sealPartitions = partitionMask;
     output_.sealPayloads(in);
   }
   if (sealsResident) {
     releaseCells(partitionMask);
   }
-  observeCachesForCheck(partitionMask);
-  commitDictStatsAndClearCaches(partitionMask);
   if (partitionMask == nullptr) {
     resetWindow();
   } else {
@@ -783,28 +785,18 @@ void CellSplitter::finish(
     ShuffleWriterMetrics& metrics,
     ColumnPositionCounts positions) {
   BOLT_CHECK(!writingOutput_, "cannot finish during output");
-  const bool hasRows = hasWindowRows();
-  if (hasRows) {
-    observeCachesForCheck(nullptr);
+  CellStreamTail tail(numPartitions_, numStreams_, memory::spillMemoryPool());
+  if (hasWindowRows()) {
+    flushCaches(nullptr, tail);
   }
   if (streamCheck_ != nullptr) {
     streamCheck_->finishStream();
   }
 
-  uint64_t dataBytes = cells_.totalBytes();
-  if (hasRows) {
-    for (uint32_t pid = 0; pid < numPartitions_; ++pid) {
-      if (windowRowCounts_[pid] == 0) {
-        continue;
-      }
-      for (uint32_t s = 0; s < numStreams_; ++s) {
-        dataBytes += tailBytes(pid, s);
-      }
-    }
-  }
-
-  // Capture utilization including staged tail bytes, before release.
+  // Capture utilization including overflow tail bytes, before release.
   const int64_t chunkBytes = allocator_.allocatedBytes();
+  const int64_t dataBytes =
+      static_cast<int64_t>(cells_.totalBytes() + tail.totalBytes());
   const auto* pool = arena_.pool();
   LOG(INFO) << "CellShuffleWriter memory: chunks=" << (chunkBytes >> 20)
             << "MB, data=" << (dataBytes >> 20) << "MB ("
@@ -821,10 +813,8 @@ void CellSplitter::finish(
     };
     // Preserve direct output of the resident window, even if earlier Runs
     // exist. Finalization does not force an extra spill or sealed window.
-    output_.finalize(windowInput(positions, hasRows ? this : nullptr), metrics);
-  }
-  if (hasRows) {
-    commitDictStatsAndClearCaches(nullptr);
+    output_.finalize(
+        windowInput(positions, tail.empty() ? nullptr : &tail), metrics);
   }
   for (uint32_t col = 0; col < layout_.numColumns(); ++col) {
     if (!isDictEnabled(col)) {
@@ -842,141 +832,126 @@ void CellSplitter::finish(
   resetWindow();
 }
 
-uint32_t CellSplitter::tailBytes(uint32_t pid, uint32_t stream) const {
-  uint8_t buf[kTailScratchBytes];
-  const char* data = nullptr;
-  return readStreamTail(pid, stream, buf, data);
-}
-
-void CellSplitter::scanTail(uint32_t pid, uint32_t stream, RunPieceFn fn)
-    const {
-  uint8_t buf[kTailScratchBytes];
-  const char* data = nullptr;
-  const uint32_t bytes = readStreamTail(pid, stream, buf, data);
-  if (bytes > 0) {
-    fn(data, bytes);
-  }
-}
-
-uint32_t CellSplitter::readStreamTail(
-    uint32_t pid,
-    uint32_t stream,
-    uint8_t* buf,
-    const char*& outData) const {
-  const auto& info = layout_.stream(stream);
-  const uint32_t col = info.column;
-  if (isDictEnabled(col)) {
-    const DictState& st = dictStates_[col][pid];
-    if (st.mode == DictState::Mode::kDict) {
-      if (st.matched == 0) {
-        BOLT_DCHECK_EQ(cursors(stream)[pid], 0);
-        return 0;
-      }
-      if (stream == layout_.firstStream(col)) {
-        const uint8_t len = cursors(stream)[pid];
-        if (len == 0) {
-          return 0;
-        }
-        outData = cacheLine(stream, pid);
-        return len;
-      }
-      const uint32_t serialized = cursors(stream)[pid];
-      ::memcpy(buf, cacheLine(stream, pid), serialized);
-      buf[serialized] = kDictLastMarker;
-      memory::storeUnaligned<uint32_t>(buf + serialized + 1, st.matched);
-      outData = reinterpret_cast<const char*>(buf);
-      return serialized + 5;
-    }
-  }
-
-  const uint8_t len = cursors(stream)[pid];
-  if (len == 0) {
-    return 0;
-  }
-  const char* line = cacheLine(stream, pid);
-  if (info.kind != StreamKind::kEncoded) {
-    outData = line;
-    return len;
-  }
-  const bool full = len == kCacheLineBytes;
-  const auto encode = [&]<typename T>() {
-    const auto* values = reinterpret_cast<const T*>(line);
-    return full ? encodeBlockFull<T>(values, buf)
-                : encodeBlock<T>(values, len / sizeof(T), buf);
+void CellSplitter::flushCaches(
+    const uint8_t* partitionMask,
+    CellStreamTail& tail) {
+  const auto skip = [partitionMask](uint32_t pid) {
+    return partitionMask != nullptr && partitionMask[pid] == 0;
   };
-  uint32_t bytes = 0;
-  switch (layout_.rowType()->childAt(col)->kind()) {
-    case TypeKind::SMALLINT:
-      bytes = encode.template operator()<int16_t>();
-      break;
-    case TypeKind::INTEGER:
-      bytes = encode.template operator()<int32_t>();
-      break;
-    case TypeKind::BIGINT:
-    case TypeKind::TIMESTAMP:
-    case TypeKind::VARCHAR:
-    case TypeKind::VARBINARY:
-      bytes = encode.template operator()<int64_t>();
-      break;
-    default:
-      BOLT_UNREACHABLE();
-  }
-  outData = reinterpret_cast<const char*>(buf);
-  return bytes;
-}
+  const auto appendOrTail =
+      [&](uint32_t pid, uint32_t stream, const void* data, uint32_t bytes) {
+        if (cells_.tryAppend(pid, stream, data, bytes)) {
+          bumpPartitionBytes(pid, bytes);
+        } else {
+          tail.append(pid, stream, data, bytes);
+        }
+      };
 
-void CellSplitter::observeCachesForCheck(const uint8_t* partitionMask) {
-  if (streamCheck_ == nullptr) {
-    return;
-  }
-  for (uint32_t stream = 0; stream < numStreams_; ++stream) {
-    const auto& info = layout_.stream(stream);
-    if (!streamCheck_->checksColumn(info.column)) {
-      continue;
-    }
-    BOLT_DCHECK(!isDictEnabled(info.column));
-    const uint8_t* cur = cursors(stream);
-    for (uint32_t pid = 0; pid < numPartitions_; ++pid) {
-      if (cur[pid] == 0 ||
-          (partitionMask != nullptr && partitionMask[pid] == 0)) {
-        continue;
-      }
-      streamCheck_->beforeStreamFlush(
-          info.column, pid, cacheLine(stream, pid), cur[pid]);
-    }
-  }
-}
-
-void CellSplitter::commitDictStatsAndClearCaches(const uint8_t* partitionMask) {
+  // Dictionary columns first: a partition still in dictionary mode has raw
+  // index bytes in its length cache (flushed raw, so the generic loop below
+  // sees an empty cursor and cannot re-encode them) and owes the closing
+  // 0xFF framing to its data stream. A partition with no indexed row wrote
+  // nothing and gets no framing (an empty-stream column).
   for (uint32_t col = 0; col < layout_.numColumns(); ++col) {
     if (!isDictEnabled(col)) {
       continue;
     }
-    const auto* states = dictStates_[col].data();
+    const uint32_t lengthStream = layout_.firstStream(col);
+    const uint32_t dataStream = lengthStream + 1;
+    uint8_t* lengthCur = cursors(lengthStream);
+    uint8_t* dataCur = cursors(dataStream);
+    auto* states = dictStates_[col].data();
     auto& stats = dictStats_[col];
     for (uint32_t pid = 0; pid < numPartitions_; ++pid) {
-      if (partitionMask != nullptr && partitionMask[pid] == 0) {
+      if (skip(pid)) {
         continue;
       }
-      if (states[pid].mode == DictState::Mode::kDict &&
-          states[pid].matched > 0) {
-        stats.matchedRows += states[pid].matched;
+      DictState& st = states[pid];
+      if (st.mode != DictState::Mode::kDict) {
+        continue; // demoted: framing closed at demote time
       }
+      if (st.matched == 0) {
+        BOLT_DCHECK_EQ(lengthCur[pid], 0);
+        BOLT_DCHECK_EQ(dataCur[pid], 0);
+        continue; // no value this window
+      }
+      if (lengthCur[pid] > 0) {
+        appendOrTail(
+            pid, lengthStream, cacheLine(lengthStream, pid), lengthCur[pid]);
+        lengthCur[pid] = 0;
+      }
+      const uint32_t serialized = dataCur[pid];
+      uint8_t buf[kDictSerializedBudget + 1 + 1 + 4];
+      ::memcpy(buf, cacheLine(dataStream, pid), serialized);
+      buf[serialized] = kDictLastMarker;
+      memory::storeUnaligned<uint32_t>(buf + serialized + 1, st.matched);
+      appendOrTail(pid, dataStream, buf, serialized + 5);
+      stats.matchedRows += st.matched;
+      st.matched = 0;
+      st.entryCount = 0;
+      st.uniformLen = DictState::kUniformUnset;
+      // Zeroes the data cursor so the generic loop below cannot mistake the
+      // dictionary bytes for staged fallback chars.
+      dataCur[pid] = 0;
     }
   }
-  if (numStreams_ == 0) {
-    return;
-  }
-  if (partitionMask == nullptr) {
-    ::memset(cursors_, 0, static_cast<size_t>(numPartitions_) * numStreams_);
-    return;
-  }
+
   for (uint32_t stream = 0; stream < numStreams_; ++stream) {
+    const auto& info = layout_.stream(stream);
     uint8_t* cur = cursors(stream);
-    for (uint32_t pid = 0; pid < numPartitions_; ++pid) {
-      if (partitionMask[pid] != 0) {
+    const auto flush = [&]<typename T>() {
+      for (uint32_t pid = 0; pid < numPartitions_; ++pid) {
+        const uint8_t len = cur[pid];
+        if (len == 0 || skip(pid)) {
+          continue;
+        }
+        const char* line = cacheLine(stream, pid);
+        if (streamCheck_ != nullptr &&
+            streamCheck_->checksColumn(info.column)) {
+          streamCheck_->beforeStreamFlush(info.column, pid, line, len);
+        }
+        if constexpr (std::is_void_v<T>) {
+          appendOrTail(pid, stream, line, len);
+        } else {
+          const auto* values = reinterpret_cast<const T*>(line);
+          const bool full = len == kCacheLineBytes;
+          if (auto* dst = reinterpret_cast<uint8_t*>(
+                  cells_.tryReserve(pid, stream, kMaxBlockBytes))) {
+            const uint32_t bytes = full
+                ? encodeBlockFull<T>(values, dst)
+                : encodeBlock<T>(values, len / sizeof(T), dst);
+            cells_.commit(pid, stream, bytes);
+            bumpPartitionBytes(pid, bytes);
+          } else {
+            uint8_t block[kMaxBlockBytes];
+            const uint32_t bytes = full
+                ? encodeBlockFull<T>(values, block)
+                : encodeBlock<T>(values, len / sizeof(T), block);
+            appendOrTail(pid, stream, block, bytes);
+          }
+        }
         cur[pid] = 0;
       }
+    };
+    if (info.kind != StreamKind::kEncoded) {
+      flush.template operator()<void>();
+      continue;
+    }
+    switch (layout_.rowType()->childAt(info.column)->kind()) {
+      case TypeKind::SMALLINT:
+        flush.template operator()<int16_t>();
+        break;
+      case TypeKind::INTEGER:
+        flush.template operator()<int32_t>();
+        break;
+      case TypeKind::BIGINT:
+      case TypeKind::TIMESTAMP:
+      case TypeKind::VARCHAR:
+      case TypeKind::VARBINARY:
+        flush.template operator()<int64_t>();
+        break;
+      default:
+        BOLT_UNREACHABLE();
     }
   }
 }
