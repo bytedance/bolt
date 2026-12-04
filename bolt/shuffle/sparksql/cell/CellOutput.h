@@ -24,6 +24,7 @@
 #include "bolt/buffer/Buffer.h"
 #include "bolt/shuffle/sparksql/Options.h"
 #include "bolt/shuffle/sparksql/base/PartitionBlockOutput.h"
+#include "bolt/shuffle/sparksql/base/ShuffleBlockFormat.h"
 #include "bolt/shuffle/sparksql/cell/CellBuffer.h"
 #include "bolt/shuffle/sparksql/cell/RunCompressor.h"
 
@@ -48,7 +49,37 @@ class CellStreamTail {
       memory::MemoryPool* pool)
       : numPartitions_(numPartitions), numStreams_(numStreams), pool_(pool) {}
 
-  void append(uint32_t pid, uint32_t stream, const void* data, uint32_t bytes);
+  void append(uint32_t pid, uint32_t stream, const void* data, uint32_t bytes) {
+    if (bytes == 0) {
+      return;
+    }
+    BOLT_DCHECK_LT(pid, numPartitions_);
+    BOLT_DCHECK_LT(stream, numStreams_);
+    BOLT_CHECK_LE(bytes, kLengthMask, "stream tail residue exceeds limit");
+    if (pidEntryBase_.empty()) {
+      pidEntryBase_.assign(numPartitions_, kNoSlot);
+    }
+    uint32_t base = pidEntryBase_[pid];
+    if (base == kNoSlot) {
+      BOLT_CHECK_LE(
+          entries_.size(),
+          static_cast<size_t>(kNoSlot - numStreams_),
+          "stream tail entry count overflow");
+      base = static_cast<uint32_t>(entries_.size());
+      pidEntryBase_[pid] = base;
+      entries_.resize(static_cast<size_t>(base) + numStreams_, 0);
+    }
+    const size_t idx = static_cast<size_t>(base) + stream;
+    BOLT_DCHECK_EQ(entries_[idx], 0u, "duplicate stream tail entry");
+    const uint64_t offset =
+        data_ == nullptr ? 0 : static_cast<uint64_t>(data_->size());
+    BOLT_CHECK_LE(
+        offset,
+        std::numeric_limits<uint64_t>::max() >> kLengthBits,
+        "stream tail offset overflow");
+    appendBytes(data_, data, bytes, pool_);
+    entries_[idx] = (offset << kLengthBits) | bytes;
+  }
 
   bool empty() const {
     return data_ == nullptr || data_->size() == 0;
@@ -61,44 +92,32 @@ class CellStreamTail {
   void reset() {
     data_.reset();
     entries_.clear();
-    pidToSlot_.clear();
-    numSlots_ = 0;
+    pidEntryBase_.clear();
   }
 
   uint32_t bytes(uint32_t pid, uint32_t stream) const {
-    BOLT_DCHECK_LT(pid, numPartitions_);
-    BOLT_DCHECK_LT(stream, numStreams_);
-    if (pidToSlot_.empty()) {
-      return 0;
-    }
-    const uint32_t slot = pidToSlot_[pid];
-    if (slot == kNoSlot) {
-      return 0;
-    }
-    return static_cast<uint32_t>(
-        entries_[static_cast<size_t>(slot) * numStreams_ + stream] &
-        kLengthMask);
+    return static_cast<uint32_t>(entry(pid, stream) & kLengthMask);
   }
 
   void scan(uint32_t pid, uint32_t stream, RunPieceFn fn) const {
-    BOLT_DCHECK_LT(pid, numPartitions_);
-    BOLT_DCHECK_LT(stream, numStreams_);
-    if (pidToSlot_.empty()) {
-      return;
-    }
-    const uint32_t slot = pidToSlot_[pid];
-    if (slot == kNoSlot) {
-      return;
-    }
-    const uint64_t entry =
-        entries_[static_cast<size_t>(slot) * numStreams_ + stream];
-    const uint32_t len = static_cast<uint32_t>(entry & kLengthMask);
+    const uint64_t value = entry(pid, stream);
+    const uint32_t len = static_cast<uint32_t>(value & kLengthMask);
     if (len > 0) {
-      fn(data_->as<char>() + (entry >> kLengthBits), len);
+      fn(data_->as<char>() + (value >> kLengthBits), len);
     }
   }
 
  private:
+  uint64_t entry(uint32_t pid, uint32_t stream) const {
+    BOLT_DCHECK_LT(pid, numPartitions_);
+    BOLT_DCHECK_LT(stream, numStreams_);
+    if (pidEntryBase_.empty()) {
+      return 0;
+    }
+    const uint32_t base = pidEntryBase_[pid];
+    return base == kNoSlot ? 0 : entries_[static_cast<size_t>(base) + stream];
+  }
+
   static constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
   static constexpr uint32_t kLengthBits = 8;
   static constexpr uint64_t kLengthMask = (uint64_t{1} << kLengthBits) - 1;
@@ -106,8 +125,7 @@ class CellStreamTail {
   const uint32_t numPartitions_;
   const uint32_t numStreams_;
   memory::MemoryPool* const pool_;
-  uint32_t numSlots_{0};
-  std::vector<uint32_t> pidToSlot_;
+  std::vector<uint32_t> pidEntryBase_;
   std::vector<uint64_t> entries_;
   BufferPtr data_;
 };

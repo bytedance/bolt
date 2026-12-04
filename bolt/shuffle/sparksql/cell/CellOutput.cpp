@@ -117,38 +117,6 @@ uint64_t writeCells(
 
 } // namespace
 
-void CellStreamTail::append(
-    uint32_t pid,
-    uint32_t stream,
-    const void* data,
-    uint32_t bytes) {
-  if (bytes == 0) {
-    return;
-  }
-  BOLT_DCHECK_LT(pid, numPartitions_);
-  BOLT_DCHECK_LT(stream, numStreams_);
-  BOLT_CHECK_LE(bytes, kLengthMask, "stream tail residue exceeds limit");
-  if (pidToSlot_.empty()) {
-    pidToSlot_.assign(numPartitions_, kNoSlot);
-  }
-  uint32_t slot = pidToSlot_[pid];
-  if (slot == kNoSlot) {
-    slot = numSlots_++;
-    pidToSlot_[pid] = slot;
-    entries_.resize(static_cast<size_t>(numSlots_) * numStreams_, 0);
-  }
-  const size_t idx = static_cast<size_t>(slot) * numStreams_ + stream;
-  BOLT_DCHECK_EQ(entries_[idx], 0u, "duplicate stream tail entry");
-  const uint64_t offset =
-      data_ == nullptr ? 0 : static_cast<uint64_t>(data_->size());
-  BOLT_CHECK_LE(
-      offset,
-      std::numeric_limits<uint64_t>::max() >> kLengthBits,
-      "stream tail offset overflow");
-  appendBytes(data_, data, bytes, pool_);
-  entries_[idx] = (offset << kLengthBits) | bytes;
-}
-
 LocalCellOutput::LocalCellOutput(
     PartialSpiller& composite,
     ShuffleSpillFile& spill,
