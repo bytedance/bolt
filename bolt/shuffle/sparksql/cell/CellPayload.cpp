@@ -1617,6 +1617,21 @@ FOLLY_NOINLINE char* CellPayloadDecoder::stringSpace(
 template <typename T>
 VectorPtr CellPayloadDecoder::makeFlat(uint32_t col, const TypePtr& type) {
   auto& column = batch_[col];
+  const bool shouldShrinkRows = batchRows_ < batchCapacity_ / 2;
+  if (column.values != nullptr) {
+    if (shouldShrinkRows) {
+      AlignedBuffer::reallocate<T>(&column.values, batchRows_);
+    } else {
+      column.values->setSize(BaseVector::byteSize<T>(batchRows_));
+    }
+  }
+  if (column.nulls != nullptr) {
+    if (shouldShrinkRows) {
+      AlignedBuffer::reallocate<bool>(&column.nulls, batchRows_);
+    } else {
+      column.nulls->setSize(bits::nbytes(batchRows_));
+    }
+  }
   return std::make_shared<FlatVector<T>>(
       pool_,
       type,
