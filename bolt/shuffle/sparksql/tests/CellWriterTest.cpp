@@ -3215,5 +3215,165 @@ TEST_F(CellWriterTest, sparseSpillsAndPartialSealsPreservePartitionOrder) {
   }
 }
 
+TEST_F(CellWriterTest, manySmallStreamsShrinkValuesAndNulls) {
+  constexpr int32_t kNumStreams = 2000;
+  constexpr vector_size_t kRowsPerStream = 5;
+  const auto data = makeRowVector(
+      {"id", "s", "flag"},
+      {makeNullableFlatVector<int64_t>({0, std::nullopt, 2, 3, 4}),
+       makeNullableFlatVector<std::string>(
+           {"s_0", "s_1", std::nullopt, "s_3", "s_4"}),
+       makeNullableFlatVector<bool>({true, false, std::nullopt, true, false})});
+  auto options = writerOptions(1, false, arrow::Compression::LZ4_FRAME);
+  options.cellOptions.stringDictionaryProbeRowCount = 0;
+  const auto input = test::roundRobin({data}, 1);
+  const auto written = test::writeShuffle(options, input, pool());
+
+  const auto type = asRowType(data->type());
+  const auto expectedRows = input.rowsOf(1)[0];
+  const auto codec = test::lz4Codec();
+
+  auto root =
+      memory::memoryManager()->addRootPool("cell_many_small_streams", 32 << 20);
+  auto leaf = root->addLeafChild("reader");
+
+  std::vector<RowVectorPtr> batches;
+  batches.reserve(kNumStreams);
+
+  for (int32_t i = 0; i < kNumStreams; ++i) {
+    auto reader = test::makeReader(
+        written.partitions[0], type, codec.get(), leaf.get(), 32768, 40 << 20);
+    std::vector<RowVectorPtr> streamBatches;
+    while (auto batch = reader->next()) {
+      batch->validate({});
+      streamBatches.push_back(std::move(batch));
+    }
+    ASSERT_EQ(streamBatches.size(), 1u);
+    EXPECT_EQ(streamBatches[0]->size(), kRowsPerStream);
+    if (i == 0) {
+      test::expectPartitionRows(expectedRows, streamBatches, 0, 32768);
+      const auto* idCol = streamBatches[0]->childAt(0)->asFlatVector<int64_t>();
+      ASSERT_NE(idCol, nullptr);
+      EXPECT_EQ(idCol->values()->size(), kRowsPerStream * sizeof(int64_t));
+      EXPECT_LT(idCol->values()->capacity(), 256u);
+      ASSERT_NE(idCol->nulls(), nullptr);
+      EXPECT_EQ(idCol->nulls()->size(), bits::nbytes(kRowsPerStream));
+      EXPECT_LT(idCol->nulls()->capacity(), 128u);
+
+      const auto* strCol =
+          streamBatches[0]->childAt(1)->asFlatVector<StringView>();
+      ASSERT_NE(strCol, nullptr);
+      EXPECT_EQ(strCol->values()->size(), kRowsPerStream * sizeof(StringView));
+      EXPECT_LT(strCol->values()->capacity(), 512u);
+
+      const auto* flagCol = streamBatches[0]->childAt(2)->asFlatVector<bool>();
+      ASSERT_NE(flagCol, nullptr);
+      EXPECT_EQ(flagCol->values()->size(), bits::nbytes(kRowsPerStream));
+      EXPECT_LT(flagCol->values()->capacity(), 128u);
+    }
+    batches.push_back(std::move(streamBatches[0]));
+  }
+
+  EXPECT_LT(root->peakBytes(), 16 << 20);
+
+  batches.clear();
+  EXPECT_EQ(leaf->currentBytes(), 0);
+}
+
+TEST_F(
+    CellWriterTest,
+    shrinksOnlyUndersizedBatchesAndPreservesNonInlineStrings) {
+  constexpr vector_size_t kSmallRows = 5;
+  auto smallBatch = makeRowVector(
+      {"id", "s"},
+      {makeNullableFlatVector<int64_t>({0, std::nullopt, 2, 3, 4}),
+       makeNullableFlatVector<std::string>(
+           {"non_inline_string_0",
+            "non_inline_string_1",
+            std::nullopt,
+            "non_inline_string_3",
+            "non_inline_string_4"})});
+  const auto type = asRowType(smallBatch->type());
+  auto smallOpts = writerOptions(1, false, arrow::Compression::UNCOMPRESSED);
+  smallOpts.cellOptions.enableStringDictionary = false;
+  const auto smallInput = test::roundRobin({smallBatch}, 1);
+  const auto smallWritten = test::writeShuffle(smallOpts, smallInput, pool());
+  const auto smallBatches = test::readPartition(
+      smallWritten.partitions[0], type, nullptr, pool(), 32768, 40 << 20);
+  ASSERT_EQ(smallBatches.size(), 1u);
+  EXPECT_EQ(smallBatches[0]->size(), kSmallRows);
+  test::expectPartitionRows(smallInput.rowsOf(1)[0], smallBatches, 0, 32768);
+  EXPECT_LT(smallBatches[0]->childAt(0)->values()->capacity(), 256u);
+  EXPECT_LT(smallBatches[0]->childAt(1)->values()->capacity(), 512u);
+
+  constexpr vector_size_t kLargeRows = 10000;
+  constexpr vector_size_t kMaxBatchRows = 4096;
+  constexpr vector_size_t kTailRows = kLargeRows - 2 * kMaxBatchRows;
+  auto largeBatch = makeRowVector(
+      {"id", "s"},
+      {makeFlatVector<int64_t>(kLargeRows, [](auto row) { return row; }),
+       makeFlatVector<std::string>(kLargeRows, [](auto row) {
+         return fmt::format("large_payload_string_{:05d}", row);
+       })});
+  auto largeOpts = writerOptions(1, false, arrow::Compression::UNCOMPRESSED);
+  largeOpts.cellOptions.enableStringDictionary = false;
+  const auto largeInput = test::roundRobin({largeBatch}, 1);
+  const auto largeWritten = test::writeShuffle(largeOpts, largeInput, pool());
+  const auto splitBatches = test::readPartition(
+      largeWritten.partitions[0],
+      type,
+      nullptr,
+      pool(),
+      kMaxBatchRows,
+      40 << 20);
+  ASSERT_EQ(splitBatches.size(), 3u);
+  EXPECT_EQ(splitBatches[0]->size(), kMaxBatchRows);
+  EXPECT_EQ(splitBatches[1]->size(), kMaxBatchRows);
+  EXPECT_EQ(splitBatches[2]->size(), kTailRows);
+  test::expectPartitionRows(
+      largeInput.rowsOf(1)[0], splitBatches, 0, kMaxBatchRows);
+  EXPECT_GE(
+      splitBatches[0]->childAt(0)->values()->capacity(),
+      kMaxBatchRows * sizeof(int64_t));
+  EXPECT_GE(
+      splitBatches[1]->childAt(0)->values()->capacity(),
+      kMaxBatchRows * sizeof(int64_t));
+  EXPECT_LT(
+      splitBatches[2]->childAt(0)->values()->capacity(),
+      2 * kTailRows * sizeof(int64_t));
+  EXPECT_LT(
+      splitBatches[2]->childAt(1)->values()->capacity(),
+      2 * kTailRows * sizeof(StringView));
+
+  constexpr vector_size_t kHalfFullRows = 2500;
+  auto halfFullBatch = makeRowVector(
+      {"id", "s"},
+      {makeFlatVector<int64_t>(kHalfFullRows, [](auto row) { return row; }),
+       makeFlatVector<std::string>(kHalfFullRows, [](auto row) {
+         return fmt::format("half_full_string_{:05d}", row);
+       })});
+  auto halfOpts = writerOptions(1, false, arrow::Compression::UNCOMPRESSED);
+  halfOpts.cellOptions.enableStringDictionary = false;
+  const auto halfInput = test::roundRobin({halfFullBatch}, 1);
+  const auto halfWritten = test::writeShuffle(halfOpts, halfInput, pool());
+  const auto halfBatches = test::readPartition(
+      halfWritten.partitions[0],
+      type,
+      nullptr,
+      pool(),
+      kMaxBatchRows,
+      40 << 20);
+  ASSERT_EQ(halfBatches.size(), 1u);
+  EXPECT_EQ(halfBatches[0]->size(), kHalfFullRows);
+  test::expectPartitionRows(
+      halfInput.rowsOf(1)[0], halfBatches, 0, kMaxBatchRows);
+  EXPECT_EQ(
+      halfBatches[0]->childAt(0)->values()->size(),
+      kHalfFullRows * sizeof(int64_t));
+  EXPECT_GE(
+      halfBatches[0]->childAt(0)->values()->capacity(),
+      kMaxBatchRows * sizeof(int64_t));
+}
+
 } // namespace
 } // namespace bytedance::bolt::shuffle::sparksql::cell
