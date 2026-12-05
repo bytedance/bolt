@@ -159,10 +159,10 @@ class CellSplitter {
   /// to return. Returns the bytes of the chunks emptied.
   uint64_t compactCells(uint64_t targetBytes);
 
-  /// Flushes caches, drains cells (unless the output seals resident cells)
-  /// and seals the window, then recycles every cell and resets its state.
-  /// Called only at a complete batch boundary. Borrows positions for this
-  /// call's null bodies; an empty view uses the window's row counts.
+  /// Streams staged cache residues and drains cells (unless the output seals
+  /// resident cells) to seal the window, then recycles every cell and resets
+  /// its state. Called only at a complete batch boundary. Borrows positions for
+  /// this call's null bodies; an empty view uses the window's row counts.
   void sealWindow(ColumnPositionCounts positions);
 
   /// sealWindow() of the partitions whose bytes since their payload opened
@@ -173,8 +173,8 @@ class CellSplitter {
       uint64_t maxBytes,
       ColumnPositionCounts positions);
 
-  /// Flushes caches and finalizes the output, allowing the backend to consume
-  /// resident cells directly. Populates output and dictionary metrics.
+  /// Finalizes the output, allowing the backend to consume resident cells and
+  /// staged cache residues directly. Populates output and dictionary metrics.
   void finish(ShuffleWriterMetrics& metrics, ColumnPositionCounts positions);
 
   /// Largest bytes appended to one partition since its payload opened.
@@ -222,10 +222,12 @@ class CellSplitter {
   void enableDictionary(uint32_t col);
 
  private:
-  /// Encodes cache residues as stream tail blocks before a window closes.
-  /// `partitionMask` selects partitions; nullptr selects all. Chunk growth
-  /// during this step may still spill complete prior appends.
-  void flushCaches(const uint8_t* partitionMask = nullptr);
+  /// Encodes/frames staged cache residues for selected partitions
+  /// (`partitionMask` == nullptr selects all), notifies `streamCheck_`, commits
+  /// matched dictionary row counts, and clears cache cursors. Appends residues
+  /// into existing `DataCells` tail cells when they fit (allocating nothing)
+  /// and overflows remaining residues into `tail`.
+  void flushCaches(const uint8_t* partitionMask, CellStreamTail& tail);
 
   /// Clears nulls, row counts and dictionary state after successful output.
   void resetWindow();
@@ -233,9 +235,11 @@ class CellSplitter {
   /// resetWindow() of the partitions `partitionMask` marks.
   void resetPartitions(const uint8_t* partitionMask);
 
-  /// The Run step of spillAll()/spill(): writes the marked partitions' cells
-  /// (every partition's when `partitionMask` is null) and recycles them.
-  void drainCells(const uint8_t* partitionMask);
+  /// The Run step of spillAll()/spill() or local seal(): writes the marked
+  /// partitions' cells (and optional overflow cache tail) and recycles them.
+  void drainCells(
+      const uint8_t* partitionMask,
+      const CellStreamTail* tail = nullptr);
 
   /// Recycles cells for the marked partitions (all when null) and clears
   /// their resident byte counts in lockstep.
@@ -244,7 +248,9 @@ class CellSplitter {
   /// The seal of the marked partitions (every partition when null).
   void seal(const uint8_t* partitionMask, ColumnPositionCounts positions);
 
-  CellWindowInput windowInput(ColumnPositionCounts positions) const;
+  CellWindowInput windowInput(
+      ColumnPositionCounts positions,
+      const CellStreamTail* tail = nullptr) const;
 
   const uint32_t* windowRowCounts(const SplitBatch& batch) const {
     return batch.windowRowCounts != nullptr ? batch.windowRowCounts
@@ -274,16 +280,27 @@ class CellSplitter {
   }
 
   /// Encodes the full or partial cache line of an encoded stream into the
-  /// cells; `line` is the stream's staged line of partition `pid`, as
-  /// cacheLine() gives it. Forced inline so the hot split loops (which flush
-  /// every 8-32 rows on a full line) constant-fold `cur[pid] ==
-  /// kCacheLineBytes` and avoid per-block call overhead.
+  /// cells (or `tail` when non-null and existing cells lack room); `line` is
+  /// the stream's staged line of partition `pid`, as cacheLine() gives it.
+  /// Forced inline so the hot split loops (which flush every 8-32 rows on a
+  /// full line) constant-fold `cur[pid] == kCacheLineBytes` and `tail ==
+  /// nullptr`, avoiding per-block call overhead.
   template <typename T>
-  FOLLY_ALWAYS_INLINE void
-  flushEncoded(uint32_t stream, uint32_t pid, const char* line, uint8_t* cur);
+  FOLLY_ALWAYS_INLINE void flushEncoded(
+      uint32_t stream,
+      uint32_t pid,
+      const char* line,
+      uint8_t* cur,
+      CellStreamTail* tail = nullptr);
 
-  /// Flushes a raw stream's staged cache line `line` bytes as they are.
-  void flushRaw(uint32_t stream, uint32_t pid, const char* line, uint8_t* cur);
+  /// Flushes a raw stream's staged cache line `line` bytes into `cells_` (or
+  /// `tail` when non-null and existing cells lack room).
+  void flushRaw(
+      uint32_t stream,
+      uint32_t pid,
+      const char* line,
+      uint8_t* cur,
+      CellStreamTail* tail = nullptr);
 
   /// Full raw numeric lines keep the destination aligned until the stream
   /// closes. Partial lines still use flushRaw and ordinary stores.
@@ -307,6 +324,25 @@ class CellSplitter {
     entry.resident += bytes;
     if (entry.payload > maxPartitionBytes_) {
       maxPartitionBytes_ = entry.payload;
+    }
+  }
+
+  /// Appends `bytes` to `cells_` (`tail == nullptr`), or tries the existing
+  /// tail cell without allocating chunks and falls back to `tail` when it lacks
+  /// room.
+  FOLLY_ALWAYS_INLINE void appendOrTail(
+      uint32_t pid,
+      uint32_t stream,
+      const void* data,
+      uint32_t bytes,
+      CellStreamTail* tail) {
+    if (tail == nullptr) {
+      cells_.append(pid, stream, data, bytes);
+      bumpPartitionBytes(pid, bytes);
+    } else if (cells_.tryAppend(pid, stream, data, bytes)) {
+      bumpPartitionBytes(pid, bytes);
+    } else {
+      tail->append(pid, stream, data, bytes);
     }
   }
 
@@ -378,15 +414,17 @@ class CellSplitter {
 
   /// Writes the open segment - the data-stream cache line's dataCur[pid]
   /// serialized bytes - as [entries][terminator][matched u32] into the
-  /// data stream cells, then clears the open-segment fields and the
-  /// cursor. Always appends the framing: callers skip a segment with no
-  /// indexed row unless a demote owes the empty sequence.
+  /// data stream cells (or `tail` when non-null and existing cells lack room),
+  /// then clears the open-segment fields and the cursor. Always appends the
+  /// framing: callers skip a segment with no indexed row unless a demote owes
+  /// the empty sequence.
   void closeDictSegment(
       uint32_t dataStream,
       uint32_t pid,
       DictState& st,
       uint8_t* dataCur,
-      bool last);
+      bool last,
+      CellStreamTail* tail = nullptr);
 
   /// Appends one non-null value of a dictionary-mode partition. Returns
   /// false when the partition just demoted to the fallback tail (the value

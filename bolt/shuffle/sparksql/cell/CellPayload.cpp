@@ -1863,6 +1863,9 @@ uint64_t residentBytes(const CellWindowInput& in, uint32_t pid) {
   uint64_t total = 0;
   for (uint32_t s = 0; s < in.layout->numStreams(); ++s) {
     total += in.cells->bytes(pid, s);
+    if (in.tail != nullptr) {
+      total += in.tail->bytes(pid, s);
+    }
   }
   return total;
 }

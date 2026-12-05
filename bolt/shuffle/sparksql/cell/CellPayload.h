@@ -417,7 +417,8 @@ uint64_t appendPayloadPrefix(
     BufferPtr& out,
     memory::MemoryPool* pool);
 
-/// Bytes of one partition's resident cells, all streams together.
+/// Bytes of one partition's resident cells and staged cache tail (when
+/// `in.tail` is present), all streams together.
 uint64_t residentBytes(const CellWindowInput& in, uint32_t pid);
 
 } // namespace bytedance::bolt::shuffle::sparksql::cell
