@@ -53,6 +53,7 @@ const double kFilterErrorMargin = 0.2;
 
 enum class AllValidReadShape {
   kTopLevelBigInt,
+  kTopLevelBoolean,
   kList,
   kMap,
 };
@@ -329,6 +330,8 @@ class AllValidReadBenchmark {
     switch (shape) {
       case AllValidReadShape::kTopLevelBigInt:
         return "bigint";
+      case AllValidReadShape::kTopLevelBoolean:
+        return "boolean";
       case AllValidReadShape::kList:
         return "list";
       case AllValidReadShape::kMap:
@@ -341,6 +344,8 @@ class AllValidReadBenchmark {
     switch (shape) {
       case AllValidReadShape::kTopLevelBigInt:
         return ROW({"c0"}, {BIGINT()});
+      case AllValidReadShape::kTopLevelBoolean:
+        return ROW({"c0"}, {BOOLEAN()});
       case AllValidReadShape::kList:
         return ROW({"c0"}, {ARRAY(BIGINT())});
       case AllValidReadShape::kMap:
@@ -354,6 +359,9 @@ class AllValidReadBenchmark {
       case AllValidReadShape::kTopLevelBigInt:
         return vectorMaker_.rowVector({vectorMaker_.flatVector<int64_t>(
             kNumRowsPerBatch, [](vector_size_t row) { return row; })});
+      case AllValidReadShape::kTopLevelBoolean:
+        return vectorMaker_.rowVector({vectorMaker_.flatVector<bool>(
+            kNumRowsPerBatch, [](vector_size_t row) { return row % 13 < 5; })});
       case AllValidReadShape::kList:
         return vectorMaker_.rowVector({vectorMaker_.arrayVector<int64_t>(
             kNumRowsPerBatch,
@@ -422,6 +430,10 @@ AllValidReadBenchmark& allValidReadBenchmark(AllValidReadShape shape) {
   switch (shape) {
     case AllValidReadShape::kTopLevelBigInt:
       return topLevelBigInt;
+    case AllValidReadShape::kTopLevelBoolean: {
+      static AllValidReadBenchmark boolean(AllValidReadShape::kTopLevelBoolean);
+      return boolean;
+    }
     case AllValidReadShape::kList:
       return list;
     case AllValidReadShape::kMap:
@@ -430,12 +442,15 @@ AllValidReadBenchmark& allValidReadBenchmark(AllValidReadShape shape) {
   return topLevelBigInt;
 }
 
-void runAllValidRead(uint32_t iters, AllValidReadShape shape) {
+void runAllValidRead(
+    uint32_t iters,
+    AllValidReadShape shape,
+    uint32_t nextSize = 50000) {
   folly::BenchmarkSuspender suspender;
   auto& benchmark = allValidReadBenchmark(shape);
   suspender.dismiss();
   while (iters--) {
-    folly::doNotOptimizeAway(benchmark.read(50000));
+    folly::doNotOptimizeAway(benchmark.read(nextSize));
   }
 }
 
@@ -562,6 +577,14 @@ PARQUET_BENCHMARKS_NO_FILTER(ARRAY(BIGINT()), List);
 
 BENCHMARK(AllValidTopLevelBigInt_next_50k_plain, iters) {
   runAllValidRead(iters, AllValidReadShape::kTopLevelBigInt);
+}
+
+BENCHMARK(AllValidTopLevelBoolean_next_127_plain, iters) {
+  runAllValidRead(iters, AllValidReadShape::kTopLevelBoolean, 127);
+}
+
+BENCHMARK(AllValidTopLevelBoolean_next_4096_plain, iters) {
+  runAllValidRead(iters, AllValidReadShape::kTopLevelBoolean, 4096);
 }
 
 BENCHMARK(AllValidList_next_50k_plain, iters) {
