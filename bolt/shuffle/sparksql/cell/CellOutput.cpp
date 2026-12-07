@@ -89,8 +89,9 @@ uint64_t uncompressedRunBytes(uint32_t numStreams, uint64_t payloadBytes) {
   return combinedRunHeaderBytes(numStreams) + payloadBytes;
 }
 
-/// Writes partition `pid`'s resident cells to `sink` as one run and returns its
-/// uncompressed payload bytes; nothing written and returns 0 when it has none.
+/// Writes partition `pid`'s resident cells and optional staged cache tail to
+/// `sink` as one run and returns its uncompressed payload bytes; nothing
+/// written and returns 0 when it has none.
 uint64_t writeCells(
     RunCompressor& compressor,
     RunSink& sink,
@@ -99,8 +100,19 @@ uint64_t writeCells(
   return compressor.write(
       sink,
       in.layout->numStreams(),
-      [&](uint32_t s) { return in.cells->bytes(pid, s); },
-      [&](uint32_t s, RunPieceFn fn) { in.cells->scan(pid, s, fn); });
+      [&](uint32_t s) {
+        uint64_t bytes = in.cells->bytes(pid, s);
+        if (in.tail != nullptr) {
+          bytes += in.tail->bytes(pid, s);
+        }
+        return bytes;
+      },
+      [&](uint32_t s, RunPieceFn fn) {
+        in.cells->scan(pid, s, fn);
+        if (in.tail != nullptr) {
+          in.tail->scan(pid, s, fn);
+        }
+      });
 }
 
 } // namespace
@@ -226,6 +238,7 @@ void LocalCellOutput::sealPayloads(const CellWindowInput& in) {
   }
   // A seal exists to free memory: hand the workspace capacity back too.
   compressor_.releaseBuffers();
+  scratch_.reset();
   spill_.flush();
   ++numSeals_;
 }

@@ -27,6 +27,7 @@
 #endif
 
 #include "bolt/common/base/MemoryCopy.h"
+#include "bolt/common/memory/Memory.h"
 #include "bolt/shuffle/sparksql/cell/CellEncoding.h"
 #include "bolt/shuffle/sparksql/cell/CellShuffleCheck.h"
 
@@ -119,7 +120,8 @@ FOLLY_ALWAYS_INLINE void CellSplitter::flushEncoded(
     uint32_t stream,
     uint32_t pid,
     const char* line,
-    uint8_t* cur) {
+    uint8_t* cur,
+    CellStreamTail* tail) {
   const auto* values = reinterpret_cast<const T*>(line);
   const bool full = cur[pid] == kCacheLineBytes;
   // Common case: encode straight into the tail cell (reserve allocates
@@ -138,8 +140,7 @@ FOLLY_ALWAYS_INLINE void CellSplitter::flushEncoded(
   const uint32_t bytes = full
       ? encodeBlockFull<T>(values, block)
       : encodeBlock<T>(values, cur[pid] / sizeof(T), block);
-  cells_.append(pid, stream, block, bytes);
-  bumpPartitionBytes(pid, bytes);
+  appendOrTail(pid, stream, block, bytes, tail);
   cur[pid] = 0;
 }
 
@@ -147,9 +148,9 @@ void CellSplitter::flushRaw(
     uint32_t stream,
     uint32_t pid,
     const char* line,
-    uint8_t* cur) {
-  cells_.append(pid, stream, line, cur[pid]);
-  bumpPartitionBytes(pid, cur[pid]);
+    uint8_t* cur,
+    CellStreamTail* tail) {
+  appendOrTail(pid, stream, line, cur[pid], tail);
   cur[pid] = 0;
 }
 
@@ -618,10 +619,12 @@ void CellSplitter::split(const SplitBatch& batch) {
 }
 
 CellWindowInput CellSplitter::windowInput(
-    ColumnPositionCounts positions) const {
+    ColumnPositionCounts positions,
+    const CellStreamTail* tail) const {
   BOLT_CHECK(positions.empty() || positions.size() == layout_.numColumns());
   CellWindowInput in;
   in.cells = &cells_;
+  in.tail = tail;
   in.nulls = &nulls_;
   in.layout = &layout_;
   in.rowCounts = windowRowCounts_;
@@ -654,13 +657,16 @@ void CellSplitter::releaseCells(const uint8_t* partitionMask) {
   }
 }
 
-void CellSplitter::drainCells(const uint8_t* partitionMask) {
+void CellSplitter::drainCells(
+    const uint8_t* partitionMask,
+    const CellStreamTail* tail) {
   writingOutput_ = true;
   SCOPE_EXIT {
     writingOutput_ = false;
   };
-  // Runs write only data cells; they do not summarize column nulls.
-  auto in = windowInput({});
+  // Runs write only data cells (and staged cache tail when sealing); they do
+  // not summarize column nulls.
+  auto in = windowInput({}, tail);
   in.runPartitions = partitionMask;
   output_.spillCells(in);
   releaseCells(partitionMask);
@@ -742,19 +748,25 @@ uint32_t CellSplitter::sealPartitionsOver(
 void CellSplitter::seal(
     const uint8_t* partitionMask,
     ColumnPositionCounts positions) {
-  // Cache flushes can grow cells and trigger a Run spill. Only protect the
-  // actual output call, after all cache residues have been committed.
-  flushCaches(partitionMask);
+  CellStreamTail tail(numPartitions_, numStreams_, memory::spillMemoryPool());
+  flushCaches(partitionMask, tail);
+  const CellStreamTail* tailPtr = tail.empty() ? nullptr : &tail;
   const bool sealsResident = output_.sealsResidentCells();
-  if (!sealsResident && cells_.totalBytes() > 0) {
-    drainCells(partitionMask);
+  if (!sealsResident) {
+    if (cells_.totalBytes() > 0 || tailPtr != nullptr) {
+      drainCells(partitionMask, tailPtr);
+    }
+    // Overflow tail residues are now in the spilled run; release them before
+    // building the null body.
+    tail.reset();
+    tailPtr = nullptr;
   }
   {
     writingOutput_ = true;
     SCOPE_EXIT {
       writingOutput_ = false;
     };
-    auto in = windowInput(positions);
+    auto in = windowInput(positions, sealsResident ? tailPtr : nullptr);
     in.sealPartitions = partitionMask;
     output_.sealPayloads(in);
   }
@@ -773,32 +785,39 @@ void CellSplitter::finish(
     ShuffleWriterMetrics& metrics,
     ColumnPositionCounts positions) {
   BOLT_CHECK(!writingOutput_, "cannot finish during output");
+  CellStreamTail tail(numPartitions_, numStreams_, memory::spillMemoryPool());
   if (hasWindowRows()) {
-    flushCaches();
+    flushCaches(nullptr, tail);
   }
   if (streamCheck_ != nullptr) {
     streamCheck_->finishStream();
   }
 
-  // Capture utilization after cache flushes, before resident data is released.
+  // Capture utilization before resident data is released; exclude spill-pool
+  // overflow tail bytes from the chunk utilization ratio.
   const int64_t chunkBytes = allocator_.allocatedBytes();
   const int64_t dataBytes = static_cast<int64_t>(cells_.totalBytes());
+  const int64_t tailBytes = static_cast<int64_t>(tail.totalBytes());
   const auto* pool = arena_.pool();
   LOG(INFO) << "CellShuffleWriter memory: chunks=" << (chunkBytes >> 20)
             << "MB, data=" << (dataBytes >> 20) << "MB ("
             << (chunkBytes > 0 ? 100.0 * dataBytes / chunkBytes : 0.0)
-            << "% utilization), caches=" << (arena_.allocatedBytes() >> 20)
+            << "% utilization), tail=" << (tailBytes >> 20)
+            << "MB, caches=" << (arena_.allocatedBytes() >> 20)
             << "MB, nulls=" << (nulls_.footprintBytes() >> 20)
             << "MB, pool used=" << (pool->usedBytes() >> 20)
             << "MB, pool peak=" << (pool->peakBytes() >> 20) << "MB";
 
-  writingOutput_ = true;
-  SCOPE_EXIT {
-    writingOutput_ = false;
-  };
-  // Preserve direct output of the resident window, even if earlier Runs
-  // exist. Finalization does not force an extra spill or sealed window.
-  output_.finalize(windowInput(positions), metrics);
+  {
+    writingOutput_ = true;
+    SCOPE_EXIT {
+      writingOutput_ = false;
+    };
+    // Preserve direct output of the resident window, even if earlier Runs
+    // exist. Finalization does not force an extra spill or sealed window.
+    output_.finalize(
+        windowInput(positions, tail.empty() ? nullptr : &tail), metrics);
+  }
   for (uint32_t col = 0; col < layout_.numColumns(); ++col) {
     if (!isDictEnabled(col)) {
       continue;
@@ -815,7 +834,9 @@ void CellSplitter::finish(
   resetWindow();
 }
 
-void CellSplitter::flushCaches(const uint8_t* partitionMask) {
+void CellSplitter::flushCaches(
+    const uint8_t* partitionMask,
+    CellStreamTail& tail) {
   const auto skip = [partitionMask](uint32_t pid) {
     return partitionMask != nullptr && partitionMask[pid] == 0;
   };
@@ -842,16 +863,20 @@ void CellSplitter::flushCaches(const uint8_t* partitionMask) {
         continue; // demoted: framing closed at demote time
       }
       if (st.matched == 0) {
+        BOLT_DCHECK_EQ(lengthCur[pid], 0);
+        BOLT_DCHECK_EQ(dataCur[pid], 0);
         continue; // no value this window
       }
       if (lengthCur[pid] > 0) {
-        flushRaw(lengthStream, pid, cacheLine(lengthStream, pid), lengthCur);
+        flushRaw(
+            lengthStream, pid, cacheLine(lengthStream, pid), lengthCur, &tail);
       }
       // Also zeroes the data cursor, so the generic loop below cannot
       // mistake the dictionary bytes for staged fallback chars.
-      closeDictSegment(dataStream, pid, st, dataCur, /*last=*/true);
+      closeDictSegment(dataStream, pid, st, dataCur, /*last=*/true, &tail);
     }
   }
+
   for (uint32_t stream = 0; stream < numStreams_; ++stream) {
     const auto& info = layout_.stream(stream);
     uint8_t* cur = cursors(stream);
@@ -866,9 +891,9 @@ void CellSplitter::flushCaches(const uint8_t* partitionMask) {
               info.column, pid, cacheLine(stream, pid), cur[pid]);
         }
         if constexpr (std::is_void_v<T>) {
-          flushRaw(stream, pid, cacheLine(stream, pid), cur);
+          flushRaw(stream, pid, cacheLine(stream, pid), cur, &tail);
         } else {
-          flushEncoded<T>(stream, pid, cacheLine(stream, pid), cur);
+          flushEncoded<T>(stream, pid, cacheLine(stream, pid), cur, &tail);
         }
       }
     };
@@ -964,7 +989,8 @@ void CellSplitter::closeDictSegment(
     uint32_t pid,
     DictState& st,
     uint8_t* dataCur,
-    bool last) {
+    bool last,
+    CellStreamTail* tail) {
   // The whole framing lands in one append: DataCells::append copies only
   // after every needed cell is held, so a spill fired inside the grow sees
   // none of these bytes and the dictionary never crosses a Run boundary.
@@ -974,8 +1000,7 @@ void CellSplitter::closeDictSegment(
   buf[serialized] = last ? kDictLastMarker : kDictMoreMarker;
   memory::storeUnaligned<uint32_t>(buf + serialized + 1, st.matched);
   const uint32_t bytes = serialized + 5;
-  cells_.append(pid, dataStream, buf, bytes);
-  bumpPartitionBytes(pid, bytes);
+  appendOrTail(pid, dataStream, buf, bytes, tail);
   auto& stats = dictStats_[layout_.stream(dataStream).column];
   stats.matchedRows += st.matched;
   st.matched = 0;
