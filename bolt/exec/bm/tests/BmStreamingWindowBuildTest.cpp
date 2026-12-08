@@ -3292,5 +3292,95 @@ TEST_F(BmStreamingWindowBuildTest, reducesPeakMemory) {
       << "streamingPeak=" << streamingPeak << ", bmPeak=" << bmPeak;
 }
 
+TEST_F(BmStreamingWindowBuildTest, manyTinyNullablePartitionsWithLargeBatch) {
+  // Exercises repeated small-partition extraction and aggregate broadcast into
+  // a large pre-sized output batch across mixed nullable primitive types.
+  std::vector<int64_t> partitionKeys;
+  std::vector<int32_t> sortKeys;
+  std::vector<std::optional<int64_t>> bigints;
+  std::vector<std::optional<int32_t>> ints;
+  std::vector<std::optional<double>> doubles;
+  std::vector<std::optional<bool>> bools;
+  std::vector<std::optional<std::string>> strings;
+
+  constexpr int32_t kNumPartitions = 1'500;
+  for (int32_t p = 0; p < kNumPartitions; ++p) {
+    const int32_t partRows = (p % 4) + 1;
+    const bool allNullPartition = (p % 17 == 0);
+    for (int32_t r = 0; r < partRows; ++r) {
+      const int32_t rowId = static_cast<int32_t>(partitionKeys.size());
+      partitionKeys.push_back(p);
+      sortKeys.push_back(r);
+      if (allNullPartition || rowId % 7 == 0) {
+        bigints.push_back(std::nullopt);
+      } else {
+        bigints.push_back(static_cast<int64_t>(p) * 10 + r);
+      }
+      if (allNullPartition || rowId % 5 == 0) {
+        ints.push_back(std::nullopt);
+      } else {
+        ints.push_back(rowId % 97);
+      }
+      if (allNullPartition || rowId % 11 == 0) {
+        doubles.push_back(std::nullopt);
+      } else {
+        doubles.push_back(0.25 + (rowId % 31));
+      }
+      if (allNullPartition || rowId % 9 == 0) {
+        bools.push_back(std::nullopt);
+      } else {
+        bools.push_back(rowId % 2 == 0);
+      }
+      if (allNullPartition || rowId % 6 == 0) {
+        strings.push_back(std::nullopt);
+      } else if (rowId % 2 == 0) {
+        strings.push_back(fmt::format("2026{:04d}", p % 10000));
+      } else {
+        strings.push_back(fmt::format("long-payload-value-{:06d}", rowId));
+      }
+    }
+  }
+
+  auto data = makeRowVector(
+      {"p", "s", "b", "i", "d", "f", "v"},
+      {
+          makeFlatVector<int64_t>(partitionKeys),
+          makeFlatVector<int32_t>(sortKeys),
+          makeNullableFlatVector<int64_t>(bigints),
+          makeNullableFlatVector<int32_t>(ints),
+          makeNullableFlatVector<double>(doubles),
+          makeNullableFlatVector<bool>(bools),
+          makeNullableFlatVector<std::string>(strings),
+      });
+
+  createDuckDbTable({data});
+
+  const std::vector<std::string> functions{
+      "min(v) over (partition by p rows between unbounded preceding and unbounded following)",
+      "max(b) over (partition by p rows between unbounded preceding and unbounded following)",
+      "sum(i) over (partition by p rows between unbounded preceding and unbounded following)",
+      "lead(v, 1) over (partition by p order by s)",
+      "lag(d, 1) over (partition by p order by s)",
+  };
+  auto plan = PlanBuilder()
+                  .values(split(data, 13))
+                  .streamingWindow(functions)
+                  .planNode();
+
+  auto spillDirectory = TempDirectoryPath::create();
+  TestWindowInjection windowInjection(WindowBuildType::kBmStreamingWindowBuild);
+  AssertQueryBuilder(plan, duckDbQueryRunner_)
+      .config(core::QueryConfig::kPreferredOutputBatchRows, "32768")
+      .config(core::QueryConfig::kMaxOutputBatchRows, "32768")
+      .config(core::QueryConfig::kPreferredOutputBatchBytes, "41943040")
+      .config(core::QueryConfig::kBufferManagerEnabled, "true")
+      .config(core::QueryConfig::kBmStreamingWindowBuildEnabled, "true")
+      .config(core::QueryConfig::kSpillEnabled, "true")
+      .config(core::QueryConfig::kWindowSpillEnabled, "true")
+      .spillDirectory(spillDirectory->path)
+      .assertResults(
+          fmt::format("SELECT *, {} FROM tmp", folly::join(", ", functions)));
+}
+
 } // namespace
 } // namespace bytedance::bolt::exec

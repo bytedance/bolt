@@ -884,5 +884,75 @@ TEST_F(BmRowContainerTest, InlineStringExtractPreservesSharedValues) {
   }
 }
 
+TEST_F(BmRowContainerTest, ExtractBooleanWithAndWithoutNulls) {
+  auto input = makeRowVector({
+      makeFlatVector<bool>({true, false, true, true, false}),
+      makeNullableFlatVector<bool>(
+          {true, std::nullopt, false, std::nullopt, true}),
+  });
+  BmRowContainer container(
+      {BOOLEAN(), BOOLEAN()},
+      {false, true},
+      0,
+      bufferManager_,
+      MemoryTag::kTesting);
+  const auto rows = storeAll(container, input);
+
+  for (column_index_t col = 0; col < 2; ++col) {
+    auto seqResult = BaseVector::create(BOOLEAN(), 0, pool());
+    container.extractColumnResident(rows.data(), rows.size(), col, 0, seqResult);
+    test::assertEqualVectors(input->childAt(col), seqResult);
+
+    const std::vector<vector_size_t> selected{4, -1, 0, 1, 2};
+    auto idxResult = BaseVector::create(BOOLEAN(), 0, pool());
+    container.extractColumnResident(
+        rows.data(), {selected.data(), selected.size()}, col, 0, idxResult);
+    auto expected = BaseVector::create(BOOLEAN(), selected.size(), pool());
+    for (vector_size_t i = 0; i < selected.size(); ++i) {
+      if (selected[i] < 0) {
+        expected->setNull(i, true);
+      } else {
+        expected->copy(input->childAt(col).get(), i, selected[i], 1);
+      }
+    }
+    test::assertEqualVectors(expected, idxResult);
+  }
+}
+
+TEST_F(BmRowContainerTest, ExtractRejectsNonFlatOrWrongType) {
+  auto input = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});
+  BmRowContainer container(
+      {BIGINT()}, {false}, 0, bufferManager_, MemoryTag::kTesting);
+  const auto rows = storeAll(container, input);
+  const std::vector<vector_size_t> selected{0, 1, 2};
+
+  auto constantResult =
+      BaseVector::createConstant(BIGINT(), int64_t{0}, 3, pool());
+  EXPECT_THROW(
+      container.extractColumnResident(rows.data(), 3, 0, 0, constantResult),
+      BoltRuntimeError);
+  EXPECT_THROW(
+      container.extractColumnResident(
+          rows.data(),
+          {selected.data(), selected.size()},
+          0,
+          0,
+          constantResult),
+      BoltRuntimeError);
+
+  auto wrongTypeResult = BaseVector::create(INTEGER(), 3, pool());
+  EXPECT_THROW(
+      container.extractColumnResident(rows.data(), 3, 0, 0, wrongTypeResult),
+      BoltRuntimeError);
+  EXPECT_THROW(
+      container.extractColumnResident(
+          rows.data(),
+          {selected.data(), selected.size()},
+          0,
+          0,
+          wrongTypeResult),
+      BoltRuntimeError);
+}
+
 } // namespace
 } // namespace bytedance::bolt::exec::bm
