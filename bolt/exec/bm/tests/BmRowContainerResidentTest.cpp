@@ -989,6 +989,18 @@ TEST_F(BmRowContainerTest, ExtractStringViewWithNullsAfterPrepareForReuse) {
       container.extractColumnResident(rows.data(), rows.size(), 0, 0, result);
     }
 
+    auto* flatResult = result->asFlatVector<StringView>();
+    ASSERT_NE(flatResult, nullptr);
+    const auto* rawValues = flatResult->rawValues();
+    vector_size_t nullCount = 0;
+    for (vector_size_t i = 0; i < result->size(); ++i) {
+      if (result->isNullAt(i)) {
+        ++nullCount;
+        EXPECT_EQ(rawValues[i].size(), 0);
+      }
+    }
+    EXPECT_GT(nullCount, 0);
+
     auto copied = BaseVector::create(VARCHAR(), result->size(), pool());
     copied->copy(result.get(), 0, 0, result->size());
     test::assertEqualVectors(result, copied);
