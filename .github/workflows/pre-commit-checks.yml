@@ -78,7 +78,7 @@ jobs:
   lint:
     needs: reuse-check
     if: ${{ needs.reuse-check.outputs.hit != 'true' }}
-    runs-on: ['self-hosted', 'small']
+    runs-on: ['self-hosted', 'X64', 'small']
     container:
       image: bolt-registry:5000/bolt-ci:20260921
       options: --user root --init

@@ -1,0 +1,123 @@
+# Copyright (c) ByteDance Ltd. and/or its affiliates.
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Build and Test (ARM64)
+
+on:
+  pull_request:
+    branches: [main]
+  merge_group:
+  workflow_dispatch:
+    inputs:
+      runner_tag:
+        description: Additional ARM64 runner label
+        type: string
+        required: true
+        default: bolt-arm64
+
+env:
+  # Match the shared gate configuration; ARM always runs without reuse.
+  CI_REUSE_SALT: >-
+    bolt-ci:20260921|conan-server:latest|build-test-v2
+  CI_BASE_SHA: >-
+    ${{ github.event_name == 'pull_request' &&
+        github.event.pull_request.base.sha ||
+        github.event.merge_group.base_sha }}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: Bolt ARM64 native UT
+    runs-on: [self-hosted, ARM64, "${{ inputs.runner_tag || 'bolt-arm64' }}"]
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    env:
+      CCACHE_DIR: /data/ccache-data
+      CCACHE_MAX_SIZE: '100G'
+      CI_NUM_THREADS: '16'
+      IN_CI: '1'
+      # Avoid HTTP/2 stream resets on the ARM runner's GitHub connection.
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: http.version
+      GIT_CONFIG_VALUE_0: HTTP/1.1
+    container:
+      image: bolt-registry:5000/bolt-ci:20261208
+      options: --user root --init
+      volumes:
+        - /data/ccache-data:/data/ccache-data
+    services:
+      conanserver:
+        image: bolt-registry:5000/conan-server:latest
+        volumes:
+          - /data/conan-server-data:/var/conan/data
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify ARM64 worker
+        run: test "$(uname -m)" = aarch64
+      - uses: ./.github/actions/bolt-build-base
+      - name: Build Bolt with native tests
+        run: make release_spark_with_test
+      - name: Run native tests
+        run: make ctest_release
+      - name: Record tested source
+        if: github.event_name != 'workflow_dispatch'
+        id: source
+        run: |
+          python3 .github/scripts/merge_queue_ci.py fingerprint \
+            --salt "${CI_REUSE_SALT}" \
+            --base-sha "${CI_BASE_SHA}" \
+            --github-output fingerprint.env
+          source fingerprint.env
+          python3 .github/scripts/merge_queue_ci.py record-source \
+            --workflow build-test-arm.yml \
+            --event "${{ github.event_name }}" \
+            --run-id "${GITHUB_RUN_ID}" \
+            --run-attempt "${GITHUB_RUN_ATTEMPT}" \
+            --merge-sha "${GITHUB_SHA}" \
+            --tree-sha "${tree_sha}" \
+            --base-sha "${base_sha}" \
+            --config-hash "${config_hash}" \
+            --output ci-source/result.json \
+            --github-output "${GITHUB_OUTPUT}"
+      - name: Upload tested source
+        if: github.event_name != 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.source.outputs.artifact_name }}
+          path: ci-source/result.json
+          if-no-files-found: error
+          retention-days: 2
+      - name: Upload CTest logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bolt-arm64-ctest-logs
+          path: _build/Release/Testing/Temporary/
+          if-no-files-found: ignore
+          retention-days: 7
