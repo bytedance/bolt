@@ -496,7 +496,6 @@ void BmWindowPartition::extractColumn(
   std::vector<const char*> selectedRows;
   std::vector<vector_size_t> selectedPositions;
   std::vector<exec::bm::SegmentRowRange> selectedRanges;
-  selectedRows.reserve(rowNumbers.size());
   selectedPositions.reserve(rowNumbers.size());
   selectedRanges.reserve(rowNumbers.size());
 
@@ -518,12 +517,8 @@ void BmWindowPartition::extractColumn(
 
   auto addFallbackRow = [&](vector_size_t position, vector_size_t rowNumber) {
     selectedPositions.push_back(position);
-    if (mode == RowAccessMode::kResidentRows) {
-      selectedRows.push_back(residentRows_[rowNumber]);
-    } else {
-      auto ranges = getSegmentRanges(rowNumber, 1);
-      selectedRanges.insert(selectedRanges.end(), ranges.begin(), ranges.end());
-    }
+    auto ranges = getSegmentRanges(rowNumber, 1);
+    selectedRanges.insert(selectedRanges.end(), ranges.begin(), ranges.end());
   };
 
   for (auto i = 0; i < rowNumbers.size();) {

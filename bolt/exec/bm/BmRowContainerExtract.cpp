@@ -39,6 +39,22 @@ FOLLY_ALWAYS_INLINE FlatVector<T>* asFlatVectorChecked(
   return result->asUnchecked<FlatVector<T>>();
 }
 
+template <typename T>
+FOLLY_ALWAYS_INLINE auto mutableFlatValuesPtr(
+    FlatVector<T>* flatResult,
+    vector_size_t resultSize) {
+  if constexpr (std::is_same_v<T, bool>) {
+    return flatResult->template mutableRawValues<uint64_t>();
+  } else {
+    if constexpr (std::is_same_v<T, StringView>) {
+      if (FOLLY_UNLIKELY(flatResult->values() == nullptr)) {
+        return flatResult->mutableValues(resultSize)->template asMutable<T>();
+      }
+    }
+    return flatResult->mutableRawValues();
+  }
+}
+
 template <TypeKind Kind, typename T, typename ValuesPtr>
 FOLLY_ALWAYS_INLINE void writeExtractedValue(
     FlatVector<T>* result,
@@ -197,13 +213,7 @@ void BmRowContainer::extractColumnByRowNumbersTyped(
     if (result->size() != resultSize) {
       result->resize(resultSize);
     }
-    auto* values = [&] {
-      if constexpr (std::is_same_v<T, bool>) {
-        return flatResult->template mutableRawValues<uint64_t>();
-      } else {
-        return flatResult->mutableRawValues();
-      }
-    }();
+    auto* values = mutableFlatValuesPtr(flatResult, resultSize);
 
     if (FOLLY_LIKELY(!column.nullable)) {
       if (FOLLY_UNLIKELY(result->rawNulls() != nullptr)) {
@@ -285,13 +295,7 @@ void BmRowContainer::extractColumnTyped(
     if (result->size() != resultSize) {
       result->resize(resultSize);
     }
-    auto* values = [&] {
-      if constexpr (std::is_same_v<T, bool>) {
-        return flatResult->template mutableRawValues<uint64_t>();
-      } else {
-        return flatResult->mutableRawValues();
-      }
-    }();
+    auto* values = mutableFlatValuesPtr(flatResult, resultSize);
 
     if (FOLLY_LIKELY(!column.nullable)) {
       if (FOLLY_UNLIKELY(result->rawNulls() != nullptr)) {

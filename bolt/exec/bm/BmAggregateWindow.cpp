@@ -554,7 +554,10 @@ class BmAggregateWindowFunction : public exec::WindowFunction {
           memcpy(target, value.data(), value.size());
           writeValue = StringView(target, value.size());
         }
-        auto* rawValues = flatResult->mutableRawValues();
+        auto* rawValues = FOLLY_UNLIKELY(flatResult->values() == nullptr)
+            ? flatResult->mutableValues(flatResult->size())
+                  ->template asMutable<StringView>()
+            : flatResult->mutableRawValues();
         std::fill(rawValues + resultOffset, rawValues + end, writeValue);
       } else {
         auto* rawValues = flatResult->mutableRawValues();
