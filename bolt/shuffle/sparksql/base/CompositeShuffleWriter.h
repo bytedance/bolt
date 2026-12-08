@@ -16,7 +16,9 @@
 
 #pragma once
 
+#include <atomic>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include "bolt/vector/ComplexVector.h"
@@ -37,6 +39,9 @@ namespace bytedance::bolt::shuffle::sparksql {
 /// byte - are buffered per partition and written through output() as
 /// CompositeRows blocks, all partitions in one writeBlocks() call; the kind
 /// byte that opens every block on the wire tells the reader which is which.
+///
+/// Not thread-safe across concurrent writers/reclaimers: reclaimFixedSize()
+/// ignores calls from threads other than the owning thread and returns 0.
 class CompositeShuffleWriter : public ShuffleWriter {
  public:
   arrow::Status split(RowVectorPtr rv, int64_t memLimit) final;
@@ -124,6 +129,11 @@ class CompositeShuffleWriter : public ShuffleWriter {
     kSplitting,
     kStopped,
   };
+
+  /// Owning thread of this writer, initialized at construction and updated
+  /// on split()/stop(). Lock-free guard: external reclaimFixedSize() calls
+  /// from any other thread return 0 without touching writer state.
+  std::atomic<std::thread::id> ownerThread_{std::this_thread::get_id()};
 
   LifecycleState lifecycle_{LifecycleState::kIdle};
   /// Whether the composite path currently owns buffered state and handles
