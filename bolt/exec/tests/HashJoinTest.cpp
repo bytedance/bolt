@@ -981,6 +981,7 @@ class HashJoinTest : public HiveConnectorTestBase {
       uint64_t targetBytes,
       memory::MemoryReclaimer::Stats& reclaimerStats) {
     const auto oldCapacity = op->pool()->capacity();
+    memory::ScopedMemoryArbitrationContext arbitrationContext(op->pool());
     op->pool()->reclaim(targetBytes, 0, reclaimerStats);
     dynamic_cast<memory::MemoryPoolImpl*>(op->pool())
         ->testingSetCapacity(oldCapacity);
@@ -8916,6 +8917,1020 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reusedHashBuildDoesNotNeedInput) {
 
   AssertQueryBuilder(joinNode).serialExecution(true).assertEmptyResults();
   ASSERT_TRUE(checked.load());
+}
+
+// Verifies that LeftSemiFilterJoinTracker flushes its pending matched probe row
+// before releasing an input batch whose trailing rows are all lookup misses,
+// preventing stale row indices from leaking into a smaller subsequent batch and
+// corrupting nested DictionaryVector<StringView> outputs.
+TEST_F(HashJoinTest, leftSemiFilterPendingRowWithTrailingMisses) {
+  auto makeDictStringColumn =
+      [&](const std::vector<std::string>& baseStrings,
+          const std::vector<vector_size_t>& dictIndices) {
+        auto base = makeFlatVector<std::string>(baseStrings);
+        auto indices = makeIndices(dictIndices);
+        return BaseVector::wrapInDictionary(
+            nullptr, indices, dictIndices.size(), base);
+      };
+
+  // Use VARCHAR keys so HashTable runs in kHash mode and lookup_->rows retains
+  // all non-null probe rows including lookup misses.
+  // Batch 1 (6 rows): rows 0 and 3 match and pass filter (filling maxBatch=2
+  // with row 3 held pending in LeftSemiFilterJoinTracker), while rows 4 and 5
+  // are trailing misses so the next listJoinResults() call returns 0.
+  auto batch1 = makeRowVector(
+      {"t_key", "t_ts", "t_str"},
+      {
+          makeFlatVector<std::string>(
+              {"k1", "miss_a", "miss_b", "k2", "miss_c", "miss_d"}),
+          makeFlatVector<int64_t>({5, 5, 5, 8, 5, 5}),
+          makeDictStringColumn(
+              {"unused_0",
+               "batch1_long_string_k1_row0",
+               "batch1_miss_str",
+               "batch1_long_string_k2_row3",
+               "unused_4"},
+              {1, 2, 2, 3, 2, 2}),
+      });
+
+  // Batch 2 (2 rows, smaller than Batch 1's pending row index 3): without the
+  // tracker flush fix, stale row index 3 leaks into outputRowMapping_[0] of
+  // Batch 2 and reads past Batch 2's 2-element dictionary index buffer.
+  auto batch2 = makeRowVector(
+      {"t_key", "t_ts", "t_str"},
+      {
+          makeFlatVector<std::string>({"k1", "miss_e"}),
+          makeFlatVector<int64_t>({6, 6}),
+          makeDictStringColumn(
+              {"batch2_long_string_k1_row0", "batch2_miss_str"}, {0, 1}),
+      });
+
+  // Batch 3 (5 rows, larger than a prior pending row index): verifies no
+  // silent cross-batch row substitution when staleRow < current inputSize, and
+  // also ends with trailing misses before EOF to verify the final batch does
+  // not drop its last matched row.
+  auto batch3 = makeRowVector(
+      {"t_key", "t_ts", "t_str"},
+      {
+          makeFlatVector<std::string>(
+              {"k1", "k2", "wrong_row", "miss_f", "miss_g"}),
+          makeFlatVector<int64_t>({4, 9, 100, 4, 4}),
+          makeDictStringColumn(
+              {"batch3_long_string_k1_row0",
+               "batch3_long_string_k2_row1",
+               "batch3_wrong_unmatched_row2",
+               "batch3_miss_str"},
+              {0, 1, 2, 3, 3}),
+      });
+
+  std::vector<RowVectorPtr> probeVectors = {batch1, batch2, batch3};
+  std::vector<RowVectorPtr> buildVectors = {makeRowVector(
+      {"u_key", "u_ts"},
+      {
+          makeFlatVector<std::string>({"k1", "k2"}),
+          makeFlatVector<int64_t>({10, 10}),
+      })};
+
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", buildVectors);
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan =
+      PlanBuilder(planNodeIdGenerator)
+          .values(probeVectors)
+          .hashJoin(
+              {"t_key"},
+              {"u_key"},
+              PlanBuilder(planNodeIdGenerator).values(buildVectors).planNode(),
+              "t_ts <= u_ts",
+              {"t_key", "t_str"},
+              core::JoinType::kLeftSemiFilter)
+          .planNode();
+
+  for (int32_t batchSize : {1, 2, 3}) {
+    SCOPED_TRACE(fmt::format("batchSize={}", batchSize));
+    CursorParameters params;
+    params.planNode = plan;
+    params.maxDrivers = 1;
+    params.serialExecution = true;
+    params.copyResult = false;
+    params.queryCtx = core::QueryCtx::create();
+    params.queryCtx->testingOverrideConfigUnsafe(
+        {{core::QueryConfig::kPreferredOutputBatchRows,
+          std::to_string(batchSize)},
+         {core::QueryConfig::kMaxOutputBatchRows, std::to_string(batchSize)}});
+
+    auto cursor = TaskCursor::create(params);
+    std::vector<RowVectorPtr> results;
+    while (cursor->moveNext()) {
+      auto output = cursor->current();
+      ASSERT_GT(output->size(), 0);
+      ASSERT_LE(output->size(), batchSize);
+      output->validate({});
+
+      // Exercise the same dictionary flatten path as BoltShuffleWriter.
+      std::vector<VectorPtr> flattenedChildren = output->children();
+      for (auto& child : flattenedChildren) {
+        BaseVector::flattenVector(child);
+        child->validate({});
+      }
+      results.push_back(std::make_shared<RowVector>(
+          pool(),
+          output->type(),
+          nullptr,
+          output->size(),
+          std::move(flattenedChildren)));
+    }
+
+    ASSERT_TRUE(assertEqualResults(
+        duckDbQueryRunner_.execute(
+            "SELECT t_key, t_str FROM t WHERE EXISTS "
+            "(SELECT 1 FROM u WHERE t.t_key = u.u_key AND t.t_ts <= u.u_ts)",
+            asRowType(plan->outputType())),
+        plan->outputType(),
+        results));
+  }
+}
+
+// Verifies that LeftSemiFilterJoinTracker and LeftSemiProjectJoinTracker (both
+// standard and null-aware) never exceed maxOutputBatchRows when a carried-over
+// pending row combines with a full batch of passing rows at results_.atEnd().
+TEST_F(HashJoinTest, leftSemiStrictMaxOutputBatchRowsWithCarryOver) {
+  // Build side: key "k0" has 2 rows so the first listJoinResults(maxOut=2)
+  // fills up on probe row 0 alone and leaves probe row 0 pending in the
+  // tracker; keys "k1".."k70" have 1 row each so the final chunk can fill all
+  // maxOut slots with distinct passing rows right as results_.atEnd() becomes
+  // true.
+  std::vector<std::optional<std::string>> buildKeys = {
+      "k0", "k0", std::nullopt};
+  std::vector<int64_t> buildVals = {10, 20, 15};
+  for (int32_t i = 1; i <= 70; ++i) {
+    buildKeys.push_back(fmt::format("k{}", i));
+    buildVals.push_back(100);
+  }
+  auto buildVector = makeRowVector(
+      {"u_key", "u_val"},
+      {
+          makeNullableFlatVector<std::string>(buildKeys),
+          makeFlatVector<int64_t>(buildVals),
+      });
+
+  std::vector<std::optional<std::string>> probeKeys;
+  std::vector<int64_t> probeVals;
+  probeKeys.push_back("k0");
+  probeVals.push_back(5);
+  for (int32_t i = 1; i <= 66; ++i) {
+    probeKeys.push_back(fmt::format("k{}", i));
+    // Alternate passing (<= 100) and failing (> 100, which becomes NULL under
+    // null-aware IN because build has a null u_key with u_val=15 >= 0).
+    probeVals.push_back((i % 3 == 0) ? 200 : 10);
+  }
+  auto probeBatch1 = makeRowVector(
+      {"t_key", "t_val"},
+      {
+          makeNullableFlatVector<std::string>(probeKeys),
+          makeFlatVector<int64_t>(probeVals),
+      });
+  auto probeBatch2 = makeRowVector(
+      {"t_key", "t_val"},
+      {
+          makeNullableFlatVector<std::string>({"k1", "no_match", std::nullopt}),
+          makeFlatVector<int64_t>({10, 10, 10}),
+      });
+  std::vector<RowVectorPtr> probeVectors = {probeBatch1, probeBatch2};
+
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", {buildVector});
+
+  auto verifyPlanBatchBounds = [&](const core::PlanNodePtr& plan,
+                                   const std::string& referenceSql,
+                                   int32_t maxBatchRows) {
+    SCOPED_TRACE(
+        fmt::format("sql={} maxBatchRows={}", referenceSql, maxBatchRows));
+    CursorParameters params;
+    params.planNode = plan;
+    params.maxDrivers = 1;
+    params.serialExecution = true;
+    params.copyResult = true;
+    params.queryCtx = core::QueryCtx::create();
+    params.queryCtx->testingOverrideConfigUnsafe(
+        {{core::QueryConfig::kPreferredOutputBatchRows,
+          std::to_string(maxBatchRows)},
+         {core::QueryConfig::kMaxOutputBatchRows,
+          std::to_string(maxBatchRows)}});
+
+    auto cursor = TaskCursor::create(params);
+    std::vector<RowVectorPtr> results;
+    while (cursor->moveNext()) {
+      auto output = cursor->current();
+      ASSERT_GT(output->size(), 0);
+      ASSERT_LE(output->size(), maxBatchRows);
+      output->validate({});
+      results.push_back(output);
+    }
+
+    ASSERT_TRUE(assertEqualResults(
+        duckDbQueryRunner_.execute(referenceSql, asRowType(plan->outputType())),
+        plan->outputType(),
+        results));
+  };
+
+  for (int32_t maxBatchRows : {1, 2, 64}) {
+    // 1. LeftSemiFilter with extra filter.
+    {
+      auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+      auto plan = PlanBuilder(planNodeIdGenerator)
+                      .values(probeVectors)
+                      .hashJoin(
+                          {"t_key"},
+                          {"u_key"},
+                          PlanBuilder(planNodeIdGenerator)
+                              .values({buildVector})
+                              .planNode(),
+                          "t_val <= u_val",
+                          {"t_key", "t_val"},
+                          core::JoinType::kLeftSemiFilter)
+                      .planNode();
+      verifyPlanBatchBounds(
+          plan,
+          "SELECT t_key, t_val FROM t WHERE EXISTS "
+          "(SELECT 1 FROM u WHERE t.t_key = u.u_key AND t.t_val <= u.u_val)",
+          maxBatchRows);
+    }
+
+    // 2. LeftSemiProject (non-null-aware) with extra filter.
+    {
+      auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+      auto plan = PlanBuilder(planNodeIdGenerator)
+                      .values(probeVectors)
+                      .hashJoin(
+                          {"t_key"},
+                          {"u_key"},
+                          PlanBuilder(planNodeIdGenerator)
+                              .values({buildVector})
+                              .planNode(),
+                          "t_val <= u_val",
+                          {"t_key", "t_val", "match"},
+                          core::JoinType::kLeftSemiProject,
+                          /*nullAware=*/false)
+                      .planNode();
+      verifyPlanBatchBounds(
+          plan,
+          "SELECT t_key, t_val, EXISTS "
+          "(SELECT 1 FROM u WHERE (u.u_key IS NOT NULL OR t.t_key IS NOT NULL) "
+          "AND t.t_key = u.u_key AND t.t_val <= u.u_val) FROM t",
+          maxBatchRows);
+    }
+
+    // 3. Null-aware LeftSemiProject with extra filter across 64-bit word
+    // boundaries where leftSemiProjectIsNull_ records NULL match outcomes.
+    {
+      auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+      auto plan = PlanBuilder(planNodeIdGenerator)
+                      .values(probeVectors)
+                      .hashJoin(
+                          {"t_key"},
+                          {"u_key"},
+                          PlanBuilder(planNodeIdGenerator)
+                              .values({buildVector})
+                              .planNode(),
+                          "t_val <= u_val + 1000",
+                          {"t_key", "t_val", "match"},
+                          core::JoinType::kLeftSemiProject,
+                          /*nullAware=*/true)
+                      .planNode();
+      verifyPlanBatchBounds(
+          plan,
+          "SELECT t_key, t_val, "
+          "t_key IN (SELECT u_key FROM u WHERE t.t_val <= u.u_val + 1000) "
+          "FROM t",
+          maxBatchRows);
+    }
+  }
+}
+
+// Verifies that HashProbe loads LazyVector and Dictionary(LazyVector) probe
+// payload columns (VARCHAR / VARBINARY / TIMESTAMP) before wrapping output
+// batches when results_.atEnd() becomes true while a tracker still holds a
+// pending input row (deferring finish() to the next getOutput() call).
+TEST_F(HashJoinTest, leftSemiDeferredFlushWithLazyPayloads) {
+  struct ProbeRow {
+    std::optional<std::string> key;
+    Timestamp ts;
+    std::optional<std::string> str;
+    std::optional<std::string> bin;
+    std::optional<Timestamp> payloadTs;
+  };
+
+  auto buildVector = makeRowVector(
+      {"u_key", "u_ts", "u_str"},
+      {
+          makeNullableFlatVector<std::string>(
+              {"k0_2",
+               "k0_2",
+               "k0_3",
+               "k0_3",
+               "k0_3",
+               "k1",
+               "k2",
+               "k3",
+               std::nullopt}),
+          makeFlatVector<Timestamp>(
+              {Timestamp(10, 0),
+               Timestamp(20, 0),
+               Timestamp(10, 0),
+               Timestamp(20, 0),
+               Timestamp(30, 0),
+               Timestamp(100, 0),
+               Timestamp(200, 0),
+               Timestamp(300, 0),
+               Timestamp(50, 0)}),
+          makeNullableFlatVector<std::string>(
+              {"u_str_0_non_null",
+               std::nullopt,
+               "u_str_2_non_null",
+               std::nullopt,
+               "u_str_4_non_null",
+               "u_str_k1_non_null",
+               std::nullopt,
+               "u_str_k3_non_null",
+               std::nullopt}),
+      });
+
+  // Batch 1 (2 rows): triggers results_.atEnd() == true with numPassed == 1 on
+  // maxBatchRows = 1.
+  // Batch 2 (3 rows, k0_2 has 2 build matches): triggers results_.atEnd() ==
+  // true with numPassed == 2 on maxBatchRows = 2.
+  // Batch 3 (4 rows, k0_3 has 3 build matches): triggers results_.atEnd() ==
+  // true with numPassed == 3 on maxBatchRows = 3.
+  // Batch 4 (4 rows): covers misses, filter failures, NULL probe keys, and
+  // null-aware NULL vs FALSE outcomes.
+  const std::vector<std::vector<ProbeRow>> batchRowsList = {
+      {
+          {"k1",
+           Timestamp(50, 123),
+           "b1_r0_long_varchar_payload_value",
+           "b1_r0_long_varbinary_payload",
+           Timestamp(1001, 11)},
+          {"k2",
+           Timestamp(50, 456),
+           std::nullopt,
+           "b1_r1_long_varbinary_payload",
+           Timestamp(1002, 22)},
+      },
+      {
+          {"k0_2",
+           Timestamp(15, 0),
+           "b2_r0_long_varchar_payload_value",
+           "b2_r0_long_varbinary_payload",
+           Timestamp(2001, 33)},
+          {"k1",
+           Timestamp(60, 0),
+           "b2_r1_long_varchar_payload_value",
+           std::nullopt,
+           Timestamp(2002, 44)},
+          {"k2",
+           Timestamp(70, 0),
+           std::nullopt,
+           "b2_r2_long_varbinary_payload",
+           std::nullopt},
+      },
+      {
+          {"k0_3",
+           Timestamp(25, 0),
+           "b3_r0_long_varchar_payload_value",
+           "b3_r0_long_varbinary_payload",
+           Timestamp(3001, 55)},
+          {"k1",
+           Timestamp(80, 0),
+           "b3_r1_long_varchar_payload_value",
+           "b3_r1_long_varbinary_payload",
+           Timestamp(3002, 66)},
+          {"k2",
+           Timestamp(90, 0),
+           std::nullopt,
+           "b3_r2_long_varbinary_payload",
+           Timestamp(3003, 77)},
+          {"k3",
+           Timestamp(100, 0),
+           "b3_r3_long_varchar_payload_value",
+           "b3_r3_long_varbinary_payload",
+           Timestamp(3004, 88)},
+      },
+      {
+          {"k1",
+           Timestamp(500, 0),
+           "b4_r0_long_varchar_payload_value",
+           "b4_r0_long_varbinary_payload",
+           Timestamp(4001, 11)},
+          {"miss_a",
+           Timestamp(5, 0),
+           std::nullopt,
+           "b4_r1_long_varbinary_payload",
+           Timestamp(4002, 22)},
+          {"k2",
+           Timestamp(50, 0),
+           "b4_r2_long_varchar_fails_filter",
+           "b4_r2_long_varbinary_payload",
+           Timestamp(4003, 33)},
+          {std::nullopt,
+           Timestamp(5, 0),
+           std::nullopt,
+           "b4_r3_long_varbinary_payload",
+           Timestamp(4004, 44)},
+      },
+  };
+
+  std::vector<ProbeRow> allProbeRows;
+  for (const auto& batch : batchRowsList) {
+    allProbeRows.insert(allProbeRows.end(), batch.begin(), batch.end());
+  }
+
+  auto makeBatchVector = [&](const std::vector<ProbeRow>& rows) {
+    const vector_size_t size = static_cast<vector_size_t>(rows.size());
+    std::vector<std::optional<std::string>> keys;
+    std::vector<Timestamp> tss;
+    std::vector<std::optional<std::string>> strs;
+    std::vector<std::optional<std::string>> bins;
+    std::vector<std::optional<Timestamp>> payloadTss;
+    keys.reserve(size);
+    tss.reserve(size);
+    strs.reserve(size);
+    bins.reserve(size);
+    payloadTss.reserve(size);
+    for (const auto& r : rows) {
+      keys.push_back(r.key);
+      tss.push_back(r.ts);
+      strs.push_back(r.str);
+      bins.push_back(r.bin);
+      payloadTss.push_back(r.payloadTs);
+    }
+
+    // Build Dictionary(LazyVector) columns with an unused sentinel at index 0
+    // and reversed data at [1..size] so loading only the first output batch's
+    // index would leave the deferred last row unloaded.
+    std::vector<std::optional<std::string>> dictStrBase(size + 1);
+    std::vector<std::optional<std::string>> dictBinBase(size + 1);
+    std::vector<std::optional<Timestamp>> dictTsBase(size + 1);
+    dictStrBase[0] = "unused_sentinel_varchar_value";
+    dictBinBase[0] = "unused_sentinel_varbinary_value";
+    dictTsBase[0] = Timestamp(9999, 999);
+    for (vector_size_t i = 0; i < size; ++i) {
+      dictStrBase[size - i] = strs[i];
+      dictBinBase[size - i] = bins[i];
+      dictTsBase[size - i] = payloadTss[i];
+    }
+    auto reversedIndices =
+        makeIndices(size, [size](vector_size_t i) { return size - i; });
+
+    auto lazyStr = VectorFuzzer::wrapInLazyVector(
+        makeNullableFlatVector<std::string>(strs));
+    auto lazyBin = VectorFuzzer::wrapInLazyVector(
+        makeNullableFlatVector<std::string>(bins, VARBINARY()));
+    auto lazyPayloadTs = VectorFuzzer::wrapInLazyVector(
+        makeNullableFlatVector<Timestamp>(payloadTss));
+
+    auto dictOverLazyStr = BaseVector::wrapInDictionary(
+        nullptr,
+        reversedIndices,
+        size,
+        VectorFuzzer::wrapInLazyVector(
+            makeNullableFlatVector<std::string>(dictStrBase)));
+    auto dictOverLazyBin = BaseVector::wrapInDictionary(
+        nullptr,
+        reversedIndices,
+        size,
+        VectorFuzzer::wrapInLazyVector(
+            makeNullableFlatVector<std::string>(dictBinBase, VARBINARY())));
+    auto dictOverLazyTs = BaseVector::wrapInDictionary(
+        nullptr,
+        reversedIndices,
+        size,
+        VectorFuzzer::wrapInLazyVector(
+            makeNullableFlatVector<Timestamp>(dictTsBase)));
+
+    return makeRowVector(
+        {"t_key",
+         "t_ts",
+         "t_str",
+         "t_bin",
+         "t_payload_ts",
+         "t_dict_str",
+         "t_dict_bin",
+         "t_dict_ts"},
+        {
+            makeNullableFlatVector<std::string>(keys),
+            makeFlatVector<Timestamp>(tss),
+            std::move(lazyStr),
+            std::move(lazyBin),
+            std::move(lazyPayloadTs),
+            std::move(dictOverLazyStr),
+            std::move(dictOverLazyBin),
+            std::move(dictOverLazyTs),
+        });
+  };
+
+  auto makeProbeBatches = [&](const std::vector<std::vector<ProbeRow>>& list) {
+    std::vector<RowVectorPtr> vectors;
+    vectors.reserve(list.size());
+    for (const auto& batch : list) {
+      vectors.push_back(makeBatchVector(batch));
+    }
+    return vectors;
+  };
+
+  auto buildExpected =
+      [&](const std::vector<size_t>& rowIndices,
+          const std::optional<std::vector<std::optional<bool>>>& matches =
+              std::nullopt,
+          const std::optional<std::vector<std::optional<std::string>>>& uStrs =
+              std::nullopt) {
+        std::vector<std::optional<std::string>> keys;
+        std::vector<std::optional<std::string>> strs;
+        std::vector<std::optional<std::string>> bins;
+        std::vector<std::optional<Timestamp>> payloadTss;
+        for (size_t idx : rowIndices) {
+          const auto& r = allProbeRows[idx];
+          keys.push_back(r.key);
+          strs.push_back(r.str);
+          bins.push_back(r.bin);
+          payloadTss.push_back(r.payloadTs);
+        }
+        std::vector<std::string> names = {
+            "t_key",
+            "t_str",
+            "t_bin",
+            "t_payload_ts",
+            "t_dict_str",
+            "t_dict_bin",
+            "t_dict_ts"};
+        std::vector<VectorPtr> children = {
+            makeNullableFlatVector<std::string>(keys),
+            makeNullableFlatVector<std::string>(strs),
+            makeNullableFlatVector<std::string>(bins, VARBINARY()),
+            makeNullableFlatVector<Timestamp>(payloadTss),
+            makeNullableFlatVector<std::string>(strs),
+            makeNullableFlatVector<std::string>(bins, VARBINARY()),
+            makeNullableFlatVector<Timestamp>(payloadTss),
+        };
+        if (matches.has_value()) {
+          BOLT_CHECK_EQ(matches->size(), rowIndices.size());
+          names.emplace_back("match");
+          children.push_back(makeNullableFlatVector<bool>(*matches));
+        }
+        if (uStrs.has_value()) {
+          BOLT_CHECK_EQ(uStrs->size(), rowIndices.size());
+          names.emplace_back("u_str");
+          children.push_back(makeNullableFlatVector<std::string>(*uStrs));
+        }
+        return makeRowVector(names, children);
+      };
+
+  auto runAndVerify = [&](core::JoinType joinType,
+                          bool nullAware,
+                          const std::string& filter,
+                          const std::vector<std::string>& outputLayout,
+                          const std::vector<std::vector<ProbeRow>>& inputs,
+                          const RowVectorPtr& expected,
+                          int32_t maxBatchRows,
+                          bool serialExecution) {
+    SCOPED_TRACE(fmt::format(
+        "joinType={} nullAware={} filter={} maxBatchRows={} serial={}",
+        core::joinTypeName(joinType),
+        nullAware,
+        filter,
+        maxBatchRows,
+        serialExecution));
+    auto probeVectors = makeProbeBatches(inputs);
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    auto plan = PlanBuilder(planNodeIdGenerator)
+                    .values(probeVectors)
+                    .hashJoin(
+                        {"t_key"},
+                        {"u_key"},
+                        PlanBuilder(planNodeIdGenerator)
+                            .values({buildVector})
+                            .planNode(),
+                        filter,
+                        outputLayout,
+                        joinType,
+                        nullAware)
+                    .planNode();
+
+    CursorParameters params;
+    params.planNode = plan;
+    params.maxDrivers = 1;
+    params.serialExecution = serialExecution;
+    params.copyResult = !serialExecution;
+    params.queryCtx = serialExecution
+        ? core::QueryCtx::create()
+        : core::QueryCtx::create(driverExecutor_.get());
+    params.queryCtx->testingOverrideConfigUnsafe(
+        {{core::QueryConfig::kPreferredOutputBatchRows,
+          std::to_string(maxBatchRows)},
+         {core::QueryConfig::kMaxOutputBatchRows,
+          std::to_string(maxBatchRows)}});
+
+    auto cursor = TaskCursor::create(params);
+    std::vector<RowVectorPtr> results;
+    while (cursor->moveNext()) {
+      auto output = cursor->current();
+      ASSERT_GT(output->size(), 0);
+      ASSERT_LE(output->size(), maxBatchRows);
+      output->validate({});
+
+      std::vector<VectorPtr> flattenedChildren = output->children();
+      for (auto& child : flattenedChildren) {
+        BaseVector::flattenVector(child);
+        child->validate({});
+      }
+      results.push_back(std::make_shared<RowVector>(
+          pool(),
+          output->type(),
+          nullptr,
+          output->size(),
+          std::move(flattenedChildren)));
+    }
+    ASSERT_TRUE(assertEqualResults({expected}, results));
+  };
+
+  const std::vector<std::string> semiFilterLayout = {
+      "t_key",
+      "t_str",
+      "t_bin",
+      "t_payload_ts",
+      "t_dict_str",
+      "t_dict_bin",
+      "t_dict_ts"};
+  const std::vector<std::string> semiProjectLayout = {
+      "t_key",
+      "t_str",
+      "t_bin",
+      "t_payload_ts",
+      "t_dict_str",
+      "t_dict_bin",
+      "t_dict_ts",
+      "match"};
+  const std::vector<size_t> allRowIndices = {
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+
+  const auto expectedTsSemiFilter =
+      buildExpected({0, 1, 2, 3, 4, 5, 6, 7, 8, 11});
+  const auto expectedTsSemiProject = buildExpected(
+      allRowIndices,
+      std::vector<std::optional<bool>>{
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          false,
+          false,
+          true,
+          false});
+  const auto expectedTsSemiProjectNullAware = buildExpected(
+      allRowIndices,
+      std::vector<std::optional<bool>>{
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          false,
+          std::nullopt,
+          true,
+          std::nullopt});
+
+  const auto expectedStrSemiFilter =
+      buildExpected({0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+  const auto expectedStrSemiProject = buildExpected(
+      allRowIndices,
+      std::vector<std::optional<bool>>{
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          false,
+          false,
+          false});
+  const auto expectedStrSemiProjectNullAware = buildExpected(
+      allRowIndices,
+      std::vector<std::optional<bool>>{
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          true,
+          std::nullopt,
+          false,
+          std::nullopt});
+
+  for (int32_t maxBatchRows : {1, 2, 3}) {
+    for (bool serialExecution : {true, false}) {
+      if (!serialExecution && maxBatchRows != 1) {
+        continue;
+      }
+      runAndVerify(
+          core::JoinType::kLeftSemiFilter,
+          false,
+          "t_ts <= u_ts",
+          semiFilterLayout,
+          batchRowsList,
+          expectedTsSemiFilter,
+          maxBatchRows,
+          serialExecution);
+      runAndVerify(
+          core::JoinType::kLeftSemiProject,
+          false,
+          "t_ts <= u_ts",
+          semiProjectLayout,
+          batchRowsList,
+          expectedTsSemiProject,
+          maxBatchRows,
+          serialExecution);
+      runAndVerify(
+          core::JoinType::kLeftSemiProject,
+          true,
+          "t_ts <= u_ts",
+          semiProjectLayout,
+          batchRowsList,
+          expectedTsSemiProjectNullAware,
+          maxBatchRows,
+          serialExecution);
+
+      runAndVerify(
+          core::JoinType::kLeftSemiFilter,
+          false,
+          "t_str IS NULL OR u_str IS NOT NULL",
+          semiFilterLayout,
+          batchRowsList,
+          expectedStrSemiFilter,
+          maxBatchRows,
+          serialExecution);
+      runAndVerify(
+          core::JoinType::kLeftSemiProject,
+          false,
+          "t_str IS NULL OR u_str IS NOT NULL",
+          semiProjectLayout,
+          batchRowsList,
+          expectedStrSemiProject,
+          maxBatchRows,
+          serialExecution);
+      runAndVerify(
+          core::JoinType::kLeftSemiProject,
+          true,
+          "t_str IS NULL OR u_str IS NOT NULL",
+          semiProjectLayout,
+          batchRowsList,
+          expectedStrSemiProjectNullAware,
+          maxBatchRows,
+          serialExecution);
+    }
+  }
+
+  // Also verify NoMatchDetector deferred flush when results_.atEnd() becomes
+  // true while lastMissedRow is still carried forward at maxBatchRows = 1.
+  const std::vector<std::vector<ProbeRow>> leftJoinBatches = {{
+      allProbeRows[9], // k1, ts=500 -> fails filter, carried in lastMissedRow
+      allProbeRows[8], // k3, ts=100 -> passes filter, fills maxBatchRows = 1
+  }};
+  const auto expectedLeftJoin = buildExpected(
+      {8, 9},
+      std::nullopt,
+      std::vector<std::optional<std::string>>{
+          "u_str_k3_non_null", std::nullopt});
+  runAndVerify(
+      core::JoinType::kLeft,
+      false,
+      "t_ts <= u_ts",
+      {"t_key",
+       "t_str",
+       "t_bin",
+       "t_payload_ts",
+       "t_dict_str",
+       "t_dict_bin",
+       "t_dict_ts",
+       "u_str"},
+      leftJoinBatches,
+      expectedLeftJoin,
+      /*maxBatchRows=*/1,
+      /*serialExecution=*/true);
+}
+
+// Verifies that null-aware LeftSemiProject loads LazyVector and
+// Dictionary(LazyVector) filter-only probe columns before partial filter
+// evaluation or row-by-row ConstantVector wrapping across null-key/all-build
+// rows.
+TEST_F(HashJoinTest, nullAwareSemiJoinWithLazyFilterInput) {
+  auto makeReversedDictOverLazyStr =
+      [&](const std::vector<std::optional<std::string>>& values) {
+        const vector_size_t size = static_cast<vector_size_t>(values.size());
+        std::vector<std::optional<std::string>> baseVals(size + 1);
+        baseVals[0] = "unused_sentinel_str";
+        for (vector_size_t i = 0; i < size; ++i) {
+          baseVals[size - i] = values[i];
+        }
+        auto indices =
+            makeIndices(size, [size](vector_size_t i) { return size - i; });
+        return BaseVector::wrapInDictionary(
+            nullptr,
+            indices,
+            size,
+            VectorFuzzer::wrapInLazyVector(
+                makeNullableFlatVector<std::string>(baseVals)));
+      };
+
+  auto verifyCase =
+      [&](const std::function<RowVectorPtr()>& makeProbeBatch,
+          const RowVectorPtr& buildVector,
+          const std::vector<std::optional<std::string>>& expectedKeys,
+          const std::vector<std::optional<std::string>>& expectedBins,
+          const std::vector<std::optional<bool>>& expectedMatches) {
+        auto expected = makeRowVector(
+            {"t_key", "t_bin", "match"},
+            {
+                makeNullableFlatVector<std::string>(expectedKeys),
+                makeNullableFlatVector<std::string>(expectedBins, VARBINARY()),
+                makeNullableFlatVector<bool>(expectedMatches),
+            });
+
+        for (int32_t maxBatchRows : {1, 2, 3}) {
+          SCOPED_TRACE(fmt::format("maxBatchRows={}", maxBatchRows));
+          auto probeVector = makeProbeBatch();
+          auto planNodeIdGenerator =
+              std::make_shared<core::PlanNodeIdGenerator>();
+          auto plan = PlanBuilder(planNodeIdGenerator)
+                          .values({probeVector})
+                          .hashJoin(
+                              {"t_key"},
+                              {"u_key"},
+                              PlanBuilder(planNodeIdGenerator)
+                                  .values({buildVector})
+                                  .planNode(),
+                              "t_str IS NULL OR u_str IS NOT NULL",
+                              {"t_key", "t_bin", "match"},
+                              core::JoinType::kLeftSemiProject,
+                              /*nullAware=*/true)
+                          .planNode();
+
+          CursorParameters params;
+          params.planNode = plan;
+          params.maxDrivers = 1;
+          params.serialExecution = true;
+          params.copyResult = false;
+          params.queryCtx = core::QueryCtx::create();
+          params.queryCtx->testingOverrideConfigUnsafe(
+              {{core::QueryConfig::kPreferredOutputBatchRows,
+                std::to_string(maxBatchRows)},
+               {core::QueryConfig::kMaxOutputBatchRows,
+                std::to_string(maxBatchRows)}});
+
+          auto cursor = TaskCursor::create(params);
+          std::vector<RowVectorPtr> results;
+          while (cursor->moveNext()) {
+            auto output = cursor->current();
+            ASSERT_GT(output->size(), 0);
+            ASSERT_LE(output->size(), maxBatchRows);
+            output->validate({});
+            std::vector<VectorPtr> flattenedChildren = output->children();
+            for (auto& child : flattenedChildren) {
+              BaseVector::flattenVector(child);
+              child->validate({});
+            }
+            results.push_back(std::make_shared<RowVector>(
+                pool(),
+                output->type(),
+                nullptr,
+                output->size(),
+                std::move(flattenedChildren)));
+          }
+          ASSERT_TRUE(assertEqualResults({expected}, results));
+        }
+      };
+
+  // Case 1: filterInputRows_ selects only row 0 ("k1"), while rows 1 ("miss")
+  // and 2 (NULL) are evaluated later in evalFilterForNullAwareJoin against
+  // u_str = NULL rows.
+  {
+    auto buildVector = makeRowVector(
+        {"u_key", "u_str"},
+        {
+            makeNullableFlatVector<std::string>({"k1", std::nullopt}),
+            makeNullableFlatVector<std::string>({std::nullopt, std::nullopt}),
+        });
+    const std::vector<std::optional<std::string>> keys = {
+        "k1", "miss", std::nullopt};
+    const std::vector<std::optional<std::string>> bins = {
+        "bin_payload_row0_long_value",
+        "bin_payload_row1_long_value",
+        "bin_payload_row2_long_value"};
+    const std::vector<std::optional<std::string>> filterStrs = {
+        "probe_str_non_null_0", std::nullopt, "probe_str_non_null_2"};
+
+    verifyCase(
+        [&]() {
+          return makeRowVector(
+              {"t_key", "t_str", "t_bin"},
+              {
+                  makeNullableFlatVector<std::string>(keys),
+                  VectorFuzzer::wrapInLazyVector(
+                      makeNullableFlatVector<std::string>(filterStrs)),
+                  VectorFuzzer::wrapInLazyVector(
+                      makeNullableFlatVector<std::string>(bins, VARBINARY())),
+              });
+        },
+        buildVector,
+        keys,
+        bins,
+        {false, std::nullopt, false});
+
+    verifyCase(
+        [&]() {
+          return makeRowVector(
+              {"t_key", "t_str", "t_bin"},
+              {
+                  makeNullableFlatVector<std::string>(keys),
+                  makeReversedDictOverLazyStr(filterStrs),
+                  VectorFuzzer::wrapInLazyVector(
+                      makeNullableFlatVector<std::string>(bins, VARBINARY())),
+              });
+        },
+        buildVector,
+        keys,
+        bins,
+        {false, std::nullopt, false});
+  }
+
+  // Case 2: filterInputRows_ is empty (no probe row hits a non-null build
+  // key), so applyFilterOnTableRowsForNullAwareJoin is the first consumer of
+  // Dictionary(LazyVector) t_str across multiple rows.
+  {
+    const std::vector<std::optional<std::string>> keys = {
+        "miss_a", "miss_b", std::nullopt};
+    const std::vector<std::optional<std::string>> bins = {
+        "bin_miss_a_long_payload",
+        "bin_miss_b_long_payload",
+        "bin_null_key_long_payload"};
+    const std::vector<std::optional<std::string>> filterStrs = {
+        "probe_str_non_null_0", std::nullopt, "probe_str_non_null_2"};
+
+    auto makeEmptyMatchProbe = [&]() {
+      return makeRowVector(
+          {"t_key", "t_str", "t_bin"},
+          {
+              makeNullableFlatVector<std::string>(keys),
+              makeReversedDictOverLazyStr(filterStrs),
+              VectorFuzzer::wrapInLazyVector(
+                  makeNullableFlatVector<std::string>(bins, VARBINARY())),
+          });
+    };
+
+    auto buildAllNullStr = makeRowVector(
+        {"u_key", "u_str"},
+        {
+            makeNullableFlatVector<std::string>({"k1", std::nullopt}),
+            makeNullableFlatVector<std::string>({std::nullopt, std::nullopt}),
+        });
+    verifyCase(
+        makeEmptyMatchProbe,
+        buildAllNullStr,
+        keys,
+        bins,
+        {false, std::nullopt, false});
+
+    auto buildNonNullStr = makeRowVector(
+        {"u_key", "u_str"},
+        {
+            makeNullableFlatVector<std::string>({"k1", std::nullopt}),
+            makeNullableFlatVector<std::string>(
+                {"u_non_null_0", "u_non_null_1"}),
+        });
+    verifyCase(
+        makeEmptyMatchProbe,
+        buildNonNullStr,
+        keys,
+        bins,
+        {std::nullopt, std::nullopt, std::nullopt});
+  }
 }
 
 } // namespace

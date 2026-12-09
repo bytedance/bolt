@@ -182,6 +182,14 @@ class HashProbe : public Operator {
 
   void ensureLoaded(column_index_t channel, bool forceLoaded = false);
 
+  // Returns true if any per-row tracker is carrying forward a pending input row
+  // that still needs to be emitted on a subsequent getOutput() call.
+  bool hasPendingInputRow() const {
+    return noMatchDetector_.hasLastMissedRow() ||
+        leftSemiFilterJoinTracker_.hasPendingRow() ||
+        leftSemiProjectJoinTracker_.hasPendingRow();
+  }
+
   // Indicates if the operator has more probe inputs from either the upstream
   // operator or the spill input reader.
   bool hasMoreInput() const;
@@ -474,7 +482,7 @@ class HashProbe : public Operator {
 
     // Returns if we're carrying forward a missed input row. Notably, if this is
     // true, we're not yet done processing the input batch.
-    bool hasLastMissedRow() {
+    bool hasLastMissedRow() const {
       return lastMissedRow.has_value();
     }
 
@@ -521,6 +529,11 @@ class HashProbe : public Operator {
       currentRow = -1;
     }
 
+    // Returns true if there is a matched probe row waiting to be emitted.
+    bool hasPendingRow() const {
+      return currentRow != -1;
+    }
+
    private:
     // The last row number passed to advance for the current input batch.
     vector_size_t currentRow{-1};
@@ -563,6 +576,11 @@ class HashProbe : public Operator {
 
       currentRow = -1;
       currentRowPassed = std::nullopt;
+    }
+
+    // Returns true if there is a probe row waiting to be emitted.
+    bool hasPendingRow() const {
+      return currentRow != -1;
     }
 
    private:
