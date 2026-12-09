@@ -15,7 +15,12 @@
  */
 
 #include <gtest/gtest.h>
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <vector>
 
+#include "bolt/common/base/tests/GTestUtils.h"
 #include "bolt/row/dense/DenseRow.h"
 #include "bolt/vector/fuzzer/VectorFuzzer.h"
 #include "bolt/vector/tests/utils/VectorTestBase.h"
@@ -382,6 +387,107 @@ TEST_F(DenseRowTest, serializeAtNonContiguousOffsets) {
         reinterpret_cast<const char*>(buffer.data() + offsets[r]), sizes[r]);
   }
   assertEqualVectors(input, DenseRow::deserialize(data, rowType, pool()));
+}
+
+void appendVarint(std::string& out, uint64_t value) {
+  while (value >= 0x80) {
+    out.push_back(static_cast<char>((value & 0x7f) | 0x80));
+    value >>= 7;
+  }
+  out.push_back(static_cast<char>(value));
+}
+
+TEST_F(DenseRowTest, malformedVarcharWrappedLengthsRejected) {
+  const auto arrayRowType = ROW({ARRAY(VARCHAR())});
+  const auto scalarRowType = ROW({VARCHAR()});
+
+  const std::vector<uint64_t> wrappedLengthEncodings = {
+      (1ULL << 32) + 1, // wraps (v - 1) to 0 in int32_t
+      (1ULL << 32) + 6, // wraps (v - 1) to 5 in int32_t
+      (1ULL << 31) + 1, // wraps (v - 1) to INT32_MIN (< 0) in int32_t
+      11, // normal truncated length (10 > 5 remaining)
+  };
+  for (const auto v : wrappedLengthEncodings) {
+    std::string scalarBlob;
+    appendVarint(scalarBlob, v);
+    if (v == (1ULL << 32) + 6 || v == 11) {
+      scalarBlob.append("hello");
+    }
+    BOLT_ASSERT_THROW(
+        DenseRow::deserialize({scalarBlob}, scalarRowType, pool()),
+        "exceeds remaining bytes");
+
+    std::string arrayBlob;
+    appendVarint(arrayBlob, 2); // array cardinality 1 + 1
+    appendVarint(arrayBlob, v);
+    if (v == (1ULL << 32) + 6 || v == 11) {
+      arrayBlob.append("hello");
+    }
+    BOLT_ASSERT_THROW(
+        DenseRow::deserialize({arrayBlob}, arrayRowType, pool()),
+        "exceeds remaining bytes");
+  }
+
+  // Two strings under one array: each individually <= remaining bytes (7),
+  // but combined payload bytes (5 + 5 = 10) exceed the buffer.
+  std::string truncatedSecondBlob;
+  appendVarint(truncatedSecondBlob, 3); // array cardinality 2 + 1
+  appendVarint(truncatedSecondBlob, 6); // len 5
+  appendVarint(truncatedSecondBlob, 6); // len 5
+  truncatedSecondBlob.append("abcdefg"); // 7 bytes total (2 remaining for #2)
+  BOLT_ASSERT_THROW(
+      DenseRow::deserialize({truncatedSecondBlob}, arrayRowType, pool()),
+      "truncated varchar payload");
+}
+
+TEST_F(DenseRowTest, malformedNestedCardinalityOverflowRejected) {
+  // Single-row nested array where each inner array declares 65,536 elements
+  // (individual card <= remaining bytes), while their per-row sum exceeds
+  // INT32_MAX (32,768 * 65,536 = 2^31) and far exceeds the ~262 KiB blob.
+  constexpr uint64_t kOuterCard = 32768;
+  constexpr uint64_t kInnerCard = 65536;
+  std::string singleRowBlob;
+  appendVarint(singleRowBlob, kOuterCard + 1);
+  for (uint64_t i = 0; i < kOuterCard; ++i) {
+    appendVarint(singleRowBlob, kInnerCard + 1);
+  }
+  singleRowBlob.append(kInnerCard, '\x02');
+  BOLT_ASSERT_THROW(
+      DenseRow::deserialize(
+          {singleRowBlob}, ROW({ARRAY(ARRAY(TINYINT()))}), pool()),
+      "exceeds remaining bytes");
+
+  // Multi-row cumulative child count overflow across valid rows (ARRAY):
+  // 32,768 * 65,536 = 2^31 > INT32_MAX.
+  {
+    auto arrayRowType = ROW({ARRAY(TINYINT())});
+    auto elem = makeFlatVector<int8_t>(
+        static_cast<vector_size_t>(kInnerCard),
+        [](auto i) { return static_cast<int8_t>(i); });
+    auto singleInput = makeRowVector({makeArrayVector({0}, elem)});
+    auto rowBytes = serializeToBytes(singleInput);
+    std::vector<std::string_view> rows(kOuterCard, rowBytes.toView(0));
+    BOLT_ASSERT_THROW(
+        DenseRow::deserialize(rows, arrayRowType, pool()),
+        "total children exceed the vector limit");
+  }
+
+  // Multi-row cumulative child count overflow across valid rows (MAP).
+  {
+    auto mapRowType = ROW({MAP(TINYINT(), TINYINT())});
+    auto keys = makeFlatVector<int8_t>(
+        static_cast<vector_size_t>(kInnerCard),
+        [](auto i) { return static_cast<int8_t>(i); });
+    auto vals = makeFlatVector<int8_t>(
+        static_cast<vector_size_t>(kInnerCard),
+        [](auto i) { return static_cast<int8_t>(i + 1); });
+    auto singleInput = makeRowVector({makeMapVector({0}, keys, vals)});
+    auto rowBytes = serializeToBytes(singleInput);
+    std::vector<std::string_view> rows(kOuterCard, rowBytes.toView(0));
+    BOLT_ASSERT_THROW(
+        DenseRow::deserialize(rows, mapRowType, pool()),
+        "total children exceed the vector limit");
+  }
 }
 
 } // namespace

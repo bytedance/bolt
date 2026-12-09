@@ -28,6 +28,7 @@
 
 #include "bolt/row/dense/DenseRowGeneral.h"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <type_traits>
@@ -39,6 +40,44 @@
 #include "bolt/vector/FlatVector.h"
 
 namespace bytedance::bolt::row::dense_row {
+namespace {
+
+[[noreturn]] FOLLY_NOINLINE void failVarcharLength(
+    uint64_t len,
+    vector_size_t row) {
+  BOLT_USER_FAIL(
+      "DenseRow: varchar length {} exceeds remaining bytes at row {}",
+      len,
+      row);
+}
+
+[[noreturn]] FOLLY_NOINLINE void failMalformedCardinality(
+    const char* what,
+    vector_size_t row) {
+  BOLT_USER_FAIL("DenseRow: malformed {} cardinality at row {}", what, row);
+}
+
+[[noreturn]] FOLLY_NOINLINE void failCardinalityExceedsRemaining(
+    const char* what,
+    uint64_t card,
+    vector_size_t row) {
+  BOLT_USER_FAIL(
+      "DenseRow: {} cardinality {} exceeds remaining bytes at row {}",
+      what,
+      card,
+      row);
+}
+
+[[noreturn]] FOLLY_NOINLINE void failTotalChildrenOverflow(
+    const char* what,
+    vector_size_t row) {
+  BOLT_USER_FAIL(
+      "DenseRow: {} total children exceed the vector limit at row {}",
+      what,
+      row);
+}
+
+} // namespace
 
 // =============================================================================
 // Decode side
@@ -241,7 +280,18 @@ void decodeVarcharBatch(
           readVarint(c.cur, c.end, v),
           "DenseRow: malformed varchar length at row {}",
           r);
-      lengths.push_back(v == 0 ? -1 : static_cast<int32_t>(v - 1));
+      if (v == 0) {
+        lengths.push_back(-1);
+      } else {
+        const uint64_t len = v - 1;
+        const uint64_t maxLen = std::min<uint64_t>(
+            static_cast<uint64_t>(c.end - c.cur),
+            static_cast<uint64_t>(std::numeric_limits<int32_t>::max()));
+        if (FOLLY_UNLIKELY(len > maxLen)) {
+          failVarcharLength(len, r);
+        }
+        lengths.push_back(static_cast<int32_t>(len));
+      }
     });
 
     size_t idx = 0;
@@ -366,29 +416,32 @@ void decodeArrayLikePass1(
       continue;
     }
     RowCursor& c = cursors[r];
+    uint64_t rowCardSum = 0;
     forEachLivePos(out, r, [&](uint32_t p) {
       uint64_t e{0};
-      BOLT_USER_CHECK(
-          readVarint(c.cur, c.end, e),
-          "DenseRow: malformed {} cardinality at row {}",
-          what,
-          r);
+      if (FOLLY_UNLIKELY(!readVarint(c.cur, c.end, e))) {
+        failMalformedCardinality(what, r);
+      }
       if (e == 0) {
         assign(static_cast<vector_size_t>(p), /*isNull=*/true, 0, 0);
       } else {
-        // Bound the cardinality before the (narrowing) cast: each element
-        // consumes >= 1 byte further in this row's blob, so a cardinality
-        // larger than the bytes remaining for this row is corrupt input.
-        // Guards against overflowing writeHead/totalChildren and the
-        // subsequent child-vector resize on malformed wire.
+        // Bound each cardinality and their per-row sum against the remaining
+        // row bytes (every DenseRow child position consumes >= 1 byte), and
+        // bound total child slots against INT32_MAX before narrowing/adding
+        // into writeHead.
         const uint64_t card = e - 1;
-        BOLT_USER_CHECK_LE(
-            card,
-            static_cast<uint64_t>(c.end - c.cur),
-            "DenseRow: {} cardinality {} exceeds remaining bytes at row {}",
-            what,
-            card,
-            r);
+        const uint64_t remaining = static_cast<uint64_t>(c.end - c.cur);
+        if (FOLLY_UNLIKELY(
+                rowCardSum > remaining || card > remaining - rowCardSum)) {
+          failCardinalityExceedsRemaining(what, card, r);
+        }
+        if (FOLLY_UNLIKELY(
+                card >
+                static_cast<uint64_t>(
+                    std::numeric_limits<vector_size_t>::max() - writeHead))) {
+          failTotalChildrenOverflow(what, r);
+        }
+        rowCardSum += card;
         const auto sz = static_cast<vector_size_t>(card);
         assign(static_cast<vector_size_t>(p), /*isNull=*/false, writeHead, sz);
         if (sz > 0) {
