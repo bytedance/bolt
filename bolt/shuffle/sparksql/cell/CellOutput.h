@@ -24,6 +24,7 @@
 #include "bolt/buffer/Buffer.h"
 #include "bolt/shuffle/sparksql/Options.h"
 #include "bolt/shuffle/sparksql/base/PartitionBlockOutput.h"
+#include "bolt/shuffle/sparksql/base/ShuffleBlockFormat.h"
 #include "bolt/shuffle/sparksql/cell/CellBuffer.h"
 #include "bolt/shuffle/sparksql/cell/RunCompressor.h"
 
@@ -36,12 +37,109 @@ namespace bytedance::bolt::shuffle::sparksql::cell {
 /// call returns.
 using ColumnPositionCounts = std::span<const uint32_t* const>;
 
+/// Spill-pool-backed buffer holding encoded/framed stream tail residues that
+/// did not fit into existing `DataCells` tail cells during `seal()` or
+/// `finish()`. Allocated lazily on the first overflow so windows whose cache
+/// residues fit in `DataCells` incur zero allocations.
+class CellStreamTail {
+ public:
+  CellStreamTail(
+      uint32_t numPartitions,
+      uint32_t numStreams,
+      memory::MemoryPool* pool)
+      : numPartitions_(numPartitions), numStreams_(numStreams), pool_(pool) {}
+
+  void append(uint32_t pid, uint32_t stream, const void* data, uint32_t bytes) {
+    if (bytes == 0) {
+      return;
+    }
+    BOLT_DCHECK_LT(pid, numPartitions_);
+    BOLT_DCHECK_LT(stream, numStreams_);
+    BOLT_CHECK_LE(bytes, kLengthMask, "stream tail residue exceeds limit");
+    if (pidEntryBase_.empty()) {
+      pidEntryBase_.assign(numPartitions_, kNoSlot);
+    }
+    uint32_t base = pidEntryBase_[pid];
+    if (base == kNoSlot) {
+      BOLT_CHECK_LE(
+          entries_.size(),
+          static_cast<size_t>(kNoSlot - numStreams_),
+          "stream tail entry count overflow");
+      base = static_cast<uint32_t>(entries_.size());
+      pidEntryBase_[pid] = base;
+      entries_.resize(static_cast<size_t>(base) + numStreams_, 0);
+    }
+    const size_t idx = static_cast<size_t>(base) + stream;
+    BOLT_DCHECK_EQ(entries_[idx], 0u, "duplicate stream tail entry");
+    const uint64_t offset =
+        data_ == nullptr ? 0 : static_cast<uint64_t>(data_->size());
+    BOLT_CHECK_LE(
+        offset,
+        std::numeric_limits<uint64_t>::max() >> kLengthBits,
+        "stream tail offset overflow");
+    appendBytes(data_, data, bytes, pool_);
+    entries_[idx] = (offset << kLengthBits) | bytes;
+  }
+
+  bool empty() const {
+    return data_ == nullptr || data_->size() == 0;
+  }
+
+  uint64_t totalBytes() const {
+    return data_ == nullptr ? 0 : static_cast<uint64_t>(data_->size());
+  }
+
+  void reset() {
+    data_.reset();
+    entries_.clear();
+    pidEntryBase_.clear();
+  }
+
+  uint32_t bytes(uint32_t pid, uint32_t stream) const {
+    return static_cast<uint32_t>(entry(pid, stream) & kLengthMask);
+  }
+
+  void scan(uint32_t pid, uint32_t stream, RunPieceFn fn) const {
+    const uint64_t value = entry(pid, stream);
+    const uint32_t len = static_cast<uint32_t>(value & kLengthMask);
+    if (len > 0) {
+      fn(data_->as<char>() + (value >> kLengthBits), len);
+    }
+  }
+
+ private:
+  uint64_t entry(uint32_t pid, uint32_t stream) const {
+    BOLT_DCHECK_LT(pid, numPartitions_);
+    BOLT_DCHECK_LT(stream, numStreams_);
+    if (pidEntryBase_.empty()) {
+      return 0;
+    }
+    const uint32_t base = pidEntryBase_[pid];
+    return base == kNoSlot ? 0 : entries_[static_cast<size_t>(base) + stream];
+  }
+
+  static constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
+  static constexpr uint32_t kLengthBits = 8;
+  static constexpr uint64_t kLengthMask = (uint64_t{1} << kLengthBits) - 1;
+
+  const uint32_t numPartitions_;
+  const uint32_t numStreams_;
+  memory::MemoryPool* const pool_;
+  std::vector<uint32_t> pidEntryBase_;
+  std::vector<uint64_t> entries_;
+  BufferPtr data_;
+};
+
 /// What an output backend reads from the splitter when draining or sealing:
 /// the live window state. Borrowed for the duration of a call. A
 /// partition's counts run since its payload opened: a partition seal closes
 /// single payloads, so they may have opened at different times.
 struct CellWindowInput {
   const DataCells* cells;
+  /// Overflow cache residues appended after `cells` for each stream when they
+  /// do not fit in existing tail cells; null when no tail overflowed or for
+  /// mid-window Run spills.
+  const CellStreamTail* tail = nullptr;
   const NullCells* nulls;
   const CellLayout* layout;
   /// Per partition: rows and string bytes of its open payload.
@@ -90,8 +188,9 @@ class CellOutput {
   /// Closes the payloads of the partitions the input names (every
   /// partition by default): records their null bodies and row counts.
   /// The other partitions' payloads stay open. Precondition
-  /// (splitter-orchestrated): the named partitions' caches flushed, and
-  /// their cells drained unless sealsResidentCells().
+  /// (splitter-orchestrated): cache residues have been flushed (into `in.cells`
+  /// when they fit, or into `in.tail` / already drained via `spillCells()` with
+  /// `in.tail`), and resident cells are drained unless `sealsResidentCells()`.
   virtual void sealPayloads(const CellWindowInput& in) = 0;
 
   /// Final merge. Writes any unsealed window partitions with rows directly
@@ -124,8 +223,9 @@ class LocalCellOutput final : public CellOutput, public PartialSpiller {
   /// `composite` holds the task's CompositeRowVector blocks, merged after
   /// this output's payloads in every partition; both share `spill`, which must
   /// outlive them. `options` gives the codec, the data file and the spill
-  /// directories; `pool` backs the scratch buffer and must outlive this
-  /// object. The compression workspaces come from the spill pool.
+  /// directories. `pool` supplies transient scratch buffers; callers should
+  /// pass the spill pool so seals and merges never allocate from the task
+  /// pool.
   LocalCellOutput(
       PartialSpiller& composite,
       ShuffleSpillFile& spill,
@@ -263,8 +363,9 @@ class LocalCellOutput final : public CellOutput, public PartialSpiller {
 class RssCellOutput final : public CellOutput {
  public:
   /// `blocks` must outlive this object. `options` gives the codec and
-  /// `cellOptions` its mode; `pool` backs the payloads and must outlive
-  /// this object. The compression workspaces come from the spill pool.
+  /// `cellOptions` its mode. `pool` supplies the single-partition push buffer;
+  /// callers should pass the spill pool so seals/reclaims never allocate from
+  /// the task pool.
   RssCellOutput(
       PartitionBlockOutput& blocks,
       const CellLayout* layout,

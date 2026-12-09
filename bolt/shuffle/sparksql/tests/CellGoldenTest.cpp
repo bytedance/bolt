@@ -853,7 +853,9 @@ TEST_F(CellGoldenTest, flatSchemasKeepTheirBytes) {
   // Wide values are packed at whole bytes (kExactPackMaxBits,
   // kBigintPlainMinBits). The spill records also reflect full-line string
   // staging, including unaligned dictionary fallback tails, which changes
-  // when cell allocations trigger Run spills.
+  // when cell allocations trigger Run spills, and seal()/finish() flush
+  // cache tails into existing cells or a spill-pool tail without allocating
+  // new chunks.
   static const Golden kGolden[] = {
       {"p1_none", 2517475, 0x07f6b3fc3787bd08ULL},
       {"p7_lz4", 2246101, 0x273936088c570966ULL},
@@ -864,11 +866,11 @@ TEST_F(CellGoldenTest, flatSchemasKeepTheirBytes) {
       {"p7_lz4_partition_seals_rss", 2246778, 0x444aeb9433b27ffeULL},
       {"p7_none_null_seals", 2542676, 0x6f050cd0ddcc4be6ULL},
       {"p7_lz4_null_seals_rss", 2297123, 0x627632977014abadULL},
-      {"p7_lz4_spills", 2251192, 0xb3b7f85821803aa3ULL},
-      {"p1024_none_spills", 8757942, 0xab510bd8ddf7ed9eULL},
+      {"p7_lz4_spills", 2248938, 0xefc289af91011d0fULL},
+      {"p1024_none_spills", 6411045, 0xb38d2bf2f33cb513ULL},
       {"p7_lz4_spills_rss", 2255058, 0x5530f88fd00f1a02ULL},
       {"p1_lz4_seals", 2254213, 0x3bac644702d13d4bULL},
-      {"p7_lz4_every_limit", 2327804, 0x535210bd0b2cb27aULL},
+      {"p7_lz4_every_limit", 2304861, 0x610c4656901a09bbULL},
       {"p7_lz4_no_dictionary", 2268893, 0x99d2eaa6842daa9aULL},
       {"p7_lz4_one_shot", 2224722, 0xed5443ec4a455f53ULL},
   };

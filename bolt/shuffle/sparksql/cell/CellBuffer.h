@@ -313,6 +313,25 @@ class DataCells {
     totalBytes_ += bytes;
   }
 
+  /// Appends bytes into the current tail cell when it has room, allocating
+  /// nothing and triggering no spill. Returns false when the chain is empty or
+  /// the tail cell has fewer than `bytes` bytes left.
+  bool
+  tryAppend(uint32_t pid, uint32_t stream, const void* data, uint32_t bytes) {
+    if (bytes == 0) {
+      return true;
+    }
+    auto& info = infos_[chainIndex(pid, stream)];
+    if (bytes <= info.tailLeft) {
+      ::memcpy(info.tail, data, bytes);
+      info.tail += bytes;
+      info.tailLeft -= bytes;
+      totalBytes_ += bytes;
+      return true;
+    }
+    return false;
+  }
+
   /// Recycles cells back to the allocator: all partitions when `partitionMask`
   /// is nullptr, otherwise every partition with `partitionMask[pid] != 0`.
   /// Unlike ChunkAllocator::resetAll, ids not owned by any chain survive.
