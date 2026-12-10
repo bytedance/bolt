@@ -29,7 +29,6 @@
 
 #include "bolt/row/dense/DenseRowScalar.h"
 
-#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <type_traits>
@@ -195,17 +194,11 @@ void readColumn(
           flat->setNull(r, true);
           continue;
         }
-        const uint64_t rawLen = lenPlus - 1;
-        const uint64_t maxLen = std::min<uint64_t>(
-            static_cast<uint64_t>(c.end - c.cur),
-            static_cast<uint64_t>(std::numeric_limits<int32_t>::max()));
-        BOLT_USER_CHECK_LE(
-            rawLen,
-            maxLen,
-            "DenseRow: varchar length {} exceeds remaining bytes at row {}",
-            rawLen,
+        const auto len = static_cast<size_t>(lenPlus - 1);
+        BOLT_USER_CHECK(
+            static_cast<size_t>(c.end - c.cur) >= len,
+            "DenseRow: truncated varchar payload at row {}",
             r);
-        const auto len = static_cast<size_t>(rawLen);
         flat->setNull(r, false);
         if (len <= StringView::kInlineSize) {
           rawValues[r] = StringView(reinterpret_cast<const char*>(c.cur), len);

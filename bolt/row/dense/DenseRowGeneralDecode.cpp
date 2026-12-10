@@ -28,7 +28,6 @@
 
 #include "bolt/row/dense/DenseRowGeneral.h"
 
-#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <type_traits>
@@ -40,44 +39,6 @@
 #include "bolt/vector/FlatVector.h"
 
 namespace bytedance::bolt::row::dense_row {
-namespace {
-
-[[noreturn]] FOLLY_NOINLINE void failVarcharLength(
-    uint64_t len,
-    vector_size_t row) {
-  BOLT_USER_FAIL(
-      "DenseRow: varchar length {} exceeds remaining bytes at row {}",
-      len,
-      row);
-}
-
-[[noreturn]] FOLLY_NOINLINE void failMalformedCardinality(
-    const char* what,
-    vector_size_t row) {
-  BOLT_USER_FAIL("DenseRow: malformed {} cardinality at row {}", what, row);
-}
-
-[[noreturn]] FOLLY_NOINLINE void failCardinalityExceedsRemaining(
-    const char* what,
-    uint64_t card,
-    vector_size_t row) {
-  BOLT_USER_FAIL(
-      "DenseRow: {} cardinality {} exceeds remaining bytes at row {}",
-      what,
-      card,
-      row);
-}
-
-[[noreturn]] FOLLY_NOINLINE void failTotalChildrenOverflow(
-    const char* what,
-    vector_size_t row) {
-  BOLT_USER_FAIL(
-      "DenseRow: {} total children exceed the vector limit at row {}",
-      what,
-      row);
-}
-
-} // namespace
 
 // =============================================================================
 // Decode side
@@ -284,12 +245,13 @@ void decodeVarcharBatch(
         lengths.push_back(-1);
       } else {
         const uint64_t len = v - 1;
-        const uint64_t maxLen = std::min<uint64_t>(
-            static_cast<uint64_t>(c.end - c.cur),
-            static_cast<uint64_t>(std::numeric_limits<int32_t>::max()));
-        if (FOLLY_UNLIKELY(len > maxLen)) {
-          failVarcharLength(len, r);
-        }
+        BOLT_USER_CHECK(
+            len <= static_cast<uint64_t>(c.end - c.cur) &&
+                len <=
+                    static_cast<uint64_t>(std::numeric_limits<int32_t>::max()),
+            "DenseRow: varchar length {} exceeds remaining bytes at row {}",
+            len,
+            r);
         lengths.push_back(static_cast<int32_t>(len));
       }
     });
@@ -387,6 +349,21 @@ void decodeNullColumnBatch(
   }
 }
 
+namespace {
+
+// Out-of-line cold throw so GCC keeps decodeArrayLikePass1 inlined in
+// decodeArrayBatch / decodeMapBatch.
+[[noreturn]] FOLLY_NOINLINE void
+failCardinality(const char* what, uint64_t card, vector_size_t row) {
+  BOLT_USER_FAIL(
+      "DenseRow: {} cardinality {} exceeds remaining bytes or vector limit at row {}",
+      what,
+      card,
+      row);
+}
+
+} // namespace
+
 // Pass 1 for ARRAY/MAP decode: read cardinality varints in row/parent-slot
 // order. Allocates one (off, sz) child-slot entry per parent slot — null
 // parent slots get (0, 0) entries as placeholders for index alignment with
@@ -419,27 +396,24 @@ void decodeArrayLikePass1(
     uint64_t rowCardSum = 0;
     forEachLivePos(out, r, [&](uint32_t p) {
       uint64_t e{0};
-      if (FOLLY_UNLIKELY(!readVarint(c.cur, c.end, e))) {
-        failMalformedCardinality(what, r);
-      }
+      BOLT_USER_CHECK(
+          readVarint(c.cur, c.end, e),
+          "DenseRow: malformed {} cardinality at row {}",
+          what,
+          r);
       if (e == 0) {
         assign(static_cast<vector_size_t>(p), /*isNull=*/true, 0, 0);
       } else {
-        // Bound each cardinality and their per-row sum against the remaining
-        // row bytes (every DenseRow child position consumes >= 1 byte), and
-        // bound total child slots against INT32_MAX before narrowing/adding
-        // into writeHead.
+        // Bound each cardinality, the per-row sum (every child slot takes
+        // >= 1 byte), and total batch child slots before narrowing/adding.
         const uint64_t card = e - 1;
         const uint64_t remaining = static_cast<uint64_t>(c.end - c.cur);
+        const uint64_t limit = static_cast<uint64_t>(
+            std::numeric_limits<vector_size_t>::max() - writeHead);
         if (FOLLY_UNLIKELY(
-                rowCardSum > remaining || card > remaining - rowCardSum)) {
-          failCardinalityExceedsRemaining(what, card, r);
-        }
-        if (FOLLY_UNLIKELY(
-                card >
-                static_cast<uint64_t>(
-                    std::numeric_limits<vector_size_t>::max() - writeHead))) {
-          failTotalChildrenOverflow(what, r);
+                rowCardSum > remaining || card > remaining - rowCardSum ||
+                card > limit)) {
+          failCardinality(what, card, r);
         }
         rowCardSum += card;
         const auto sz = static_cast<vector_size_t>(card);
