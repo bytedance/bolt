@@ -1573,6 +1573,50 @@ TEST_F(BmStreamingWindowBuildTest, smallPartitionStringResultMemoryComparison) {
   }
 }
 
+TEST_F(BmStreamingWindowBuildDiskIoTest, wideRowsReloadByChunk) {
+  constexpr vector_size_t kRows = 129;
+  auto values = makeFlatVector<std::string>(
+      {std::string(1 << 20, 'a'), std::string(1 << 20, 'b')});
+  auto payload = wrapInDictionary(
+      makeIndices(kRows, [](auto row) { return row == kRows - 1 ? 1 : 0; }),
+      values);
+  auto data = makeRowVector(
+      {"id", "payload"},
+      {makeFlatVector<int64_t>(kRows, [](auto row) { return row; }), payload});
+  auto node = std::dynamic_pointer_cast<const core::WindowNode>(
+      PlanBuilder(pool())
+          .values({data})
+          .streamingWindow({"row_number() over (order by id)"})
+          .planNode());
+  // The partition fits while writing, but its 2x bulk-read reservation does
+  // not. A scoped read can load the first chunk without loading the last row.
+  auto root = memory::memoryManager()->addRootPool(
+      "bm-wide-window-chunks", 192 << 20, memory::MemoryReclaimer::create());
+  auto spillDirectory = TempDirectoryPath::create();
+  auto task = makeDirectWindowTask(node, spillDirectory->path, root);
+  auto manager = task->bufferManager();
+  tsan_atomic<bool> nonReclaimable{false};
+  common::SpillConfig spillConfig;
+  window::BmStreamingWindowBuild build(
+      node, pool(), &spillConfig, &nonReclaimable, 0, false, manager);
+  build.addInput(data);
+  build.spill();
+  build.noMoreInput();
+
+  auto partition = build.nextPartition();
+  auto result = BaseVector::create(VARCHAR(), 1, pool());
+  partition->extractColumn(1, 0, 1, 0, result);
+  ASSERT_TRUE(result->equalValueAt(payload.get(), 0, 0));
+  const auto firstRead = manager->stats();
+  ASSERT_GT(firstRead.spillReadBytes, 0);
+  EXPECT_LT(firstRead.spillReadBytes, firstRead.spillWriteBytes);
+
+  partition->extractColumn(1, kRows - 1, 1, 0, result);
+  EXPECT_TRUE(result->equalValueAt(payload.get(), 0, kRows - 1));
+  EXPECT_GT(manager->stats().spillReadBytes, firstRead.spillReadBytes);
+  EXPECT_EQ(1, build.windowAccessStats().windowReadPartitions);
+}
+
 TEST_F(BmStreamingWindowBuildDiskIoTest, inputAggregateSurvivesExplicitSpill) {
   constexpr vector_size_t size = 16384;
   auto data = makeRowVector(
