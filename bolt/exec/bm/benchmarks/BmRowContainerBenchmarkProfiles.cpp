@@ -49,6 +49,8 @@ const char* datasetName(DatasetKind dataset) {
       return "varchar_small";
     case DatasetKind::kVarcharLarge:
       return "varchar_large";
+    case DatasetKind::kVarcharDictionary:
+      return "varchar_dictionary";
     case DatasetKind::kArray:
       return "array";
     case DatasetKind::kMap:
@@ -74,6 +76,7 @@ uint32_t stringLengthForRow(
     }
     case DatasetKind::kVariableLarge:
     case DatasetKind::kVarcharLarge:
+    case DatasetKind::kVarcharDictionary:
       return requirePositive(options.largeStringLength, "largeStringLength");
     case DatasetKind::kBigint:
     case DatasetKind::kInteger:
@@ -100,6 +103,7 @@ uint64_t estimatedStringBytesPerRow(
     }
     case DatasetKind::kVariableLarge:
     case DatasetKind::kVarcharLarge:
+    case DatasetKind::kVarcharDictionary:
       return requirePositive(options.largeStringLength, "largeStringLength");
     case DatasetKind::kBigint:
     case DatasetKind::kInteger:
