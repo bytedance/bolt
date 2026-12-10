@@ -1456,6 +1456,46 @@ TEST_F(ParquetReaderTest, lazyLoadAcrossSmallPages) {
   }
 }
 
+TEST_F(ParquetReaderTest, plainBooleansAcrossBatchesAndPages) {
+  constexpr vector_size_t kSize = 1031;
+  const auto valueAt = [](vector_size_t row) { return row % 13 < 5; };
+  const auto isNullAt = [](vector_size_t row) {
+    return row >= 500 && row % 7 == 0;
+  };
+  auto data = makeRowVector(
+      {"all_valid", "mixed_nulls"},
+      {makeFlatVector<bool>(kSize, valueAt),
+       makeFlatVector<bool>(kSize, valueAt, isNullAt)});
+  bytedance::bolt::parquet::WriterOptions options;
+  options.enableDictionary = false;
+  options.maxRowsPerDataPage = 257;
+  auto file = writeTempParquet({data}, options);
+  auto rowType = asRowType(data->type());
+  auto rowReader = createRowReaderFromPath(file->getPath(), rowType);
+  auto result = BaseVector::create(rowType, 0, leafPool_.get());
+
+  vector_size_t offset = 0;
+  for (const auto batchSize : {127, 349, 349, 349}) {
+    ASSERT_TRUE(rowReader->next(batchSize, result));
+    auto row = result->asUnchecked<RowVector>();
+    ASSERT_EQ(std::min(batchSize, kSize - offset), row->size());
+    auto allValid = loadedFlatChildAt<bool>(row, 0);
+    auto mixedNulls = loadedFlatChildAt<bool>(row, 1);
+    for (vector_size_t i = 0; i < row->size(); ++i) {
+      SCOPED_TRACE(offset + i);
+      EXPECT_FALSE(allValid->isNullAt(i));
+      EXPECT_EQ(valueAt(offset + i), allValid->valueAt(i));
+      EXPECT_EQ(isNullAt(offset + i), mixedNulls->isNullAt(i));
+      if (!isNullAt(offset + i)) {
+        EXPECT_EQ(valueAt(offset + i), mixedNulls->valueAt(i));
+      }
+    }
+    offset += row->size();
+  }
+  EXPECT_EQ(kSize, offset);
+  EXPECT_FALSE(rowReader->next(349, result));
+}
+
 TEST_F(
     ParquetReaderTest,
     valueHookSkipsNullsForSparseLazyRowsAcrossSmallPages) {
