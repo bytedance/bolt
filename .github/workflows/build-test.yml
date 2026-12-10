@@ -134,7 +134,7 @@ jobs:
     if: >-
       ${{ needs.reuse-check.outputs.hit != 'true' &&
           needs.changes.outputs.source_code == 'true' }}
-    runs-on: [ self-hosted, medium ]
+    runs-on: [ self-hosted, X64, medium ]
     container:
       image: bolt-registry:5000/bolt-ci:20260921
       options: --user root --init
@@ -180,7 +180,7 @@ jobs:
       if: >-
         ${{ needs.reuse-check.outputs.hit != 'true' &&
             needs.changes.outputs.source_code == 'true' }}
-      runs-on: [ self-hosted, medium ]
+      runs-on: [ self-hosted, X64, medium ]
       container:
         image: bolt-registry:5000/bolt-ci:20260921
         volumes:
@@ -211,7 +211,7 @@ jobs:
     if: >-
       ${{ needs.reuse-check.outputs.hit != 'true' &&
           needs.changes.outputs.source_code == 'true' }}
-    runs-on: [ self-hosted, medium ]
+    runs-on: [ self-hosted, X64, medium ]
     timeout-minutes: 180
     defaults:
       run:

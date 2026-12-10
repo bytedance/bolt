@@ -137,6 +137,29 @@ RUN set -eux; \
     ln -sf /opt/clang-${CLANG_VERSION}/bin/ld.lld $(which ld); \
     test -x "/opt/clang-${CLANG_VERSION}/bin/llvm-ar"; \
     test -x "/opt/clang-${CLANG_VERSION}/bin/llvm-ranlib"; \
+    # ARM Conan profiles link against compiler-rt instead of libgcc builtins. \
+    if [ "$(arch)" = aarch64 ]; then \
+        clang_prefix="/opt/clang-${CLANG_VERSION}"; \
+        target_triple="$("${clang_prefix}/bin/clang" -print-target-triple)"; \
+        cmake -S "llvm-project-llvmorg-${CLANG_VERSION}/compiler-rt/lib/builtins" \
+            -B builtins-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$("${clang_prefix}/bin/clang" -print-resource-dir)" \
+            -DCMAKE_C_COMPILER="${clang_prefix}/bin/clang" \
+            -DCMAKE_CXX_COMPILER="${clang_prefix}/bin/clang++" \
+            -DCMAKE_ASM_COMPILER="${clang_prefix}/bin/clang" \
+            -DCMAKE_C_COMPILER_TARGET="${target_triple}" \
+            -DCMAKE_CXX_COMPILER_TARGET="${target_triple}" \
+            -DCMAKE_C_FLAGS="--gcc-toolchain=/usr/local" \
+            -DCMAKE_CXX_FLAGS="--gcc-toolchain=/usr/local" \
+            -DLLVM_CMAKE_DIR="${TOOLCHAIN_BUILD_DIR}/llvm-build/lib/cmake/llvm" \
+            -DLLVM_ENABLE_PER_TARGET_RUNTIME_DIR=ON \
+            -DCOMPILER_RT_DEFAULT_TARGET_ONLY=ON \
+            -DCOMPILER_RT_INCLUDE_TESTS=OFF; \
+        cmake --build builtins-build --target compiler-rt --parallel "$(nproc)"; \
+        cmake --install builtins-build; \
+        test -f "$("${clang_prefix}/bin/clang" --rtlib=compiler-rt --print-libgcc-file-name)"; \
+    fi; \
     rm -rf "${TOOLCHAIN_BUILD_DIR:?}"/*
 
 ENV PATH="/opt/clang-${CLANG_VERSION}/bin:${PATH}"
@@ -147,6 +170,24 @@ RUN set -eux; \
         "https://github.com/rui314/mold/releases/download/v${MOLD_VERSION}/mold-${MOLD_VERSION}-$(arch)-linux.tar.gz"; \
     tar -C /usr/local --strip-components=1 -xzf "${mold_archive}"; \
     rm "${mold_archive}"
+
+# Verify the ARM linker flags used by configure-conan-profile.py.
+RUN set -eux; \
+    if [ "$(arch)" = aarch64 ]; then \
+        printf '%s\n' \
+            '#include <iostream>' \
+            'int main() {' \
+            '  volatile long double a = 3.0L, b = 2.0L;' \
+            '  const double result = static_cast<double>(a / b);' \
+            '  std::cout << result << std::endl;' \
+            '  return result == 1.5 ? 0 : 1;' \
+            '}' > /tmp/clang-runtime-check.cpp; \
+        clang++ -std=c++23 -stdlib=libstdc++ --gcc-toolchain=/usr/local \
+            -rtlib=compiler-rt --unwindlib=libgcc -fuse-ld=mold \
+            /tmp/clang-runtime-check.cpp -o /tmp/clang-runtime-check; \
+        /tmp/clang-runtime-check; \
+        rm /tmp/clang-runtime-check.cpp /tmp/clang-runtime-check; \
+    fi
 
 
 # License header check tool

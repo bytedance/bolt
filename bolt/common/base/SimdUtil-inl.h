@@ -1177,10 +1177,11 @@ struct Permute<T, A, 4> {
       xsimd::batch<int32_t, A> idx,
       const xsimd::sve&) {
     if constexpr (std::is_same_v<T, float>) {
-      svfloat32_t result = svtbl_f32(data.data, svreinterpret_u32(idx.data));
+      svfloat32_t result =
+          svtbl_f32(data.data, svreinterpret_u32_s32(idx.data));
       return reinterpret_cast<decltype(data.data)>(result);
     } else {
-      svint32_t result = svtbl_s32(data.data, svreinterpret_u32(idx.data));
+      svint32_t result = svtbl_s32(data.data, svreinterpret_u32_s32(idx.data));
       return reinterpret_cast<decltype(data.data)>(result);
     }
   }
@@ -1529,10 +1530,12 @@ struct Filter<T, A, 8> {
   apply(xsimd::batch<T, A> data, int mask, const xsimd::sve&) {
     auto vindex = xsimd::batch<int64_t, A>::load_aligned(byteSetBits[mask]);
     if constexpr (std::is_same_v<T, double>) {
-      svfloat64_t result = svtbl_f64(data.data, svreinterpret_u64(vindex.data));
+      svfloat64_t result =
+          svtbl_f64(data.data, svreinterpret_u64_s64(vindex.data));
       return reinterpret_cast<decltype(data.data)>(result);
     } else {
-      svint64_t result = svtbl_s64(data.data, svreinterpret_u64(vindex.data));
+      svint64_t result =
+          svtbl_s64(data.data, svreinterpret_u64_s64(vindex.data));
       return reinterpret_cast<decltype(data.data)>(result);
     }
   }

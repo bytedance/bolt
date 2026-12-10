@@ -48,10 +48,11 @@ jobs:
           - bolt-ci-amd64
           - bolt-ci-amd64-2
           - bolt-ci-amd64-3
+          - bolt-arm64
     runs-on: [ self-hosted, medium, "${{ matrix.runner_host }}" ]
     timeout-minutes: 720
     container:
-      image: bolt-registry:5000/bolt-ci:20260921
+      image: bolt-registry:5000/bolt-ci:${{ matrix.runner_host == 'bolt-arm64' && '20261208' || '20260921' }}
       options: --user root --init
       volumes:
         - /data/ccache-data:/data/ccache-data

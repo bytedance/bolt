@@ -14,9 +14,11 @@
 
 """Check the compile gate and nightly workflow against their GitHub contracts."""
 
+import importlib.util
 import re
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import yaml
 
@@ -217,3 +219,148 @@ class GlutenCIWorkflowsTest(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, text)
         self.assertIn("CCACHE_SECONDARY_STORAGE", text)
+
+
+class ARMCIIntegrationTest(unittest.TestCase):
+    def test_x86_container_jobs_exclude_arm_runners(self):
+        checked = 0
+        for path in sorted(WORKFLOWS.glob("*.y*ml")):
+            for job_id, job in workflow(path.name).get("jobs", {}).items():
+                container = job.get("container", {})
+                image = (
+                    container.get("image") if isinstance(container, dict) else container
+                )
+                if image != "bolt-registry:5000/bolt-ci:20260921":
+                    continue
+                checked += 1
+                with self.subTest(workflow=path.name, job=job_id):
+                    labels = set(job["runs-on"])
+                    self.assertIn("self-hosted", labels)
+                    self.assertIn("X64", labels)
+                    self.assertNotIn("ARM64", labels)
+                    self.assertFalse(
+                        labels
+                        <= {"self-hosted", "ARM64", "medium", "small", "bolt-arm64"}
+                    )
+        self.assertGreater(checked, 0)
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location(
+            "merge_queue_ci", ROOT / ".github/scripts/merge_queue_ci.py"
+        )
+        cls.gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.gate)
+
+    def test_arm_completion_reconciles_gate(self):
+        arm = workflow("build-test-arm.yml")
+        gate = workflow("merge-queue-gate.yml")
+        self.assertIn(arm["name"], gate["on"]["workflow_run"]["workflows"])
+        self.assertIn("pull_request", arm["on"])
+        self.assertIn("merge_group", arm["on"])
+        for event in ("pull_request", "merge_group", "workflow_dispatch"):
+            self.assertEqual(
+                condition(
+                    gate["jobs"]["reconcile"]["if"],
+                    {"github.event.workflow_run.event": event},
+                ),
+                event != "workflow_dispatch",
+            )
+
+    def test_gate_waits_for_arm_and_rejects_failed_or_cancelled_arm(self):
+        for event in ("pull_request", "merge_group"):
+            for arm_state, expected in (
+                (None, ("in_progress", None)),
+                (("queued", None), ("in_progress", None)),
+                (("in_progress", None), ("in_progress", None)),
+                (("completed", "failure"), ("completed", "failure")),
+                (("completed", "cancelled"), ("completed", "failure")),
+                (("completed", "success"), ("completed", "success")),
+            ):
+                with self.subTest(event=event, arm_state=arm_state):
+                    source = {
+                        "head_sha": "a" * 40,
+                        "event": event,
+                        "created_at": "2026-12-08T00:00:00Z",
+                    }
+
+                    def runs(api, repository, name, head_sha, source_event):
+                        state = (
+                            arm_state
+                            if name == "build-test-arm.yml"
+                            else ("completed", "success")
+                        )
+                        if state is None:
+                            return []
+                        return [
+                            {
+                                **source,
+                                "id": 1,
+                                "run_attempt": 1,
+                                "status": state[0],
+                                "conclusion": state[1],
+                            }
+                        ]
+
+                    with patch.object(
+                        self.gate, "list_workflow_runs", side_effect=runs
+                    ):
+                        correlated = self.gate.correlated_ci_runs(
+                            Mock(), "owner/repo", source
+                        )
+                    self.assertEqual(self.gate.check_state(correlated), expected)
+
+    def test_arm_source_evidence_participates_in_merge_identity(self):
+        salt = "test-config"
+        config = self.gate.config_hash(salt)
+        merge_sha, head_sha = "a" * 40, "b" * 40
+        runs = {
+            name: {
+                "id": i,
+                "path": f".github/workflows/{name}",
+                "head_sha": head_sha,
+                "run_attempt": 1,
+            }
+            for i, name in enumerate(self.gate.REQUIRED_WORKFLOWS, 1)
+        }
+        self.assertIn("build-test-arm.yml", runs)
+        for mismatched in (False, True):
+            with self.subTest(mismatched=mismatched):
+                artifacts = {
+                    run["id"]: [
+                        {
+                            "id": run["id"],
+                            "name": self.gate.source_artifact_name(
+                                name,
+                                run["id"],
+                                1,
+                                "c" * 40
+                                if mismatched and name == "build-test-arm.yml"
+                                else merge_sha,
+                                config,
+                            ),
+                        }
+                    ]
+                    for name, run in runs.items()
+                }
+                api = Mock()
+                api.request.return_value = {
+                    "parents": [{"sha": "d" * 40}, {"sha": head_sha}],
+                    "tree": {"sha": "e" * 40},
+                }
+                with patch.object(
+                    self.gate,
+                    "list_run_artifacts",
+                    side_effect=lambda api, repo, run_id: artifacts[run_id],
+                ):
+                    if mismatched:
+                        with self.assertRaisesRegex(
+                            RuntimeError, "different merge commits"
+                        ):
+                            self.gate.reusable_pr_result(api, "owner/repo", runs, salt)
+                    else:
+                        result = self.gate.reusable_pr_result(
+                            api, "owner/repo", runs, salt
+                        )
+                        self.assertEqual(result["merge_sha"], merge_sha)
+                        self.assertIn("build-test-arm.yml", result["source_runs"])
