@@ -472,15 +472,6 @@ void BmWindowPartition::extractColumn(
     vector_size_t resultOffset,
     const VectorPtr& result,
     bool exactSize) const {
-  const auto resultSize = resultOffset + rowNumbers.size();
-  result->resize(resultSize);
-
-  std::vector<const char*> selectedRows;
-  std::vector<vector_size_t> selectedPositions;
-  selectedRows.reserve(rowNumbers.size());
-  selectedPositions.reserve(rowNumbers.size());
-
-  std::vector<exec::bm::SegmentRowRange> selectedRanges;
   const auto mode = ensureAccessMode();
   if (mode == RowAccessMode::kResidentRows) {
 #ifndef NDEBUG
@@ -496,10 +487,17 @@ void BmWindowPartition::extractColumn(
     return;
   }
 
-  if (mode != RowAccessMode::kResidentRows) {
-    BOLT_CHECK(!rowRanges_.empty());
-    selectedRanges.reserve(rowNumbers.size());
+  const auto resultSize = resultOffset + rowNumbers.size();
+  if (result->size() != resultSize) {
+    result->resize(resultSize);
   }
+
+  BOLT_CHECK(!rowRanges_.empty());
+  std::vector<const char*> selectedRows;
+  std::vector<vector_size_t> selectedPositions;
+  std::vector<exec::bm::SegmentRowRange> selectedRanges;
+  selectedPositions.reserve(rowNumbers.size());
+  selectedRanges.reserve(rowNumbers.size());
 
   VectorPtr repeatedValue;
   auto copyRepeatedRow = [&](vector_size_t position,
@@ -519,12 +517,8 @@ void BmWindowPartition::extractColumn(
 
   auto addFallbackRow = [&](vector_size_t position, vector_size_t rowNumber) {
     selectedPositions.push_back(position);
-    if (mode == RowAccessMode::kResidentRows) {
-      selectedRows.push_back(residentRows_[rowNumber]);
-    } else {
-      auto ranges = getSegmentRanges(rowNumber, 1);
-      selectedRanges.insert(selectedRanges.end(), ranges.begin(), ranges.end());
-    }
+    auto ranges = getSegmentRanges(rowNumber, 1);
+    selectedRanges.insert(selectedRanges.end(), ranges.begin(), ranges.end());
   };
 
   for (auto i = 0; i < rowNumbers.size();) {
@@ -560,7 +554,9 @@ void BmWindowPartition::extractColumn(
     if (runRows >= kDirectRowNumberRunRows) {
       extractColumn(
           columnIndex, rowNumber, runRows, resultOffset + i, result, false);
-      result->resize(resultSize, false);
+      if (result->size() < resultSize) {
+        result->resize(resultSize, false);
+      }
     } else {
       for (auto offset = 0; offset < runRows; ++offset) {
         addFallbackRow(i + offset, rowNumber + offset);
@@ -600,7 +596,9 @@ void BmWindowPartition::extractColumn(
       result->copy(temp.get(), resultOffset + selectedPositions[i], i, 1);
     }
   }
-  result->resize(resultSize, false);
+  if (result->size() != resultSize) {
+    result->resize(resultSize, false);
+  }
 }
 
 bool BmWindowPartition::copyCachedNulls(

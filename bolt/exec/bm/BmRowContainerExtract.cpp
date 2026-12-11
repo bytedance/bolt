@@ -27,9 +27,38 @@ namespace bytedance::bolt::exec::bm {
 namespace {
 
 template <TypeKind Kind, typename T>
+FOLLY_ALWAYS_INLINE FlatVector<T>* asFlatVectorChecked(
+    const VectorPtr& result) {
+  BOLT_CHECK_NOT_NULL(result);
+  BOLT_CHECK(
+      result->isFlatEncoding() && result->typeKind() == Kind,
+      "Expected FlatVector<{}>, got encoding {} type {}",
+      mapTypeKindToName(Kind),
+      result->encoding(),
+      result->type()->toString());
+  return result->asUnchecked<FlatVector<T>>();
+}
+
+template <typename T>
+FOLLY_ALWAYS_INLINE auto mutableFlatValuesPtr(
+    FlatVector<T>* flatResult,
+    vector_size_t resultSize) {
+  if constexpr (std::is_same_v<T, bool>) {
+    return flatResult->template mutableRawValues<uint64_t>();
+  } else {
+    if constexpr (std::is_same_v<T, StringView>) {
+      if (FOLLY_UNLIKELY(flatResult->values() == nullptr)) {
+        return flatResult->mutableValues(resultSize)->template asMutable<T>();
+      }
+    }
+    return flatResult->mutableRawValues();
+  }
+}
+
+template <TypeKind Kind, typename T, typename ValuesPtr>
 FOLLY_ALWAYS_INLINE void writeExtractedValue(
     FlatVector<T>* result,
-    MutableRange<T>& values,
+    ValuesPtr values,
     vector_size_t resultRow,
     const char* row,
     uint32_t offset,
@@ -42,6 +71,9 @@ FOLLY_ALWAYS_INLINE void writeExtractedValue(
     } else {
       result->setStringViewValue(resultRow, value, exactSize);
     }
+  } else if constexpr (std::is_same_v<T, bool>) {
+    bits::setBit(
+        values, resultRow, *reinterpret_cast<const bool*>(row + offset));
   } else if constexpr (Kind == TypeKind::HUGEINT) {
     values[resultRow] = HugeInt::deserialize(row + offset);
   } else {
@@ -77,7 +109,9 @@ void BmRowContainer::extractColumnResident(
   const auto& columnLayout = layout_.column(column);
   if (columnLayout.variableWidth && !layout_.storePlan(column).stringKind) {
     const auto resultSize = resultOffset + numRows;
-    result->resize(resultSize);
+    if (result->size() != resultSize) {
+      result->resize(resultSize);
+    }
     for (vector_size_t i = 0; i < numRows; ++i) {
       const auto resultRow = resultOffset + i;
       if (layout_.isNull(rows[i], column)) {
@@ -111,7 +145,9 @@ void BmRowContainer::extractColumnResident(
   const auto& columnLayout = layout_.column(column);
   if (columnLayout.variableWidth && !layout_.storePlan(column).stringKind) {
     const auto resultSize = resultOffset + rowNumbers.size();
-    result->resize(resultSize);
+    if (result->size() != resultSize) {
+      result->resize(resultSize);
+    }
     for (vector_size_t i = 0; i < rowNumbers.size(); ++i) {
       const auto resultRow = resultOffset + i;
       const auto rowNumber = rowNumbers[i];
@@ -171,16 +207,18 @@ void BmRowContainer::extractColumnByRowNumbersTyped(
     return;
   } else {
     using T = typename TypeTraits<Kind>::NativeType;
-    auto* flatResult = result->asFlatVector<T>();
-    BOLT_CHECK_NOT_NULL(flatResult);
+    auto* flatResult = asFlatVectorChecked<Kind, T>(result);
     const auto numRows = static_cast<vector_size_t>(rowNumbers.size());
     const auto resultSize = resultOffset + numRows;
-    result->resize(resultSize);
-    auto values =
-        flatResult->mutableValues(resultSize)->template asMutableRange<T>();
+    if (result->size() != resultSize) {
+      result->resize(resultSize);
+    }
+    auto* values = mutableFlatValuesPtr(flatResult, resultSize);
 
     if (FOLLY_LIKELY(!column.nullable)) {
-      result->clearNulls(resultOffset, resultSize);
+      if (FOLLY_UNLIKELY(result->rawNulls() != nullptr)) {
+        result->clearNulls(resultOffset, resultSize);
+      }
       for (vector_size_t i = 0; i < numRows; ++i) {
         const auto resultRow = resultOffset + i;
         const auto rowNumber = rowNumbers[i];
@@ -252,15 +290,17 @@ void BmRowContainer::extractColumnTyped(
     return;
   } else {
     using T = typename TypeTraits<Kind>::NativeType;
-    auto* flatResult = result->asFlatVector<T>();
-    BOLT_CHECK_NOT_NULL(flatResult);
+    auto* flatResult = asFlatVectorChecked<Kind, T>(result);
     const auto resultSize = resultOffset + numRows;
-    result->resize(resultSize);
-    auto values =
-        flatResult->mutableValues(resultSize)->template asMutableRange<T>();
+    if (result->size() != resultSize) {
+      result->resize(resultSize);
+    }
+    auto* values = mutableFlatValuesPtr(flatResult, resultSize);
 
     if (FOLLY_LIKELY(!column.nullable)) {
-      result->clearNulls(resultOffset, resultSize);
+      if (FOLLY_UNLIKELY(result->rawNulls() != nullptr)) {
+        result->clearNulls(resultOffset, resultSize);
+      }
       for (vector_size_t i = 0; i < numRows; ++i) {
         const auto resultRow = resultOffset + i;
         writeExtractedValue<Kind>(

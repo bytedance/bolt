@@ -50,6 +50,14 @@ DEFINE_int32(
     bolt_benchmark_window_string_bytes,
     1024,
     "Bytes per VARCHAR value in generated input");
+DEFINE_int32(
+    bolt_benchmark_window_output_batch_rows,
+    1024,
+    "Preferred and max output batch rows for Window operator");
+DEFINE_int64(
+    bolt_benchmark_window_output_batch_bytes,
+    1 << 20,
+    "Preferred output batch bytes for Window operator");
 DEFINE_bool(
     bolt_benchmark_window_include_bm_slow,
     false,
@@ -250,9 +258,16 @@ class StreamingWindowBuildBenchmark : public VectorTestBase {
     TestWindowInjection windowInjection(buildType);
 
     AssertQueryBuilder query(plan);
-    query.config(core::QueryConfig::kPreferredOutputBatchRows, 1024)
-        .config(core::QueryConfig::kMaxOutputBatchRows, 1024)
-        .config(core::QueryConfig::kPreferredOutputBatchBytes, 1 << 20);
+    query
+        .config(
+            core::QueryConfig::kPreferredOutputBatchRows,
+            FLAGS_bolt_benchmark_window_output_batch_rows)
+        .config(
+            core::QueryConfig::kMaxOutputBatchRows,
+            FLAGS_bolt_benchmark_window_output_batch_rows)
+        .config(
+            core::QueryConfig::kPreferredOutputBatchBytes,
+            FLAGS_bolt_benchmark_window_output_batch_bytes);
 
     if (buildType == WindowBuildType::kBmStreamingWindowBuild) {
       query.config(core::QueryConfig::kBufferManagerEnabled, "true")
@@ -449,6 +464,7 @@ int main(int argc, char** argv) {
   const InputProfile fullPeer{
       defaultPartitionRows, defaultPartitionRows, PayloadProfile::kFixed};
   const InputProfile manyTiny{4, 1, PayloadProfile::kFixed};
+  const InputProfile manyTinyNullable{3, 1, PayloadProfile::kNullable};
   const InputProfile unaligned{
       unalignedPartitionRows, 1, PayloadProfile::kFixed};
   const InputProfile singleLarge{totalRows, 1, PayloadProfile::kFixed};
@@ -521,6 +537,12 @@ int main(int argc, char** argv) {
       {"many_tiny_row_number",
        {"row_number() over (partition by p order by s)"},
        manyTiny},
+      {"many_tiny_nullable_full_agg",
+       {"min(v) over (partition by p rows between unbounded preceding and unbounded following)"},
+       manyTinyNullable},
+      {"many_tiny_nullable_lead",
+       {"lead(v, 1) over (partition by p order by s)"},
+       manyTinyNullable},
       {"unaligned_running_sum",
        {"sum(d) over (partition by p order by s rows between unbounded preceding and current row)"},
        unaligned},
@@ -698,6 +720,10 @@ int main(int argc, char** argv) {
             << ", default_partition_rows=" << defaultPartitionRows
             << ", unaligned_partition_rows=" << unalignedPartitionRows
             << ", string_bytes=" << FLAGS_bolt_benchmark_window_string_bytes
+            << ", output_batch_rows="
+            << FLAGS_bolt_benchmark_window_output_batch_rows
+            << ", output_batch_bytes="
+            << FLAGS_bolt_benchmark_window_output_batch_bytes
             << ", cases=" << cases.size() << ", include_bm_slow="
             << (FLAGS_bolt_benchmark_window_include_bm_slow ? "true" : "false")
             << "\n";
