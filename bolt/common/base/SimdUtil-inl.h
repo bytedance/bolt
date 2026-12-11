@@ -29,6 +29,7 @@
  */
 
 #include <algorithm>
+#include <cstring>
 #include <numeric>
 
 #if XSIMD_WITH_NEON
@@ -568,7 +569,7 @@ xsimd::batch<T, A> genericGather(const T* base, const IndexType* indices) {
   alignas(A::alignment()) T dst[N];
   auto bytes = reinterpret_cast<const char*>(base);
   for (int i = 0; i < N; ++i) {
-    dst[i] = *reinterpret_cast<const T*>(bytes + indices[i] * kScale);
+    std::memcpy(&dst[i], bytes + indices[i] * kScale, sizeof(T));
   }
   return xsimd::load_aligned(dst);
 }
@@ -588,7 +589,7 @@ xsimd::batch<T, A> genericMaskGather(
   auto bytes = reinterpret_cast<const char*>(base);
   for (int i = 0; i < N; ++i) {
     if (ma[i]) {
-      dst[i] = *reinterpret_cast<const T*>(bytes + indices[i] * kScale);
+      std::memcpy(&dst[i], bytes + indices[i] * kScale, sizeof(T));
     } else {
       dst[i] = sr[i];
     }
@@ -624,6 +625,9 @@ struct Gather<T, int32_t, A, 4> {
   template <int kScale>
   static xsimd::batch<T, A>
   apply(const T* base, const int32_t* indices, const xsimd::sve& arch) {
+    if constexpr (kScale != sizeof(T)) {
+      return genericGather<T, A, kScale>(base, indices);
+    }
     svint32_t hashes_vec = svld1_s32(svptrue_b32(), indices);
     return reinterpret_cast<typename xsimd::batch<T, A>::register_type>(
         svld1_gather_s32index_s32(
@@ -684,6 +688,9 @@ struct Gather<T, int32_t, A, 4> {
       const T* base,
       const int32_t* indices,
       const xsimd::sve& arch) {
+    if constexpr (kScale != sizeof(T)) {
+      return genericMaskGather<T, A, kScale>(src, mask, base, indices);
+    }
     svint32_t result = svld1_gather_s32index_s32(
         mask, reinterpret_cast<const int32_t*>(base), svld1_s32(mask, indices));
     return reinterpret_cast<typename xsimd::batch<T, A>::register_type>(
@@ -789,6 +796,9 @@ struct Gather<T, int32_t, A, 8> {
   template <int kScale>
   static xsimd::batch<T, A>
   apply(const T* base, const int32_t* indices, const xsimd::sve& arch) {
+    if constexpr (kScale != sizeof(T)) {
+      return genericGather<T, A, kScale>(base, indices);
+    }
     svint32_t hashes_vec = svld1_s32(svptrue_b32(), indices);
     svint64_t idx64_lo = svunpklo_s64(hashes_vec);
     return reinterpret_cast<typename xsimd::batch<T, A>::register_type>(
@@ -803,6 +813,9 @@ struct Gather<T, int32_t, A, 8> {
   apply(const T* base, Batch128<int32_t> vindex, const xsimd::sve&) {
     alignas(A::alignment()) int32_t indices[vindex.size];
     vindex.store_unaligned(indices);
+    if constexpr (kScale != sizeof(T)) {
+      return genericGather<T, A, kScale>(base, indices);
+    }
     svint32_t hashes_vec = svld1_s32(svptrue_b32(), indices);
     svint64_t idx64_lo = svunpklo_s64(hashes_vec);
     return reinterpret_cast<typename xsimd::batch<T, A>::register_type>(
@@ -873,6 +886,9 @@ struct Gather<T, int32_t, A, 8> {
     constexpr int N = Batch128<int32_t>::size;
     alignas(A::alignment()) int32_t indices[N];
     vindex.store_unaligned(indices);
+    if constexpr (kScale != sizeof(T)) {
+      return genericMaskGather<T, A, kScale>(src, mask, base, indices);
+    }
     svint32_t hashes_vec = svld1_s32(svptrue_b32(), indices);
     svint64_t idx64_lo = svunpklo_s64(hashes_vec);
     svint64_t result = svld1_gather_s64index_s64(
@@ -943,6 +959,9 @@ struct Gather<T, int64_t, A, 8> {
   template <int kScale>
   static xsimd::batch<T, A>
   apply(const T* base, const int64_t* indices, const xsimd::sve& arch) {
+    if constexpr (kScale != sizeof(T)) {
+      return genericGather<T, A, kScale>(base, indices);
+    }
     svint64_t hashes_vec = svld1_s64(svptrue_b64(), indices);
     return reinterpret_cast<typename xsimd::batch<T, A>::register_type>(
         svld1_gather_s64index_s64(
@@ -974,6 +993,9 @@ struct Gather<T, int64_t, A, 8> {
       const T* base,
       const int64_t* indices,
       const xsimd::sve& arch) {
+    if constexpr (kScale != sizeof(T)) {
+      return genericMaskGather<T, A, kScale>(src, mask, base, indices);
+    }
     svint64_t result = svld1_gather_s64index_s64(
         mask, reinterpret_cast<const int64_t*>(base), svld1_s64(mask, indices));
     return reinterpret_cast<typename xsimd::batch<T, A>::register_type>(
@@ -1009,6 +1031,9 @@ struct Gather<T, int64_t, A, 8> {
       const xsimd::sve&) {
     alignas(A::alignment()) int64_t indices[vindex.size];
     vindex.store_aligned(indices);
+    if constexpr (kScale != sizeof(T)) {
+      return genericMaskGather<T, A, kScale>(src, mask, base, indices);
+    }
     svint64_t result = svld1_gather_s64index_s64(
         mask, reinterpret_cast<const int64_t*>(base), svld1_s64(mask, indices));
     return reinterpret_cast<typename xsimd::batch<T, A>::register_type>(

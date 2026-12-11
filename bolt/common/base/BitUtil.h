@@ -435,6 +435,8 @@ isAllSet(const uint64_t* bits, int32_t begin, int32_t end, bool value = true) {
     }
     wordIndex += svcntd();
   }
+  // A predicated final vector may advance past the partial word.
+  wordIndex = fullWordEnd;
 #elif defined(__riscv_vector)
   while (wordIndex < fullWordEnd) {
     const auto vl = __riscv_vsetvl_e64m1(fullWordEnd - wordIndex);
@@ -512,6 +514,8 @@ inline int32_t findFirstBit(const uint64_t* bits, int32_t begin, int32_t end) {
     }
     wordIndex += svcntd();
   }
+  // A predicated final vector may advance past the partial word.
+  wordIndex = fullWordEnd;
 #elif defined(__riscv_vector)
   while (wordIndex < fullWordEnd) {
     const auto vl = __riscv_vsetvl_e64m1(fullWordEnd - wordIndex);

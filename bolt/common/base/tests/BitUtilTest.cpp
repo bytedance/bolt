@@ -277,6 +277,26 @@ TEST_F(BitUtilTest, findFirstBit) {
   EXPECT_EQ(findFirstBit(words.data(), 3, kNumBits - 5), -1);
 }
 
+TEST_F(BitUtilTest, partialWordAfterSimdTail) {
+  // The final SIMD batch need not fill a vector. The partial word must
+  // still be read at end / 64, not after a full-vector increment.
+  std::vector<uint64_t> words(40, 0);
+  for (int fullWords = 1; fullWords < 17; ++fullWords) {
+    const int end = fullWords * 64 + 5;
+    std::fill(words.begin(), words.end(), ~uint64_t{0});
+    std::fill(words.begin(), words.begin() + fullWords + 1, 0);
+    EXPECT_TRUE(isAllSet(words.data(), 0, end, false)) << fullWords;
+    EXPECT_EQ(findFirstBit(words.data(), 0, end), -1) << fullWords;
+    setBit(words.data(), end - 1);
+    EXPECT_EQ(findFirstBit(words.data(), 0, end), end - 1) << fullWords;
+    EXPECT_FALSE(isAllSet(words.data(), 0, end, false)) << fullWords;
+
+    std::fill(words.begin(), words.end(), 0);
+    std::fill(words.begin(), words.begin() + fullWords + 1, ~uint64_t{0});
+    EXPECT_TRUE(isAllSet(words.data(), 0, end, true)) << fullWords;
+  }
+}
+
 TEST_F(BitUtilTest, simdBitRangeQueries) {
   constexpr int32_t kNumBits = 19 * 64;
   std::vector<uint64_t> words(nwords(kNumBits));
