@@ -823,6 +823,11 @@ void RowContainer::copySerializedRow(
     RowFormatInfo* const info) {
   auto newRow = this->newRow();
   memcpy(newRow, serializedRow, info->fixRowSize);
+  // Serialized fixed-width rows can contain links into the old hash table.
+  // The restored table builds its own duplicate chains.
+  if (nextOffset_) {
+    valueAt<char*>(newRow, nextOffset_) = nullptr;
+  }
   updateColumnHasNulls(newRow);
   for (const auto& [isStr, rowColumn] : info->variableColumns) {
     if (RowContainer::isNullAt(serializedRow, rowColumn)) {

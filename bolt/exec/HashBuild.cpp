@@ -349,6 +349,9 @@ void HashBuild::setupSpiller(
     return;
   }
 
+  const bool preserveProbedFlags = spillPartition != nullptr &&
+      !spillPartition->files().empty() &&
+      spillPartition->files().front().type->size() == tableType_->size() + 1;
   const auto& spillConfig = spillConfig_.value();
   bool canUseRowBasedSpill = joinBridge_->numBuilders() == 1 &&
       operatorCtx_->task()->numDrivers(operatorCtx_->driverCtx()) == 1 &&
@@ -432,7 +435,8 @@ void HashBuild::setupSpiller(
       spillConfig.maxFileSize,
       (firstLevelSpill && supportSkewPartition() &&
        joinBridge_->numBuilders() == 1 &&
-       operatorCtx_->task()->numDrivers(operatorCtx_->driverCtx()) == 1));
+       operatorCtx_->task()->numDrivers(operatorCtx_->driverCtx()) == 1),
+      preserveProbedFlags);
   spiller_->setSpillConfig(&spillConfig);
   spiller_->setSkewThreshold(
       skewFileSizeRatioThreshold_, skewRowCountRatioThreshold_);
@@ -666,6 +670,12 @@ void HashBuild::addInput(RowVectorPtr input) {
       analyzeKeys_ = hasher->mayUseValueIds();
     }
   }
+  const bool hasSpilledProbedFlags =
+      isInputFromSpill() && input->childrenSize() == tableType_->size() + 1;
+  DecodedVector spilledProbedFlags;
+  if (hasSpilledProbedFlags) {
+    spilledProbedFlags.decode(*input->childAt(tableType_->size()), activeRows_);
+  }
   auto rows = table_->rows();
   auto nextOffset = rows->nextOffset();
 
@@ -708,6 +718,9 @@ void HashBuild::addInput(RowVectorPtr input) {
   } else {
     activeRows_.applyToSelected([&](auto rowIndex) {
       char* newRow = rows->newRow();
+      if (hasSpilledProbedFlags && spilledProbedFlags.valueAt<bool>(rowIndex)) {
+        rows->setProbedFlag(&newRow, 1);
+      }
       if (nextOffset) {
         *reinterpret_cast<char**>(newRow + nextOffset) = nullptr;
       }
@@ -1276,11 +1289,60 @@ bool HashBuild::finishHashBuild() {
       }
     }
   }
+  HashJoinTableSpillFunc spillPublishedTable;
+  if (spiller_ != nullptr && spillPartitions.empty() && !hybridJoin_ &&
+      !restoringRangePartition_ && table_->numDistinct() > 0 &&
+      !joinNode_->useHashTableCache() &&
+      !(nullAware_ &&
+        (isAntiJoin(joinType_) || isLeftSemiProjectJoin(joinType_))) &&
+      !operatorCtx_->task()->isGroupedExecution() &&
+      !operatorCtx_->driverCtx()->queryConfig().morselDrivenEnabled()) {
+    // Own the spill configuration and partition layout independently of the
+    // drivers that built the now-shared table.
+    spillPublishedTable = [config = *spillConfig(),
+                           tableType = tableType_,
+                           hashBits = spiller_->hashBits(),
+                           offsetToJoinBits = offsetTojoinBits_](
+                              const std::shared_ptr<BaseHashTable>& table)
+        -> std::pair<SpillPartitionSet, SpillOffsetToBitsSet> {
+      SpillPartitionSet partitions;
+      uint32_t containerIndex = 0;
+      for (auto* rows : table->allRows()) {
+        if (rows->numRows() == 0) {
+          continue;
+        }
+        auto spillConfig = config;
+        spillConfig.fileNamePrefix +=
+            fmt::format("-published-{}-{}", hashBits.begin(), containerIndex++);
+        Spiller spiller(
+            Spiller::Type::kHashJoinBuild,
+            rows,
+            tableType,
+            hashBits,
+            &spillConfig,
+            spillConfig.maxFileSize,
+            /*supportSkewPartition=*/false,
+            /*spillProbedFlags=*/rows->probedFlagOffset() > 0);
+        spiller.setSpillConfig(&spillConfig);
+        spiller.spill();
+        spiller.finishSpill(partitions);
+      }
+      for (auto it = partitions.begin(); it != partitions.end();) {
+        if (it->second->numFiles() == 0) {
+          it = partitions.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      return {std::move(partitions), &offsetToJoinBits};
+    };
+  }
   if (joinBridge_->setHashTable(
           std::move(table_),
           std::move(spillPartitions),
           joinHasNullKeys_,
-          &offsetTojoinBits_)) {
+          &offsetTojoinBits_,
+          std::move(spillPublishedTable))) {
     intermediateStateCleared_ = true;
     spillGroup_->restart();
   }
@@ -1468,6 +1530,9 @@ void HashBuild::setupSpillInput(HashJoinBridge::SpillInput spillInput) {
   setupTable();
   setupSpiller(spillInput.spillPartition.get(), maxPartitionRowCount);
   intermediateStateCleared_ = false;
+  // A published table can spill before this builder has spilled any input.
+  // Restored input already has a recursive partition layout.
+  isFirstSpill_ = false;
   numInputRows_ = 0;
   // Start to process spill input.
   processSpillInput();
