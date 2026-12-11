@@ -950,12 +950,12 @@ TEST_F(CellGoldenTest, nestedSchemasKeepTheirBytes) {
        false},
   };
   // Recorded since the writer packs wide values at whole bytes
-  // (kExactPackMaxBits, kBigintPlainMinBits).
+  // (kExactPackMaxBits, kBigintPlainMinBits) and the adapter uses DenseRow.
   static const Golden kGolden[] = {
       {"deep_rows_p7_lz4", 751799, 0xf208c3bcd01dce5aULL},
       {"unknown_fields_p7_none_rss", 273202, 0xe384ba9ed2c2279fULL},
       {"deep_nested_p7_lz4_partition_seals", 473433, 0xa1f611d6755bacb9ULL},
-      {"deep_rows_p7_lz4_adapter", 1340921, 0x9340d60a1bc65a84ULL},
+      {"deep_rows_p7_lz4_adapter", 891851, 0x72887b9188adb480ULL},
   };
   for (const bool nonTemporalStores : {false, true}) {
     SCOPED_TRACE(fmt::format("nonTemporalStores={}", nonTemporalStores));

@@ -460,7 +460,7 @@ A batch spanning payloads combines the slices into contiguous sizes. An
 all-null length column uses a null constant until the batch needs its sizes.
 
 **Adapter fallback.** `CellShuffleTypeAdapter` packs a row's complex columns
-into one trailing VARBINARY column of CompactRows, and the reader unpacks
+into one trailing VARBINARY column of DenseRows, and the reader unpacks
 them. Which path is used:
 
 | Schema | `nativeNestedTypes` on | off |
@@ -471,7 +471,7 @@ them. Which path is used:
 
 Writer and reader decide alike from the same logical type, which is why
 `nativeNestedTypes` and `cellNativeNestedTypes` must match. Note that the
-adapter path packs complex columns with `CompactRow`, which encodes nested
+adapter path packs complex columns with `DenseRow`, which encodes nested
 `TIMESTAMP` values at microsecond precision and rejects values outside the
 64-bit microsecond range; native nested layouts preserve nanosecond precision.
 
