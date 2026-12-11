@@ -36,6 +36,8 @@
 #include <exec/Operator.h>
 #include <algorithm>
 #include <unordered_map>
+#include "bolt/common/base/Counters.h"
+#include "bolt/common/base/StatsReporter.h"
 #include "bolt/exec/OperatorUtils.h"
 #include "bolt/exec/Task.h"
 #include "bolt/expression/FieldReference.h"
@@ -411,16 +413,22 @@ void HashProbe::maybeSetupSpillInput(
     }
   }
 
-  BOLT_CHECK_NULL(spiller_);
-  spillInputPartitionIds_ = spillPartitionIds;
-  if (spillInputPartitionIds_.empty()) {
-    return;
+  if (!spillPartitionIds.empty()) {
+    setupInputSpiller(spillPartitionIds, offsetToJoinBits);
   }
+}
 
-  // If 'spillInputPartitionIds_' is not empty, then we set up a spiller to
-  // spill the incoming probe inputs.
+void HashProbe::setupInputSpiller(
+    const SpillPartitionIdSet& spillPartitionIds,
+    SpillOffsetToBitsSet offsetToJoinBits) {
+  BOLT_CHECK_NULL(spiller_);
+  BOLT_CHECK(spillInputPartitionIds_.empty());
+  BOLT_CHECK(!spillPartitionIds.empty());
+  BOLT_CHECK_NOT_NULL(offsetToJoinBits);
+
+  spillInputPartitionIds_ = spillPartitionIds;
   const auto& spillConfig = spillConfig_.value();
-  uint8_t bitOffset = spillInputPartitionIds_.begin()->partitionBitOffset();
+  const auto bitOffset = spillInputPartitionIds_.begin()->partitionBitOffset();
   auto search = offsetToJoinBits->find(bitOffset);
   BOLT_CHECK(search != offsetToJoinBits->end());
   LOG(INFO) << __FUNCTION__
@@ -436,8 +444,7 @@ void HashProbe::maybeSetupSpillInput(
       spillConfig.maxFileSize);
   spiller_->setSpillConfig(&spillConfig);
 
-  // Set the spill partitions to the corresponding ones at the build side. The
-  // hash probe operator itself won't trigger any spilling.
+  // Spilled probe partitions must match the spilled build partitions.
   spiller_->setPartitionsSpilled(toPartitionNumSet(spillInputPartitionIds_));
 
   spillHashFunction_ = std::make_unique<HashPartitionFunction>(
@@ -445,6 +452,13 @@ void HashProbe::maybeSetupSpillInput(
   spillInputIndicesBuffers_.resize(spillHashFunction_->numPartitions());
   rawSpillInputIndicesBuffers_.resize(spillHashFunction_->numPartitions());
   numSpillInputs_.resize(spillHashFunction_->numPartitions(), 0);
+
+  if (noMoreSpillInput_) {
+    // A peer at the barrier has no more input, but must register an empty
+    // probe partition for every spilled build partition.
+    spiller_->finishSpill(spillPartitionSet_);
+    recordSpillStats();
+  }
 }
 
 void HashProbe::asyncWaitForHashTable() {
@@ -473,6 +487,7 @@ void HashProbe::asyncWaitForHashTable() {
 
   table_ = std::move(hashBuildResult->table);
   BOLT_CHECK_NOT_NULL(table_);
+  canSpillCurrentTable_ = joinBridge_->canSpillHashTable();
 
   maybeSetupSpillInput(
       hashBuildResult->restoredPartitionId,
@@ -543,15 +558,18 @@ void HashProbe::prepareForSpillRestore() {
   spillInputPartitionIds_.clear();
   lastProbeIterator_.reset();
 
+  finishProbeRound();
+}
+
+void HashProbe::finishProbeRound() {
   BOLT_CHECK(promises_.empty() || lastProber_);
   if (!lastProber_) {
     return;
   }
   lastProber_ = false;
-  // Notify the hash build operators to build the next hash table.
   joinBridge_->probeFinished();
 
-  // Wake up the peer hash probe operators to wait for table build.
+  // Let peers wait for the next build table or finish the join.
   auto promises = std::move(promises_);
   for (auto& promise : promises) {
     promise.setValue();
@@ -565,7 +583,7 @@ void HashProbe::addSpillInput() {
     return;
   }
   if (FOLLY_UNLIKELY(!spillInputReader_->nextBatch(input_))) {
-    recordSpillReadStats();
+    recordSpillReadStats(*spillInputReader_);
     if (probeRangePartition_ && needLastProbeSideOutput()) {
       spillMatchFlagReader_.reset();
       if (matchFlagSpiller_) {
@@ -653,6 +671,7 @@ void HashProbe::prepareInputIndicesBuffers(
   BOLT_DCHECK(spillEnabled());
   const auto maxIndicesBufferBytes = numInput * sizeof(vector_size_t);
   if (nonSpillInputIndicesBuffer_ == nullptr ||
+      !nonSpillInputIndicesBuffer_->isMutable() ||
       nonSpillInputIndicesBuffer_->size() < maxIndicesBufferBytes) {
     nonSpillInputIndicesBuffer_ = allocateIndices(numInput, pool());
     rawNonSpillInputIndicesBuffer_ =
@@ -680,12 +699,11 @@ BlockingReason HashProbe::isBlocked(ContinueFuture* future) {
       break;
     case ProbeOperatorState::kRunning:
       BOLT_CHECK_NOT_NULL(table_);
-      if (spillInputReader_ != nullptr) {
+      if (spillInputReader_ != nullptr && !hasSpilledOutput()) {
         addSpillInput();
       }
       break;
     case ProbeOperatorState::kWaitForPeers:
-      BOLT_CHECK(hasMoreSpillData());
       if (!future_.valid()) {
         setRunning();
       }
@@ -858,7 +876,9 @@ void HashProbe::addInput(RowVectorPtr input) {
   results_.reset(*lookup_);
 }
 
-void HashProbe::prepareOutput(vector_size_t size) {
+void HashProbe::prepareOutput(
+    vector_size_t size,
+    memory::MemoryPool* outputPool) {
   // Try to reuse memory for the output vectors that contain build-side data.
   // We expect output vectors containing probe-side data to be null (reset in
   // clearProjectedOutput(). BaseVector::prepareForReuse keeps null
@@ -868,7 +888,7 @@ void HashProbe::prepareOutput(vector_size_t size) {
     BaseVector::prepareForReuse(output, size);
     output_ = std::static_pointer_cast<RowVector>(output);
   } else {
-    output_ = BaseVector::create<RowVector>(outputType_, size, pool());
+    output_ = BaseVector::create<RowVector>(outputType_, size, outputPool);
   }
 }
 
@@ -893,13 +913,16 @@ VectorPtr createConstantFalse(vector_size_t size, memory::MemoryPool* pool) {
 }
 } // namespace
 
-void HashProbe::fillLeftSemiProjectMatchColumn(vector_size_t size) {
+void HashProbe::fillLeftSemiProjectMatchColumn(
+    vector_size_t size,
+    memory::MemoryPool* outputPool) {
   if (emptyBuildSide()) {
     // Build side is empty or all rows have null join keys.
     if (nullAware_ && buildSideHasNullKeys_) {
-      matchColumn() = BaseVector::createNullConstant(BOOLEAN(), size, pool());
+      matchColumn() =
+          BaseVector::createNullConstant(BOOLEAN(), size, outputPool);
     } else {
-      matchColumn() = createConstantFalse(size, pool());
+      matchColumn() = createConstantFalse(size, outputPool);
     }
   } else {
     auto flatMatch = matchColumn()->as<FlatVector<bool>>();
@@ -937,8 +960,8 @@ void HashProbe::fillLeftSemiProjectMatchColumn(vector_size_t size) {
   }
 }
 
-void HashProbe::fillOutput(vector_size_t size) {
-  prepareOutput(size);
+void HashProbe::fillOutput(vector_size_t size, memory::MemoryPool* outputPool) {
+  prepareOutput(size, outputPool);
   for (auto projection : projectedInputColumns_) {
     ensureLoadedIfNotAtEnd(projection.inputChannel);
   }
@@ -951,7 +974,7 @@ void HashProbe::fillOutput(vector_size_t size) {
       output_->children());
 
   if (isLeftSemiProjectJoin(joinType_)) {
-    fillLeftSemiProjectMatchColumn(size);
+    fillLeftSemiProjectMatchColumn(size, outputPool);
   } else {
     bool wrapInDictionary = false;
     std::map<int64_t, int16_t> addrToIndex;
@@ -967,7 +990,7 @@ void HashProbe::fillOutput(vector_size_t size) {
       }
       // get dictionary raw value
       RowVectorPtr dictOutput = std::static_pointer_cast<RowVector>(
-          BaseVector::create(outputType_, numDistinct, pool()));
+          BaseVector::create(outputType_, numDistinct, outputPool));
       // Disable sorting when there are probe columns to keep build and probe in
       // sync.
       const bool hasProbeColumns = !projectedInputColumns_.empty();
@@ -975,7 +998,7 @@ void HashProbe::fillOutput(vector_size_t size) {
           table_.get(),
           folly::Range<char**>(distinctRows.data(), numDistinct),
           tableOutputProjections_,
-          pool(),
+          outputPool,
           outputType_->children(),
           dictOutput->children(),
           /*allowSorting=*/!hasProbeColumns,
@@ -983,7 +1006,7 @@ void HashProbe::fillOutput(vector_size_t size) {
 
       // calculate dictionary index
       BufferPtr indexBuffer;
-      auto mapping = initializeRowNumberMapping(indexBuffer, size, pool());
+      auto mapping = initializeRowNumberMapping(indexBuffer, size, outputPool);
       for (auto i = 0; i < size; ++i) {
         mapping[i] = addrToIndex.find((int64_t)(outputTableRows_[i]))->second;
       }
@@ -999,7 +1022,7 @@ void HashProbe::fillOutput(vector_size_t size) {
           table_.get(),
           folly::Range<char**>(outputTableRows_.data(), size),
           tableOutputProjections_,
-          pool(),
+          outputPool,
           outputType_->children(),
           output_->children(),
           /*allowSorting=*/!hasProbeColumns,
@@ -1032,7 +1055,7 @@ bool HashProbe::canWrapInDictionary(
   return (distinctCount < size * 0.6 && nullCount < size / 2);
 }
 
-RowVectorPtr HashProbe::getBuildSideOutput() {
+RowVectorPtr HashProbe::getBuildSideOutput(memory::MemoryPool* outputPool) {
   outputTableRows_.resize(outputBatchSize_);
   int32_t numOut;
   if (isRightSemiFilterJoin(joinType_)) {
@@ -1059,19 +1082,19 @@ RowVectorPtr HashProbe::getBuildSideOutput() {
     return nullptr;
   }
 
-  prepareOutput(numOut);
+  prepareOutput(numOut, outputPool);
 
   // Populate probe-side columns of the output with nulls.
   for (auto projection : projectedInputColumns_) {
     output_->childAt(projection.outputChannel) = BaseVector::createNullConstant(
-        outputType_->childAt(projection.outputChannel), numOut, pool());
+        outputType_->childAt(projection.outputChannel), numOut, outputPool);
   }
 
   extractColumns(
       table_.get(),
       folly::Range<char**>(outputTableRows_.data(), numOut),
       tableOutputProjections_,
-      pool(),
+      outputPool,
       outputType_->children(),
       output_->children());
 
@@ -1080,7 +1103,7 @@ RowVectorPtr HashProbe::getBuildSideOutput() {
     if (noInput_) {
       // Probe side is empty. All rows should return 'match = false', even
       // ones with a null join key.
-      matchColumn() = createConstantFalse(numOut, pool());
+      matchColumn() = createConstantFalse(numOut, outputPool);
     } else {
       table_->rows()->extractProbedFlags(
           outputTableRows_.data(),
@@ -1144,16 +1167,11 @@ void HashProbe::checkStateTransition(ProbeOperatorState state) {
   BOLT_CHECK_NE(state_, state);
   switch (state) {
     case ProbeOperatorState::kRunning:
-      if (!hasMoreSpillData()) {
-        BOLT_CHECK_EQ(state_, ProbeOperatorState::kWaitForBuild);
-      } else {
-        BOLT_CHECK(
-            state_ == ProbeOperatorState::kWaitForBuild ||
-            state_ == ProbeOperatorState::kWaitForPeers)
-      }
+      BOLT_CHECK(
+          state_ == ProbeOperatorState::kWaitForBuild ||
+          state_ == ProbeOperatorState::kWaitForPeers);
       break;
     case ProbeOperatorState::kWaitForPeers:
-      BOLT_CHECK(hasMoreSpillData());
       [[fallthrough]];
     case ProbeOperatorState::kWaitForBuild:
       [[fallthrough]];
@@ -1172,11 +1190,15 @@ RowVectorPtr HashProbe::getOutput() {
   }
   checkRunning();
 
+  if (auto output = readSpilledOutput()) {
+    return output;
+  }
+
   clearProjectedOutput();
   if (!input_) {
     if (!hasMoreInput()) {
       if (needLastProbe() && lastProber_) {
-        auto output = getBuildSideOutput();
+        auto output = getBuildSideOutput(pool());
         if (output != nullptr) {
           return output;
         }
@@ -1185,14 +1207,21 @@ RowVectorPtr HashProbe::getOutput() {
         prepareForSpillRestore();
         asyncWaitForHashTable();
       } else {
+        if (canSpillCurrentTable_) {
+          finishProbeRound();
+        }
         setState(ProbeOperatorState::kFinish);
         resetHashTable();
       }
-      return nullptr;
     }
     return nullptr;
   }
+  return getOutputForInput(nullptr);
+}
 
+RowVectorPtr HashProbe::getOutputForInput(core::ExecCtx* outputCtx) {
+  BOLT_CHECK_NOT_NULL(input_);
+  auto* outputPool = outputCtx ? outputCtx->pool() : pool();
   const auto inputSize = input_->size();
 
   if (replacedWithDynamicFilter_) {
@@ -1214,8 +1243,8 @@ RowVectorPtr HashProbe::getOutput() {
   const auto maxOutputBatchRows =
       (isLeftSemiOrAntiJoinNoFilter || emptyBuildSide) ? inputSize
                                                        : outputBatchSize_;
-  auto mapping =
-      initializeRowNumberMapping(outputRowMapping_, maxOutputBatchRows, pool());
+  auto mapping = initializeRowNumberMapping(
+      outputRowMapping_, maxOutputBatchRows, outputPool);
   outputTableRows_.resize(maxOutputBatchRows);
 
   int32_t numOutputRows = 0;
@@ -1223,7 +1252,7 @@ RowVectorPtr HashProbe::getOutput() {
       filter_ && isLeftSemiProjectJoin(joinType_) && nullAware_;
   if (filter_) {
     initializeRowNumberMapping(
-        accumulatedRowMapping_, maxOutputBatchRows, pool());
+        accumulatedRowMapping_, maxOutputBatchRows, outputPool);
     accumulatedTableRows_.resize(maxOutputBatchRows);
     if (accumulateIsNullFlags) {
       leftSemiProjectIsNull_.resize(maxOutputBatchRows);
@@ -1280,7 +1309,7 @@ RowVectorPtr HashProbe::getOutput() {
     } else {
       if (filter_ && !outputRowMapping_->unique()) {
         mapping = initializeRowNumberMapping(
-            outputRowMapping_, maxOutputBatchRows, pool());
+            outputRowMapping_, maxOutputBatchRows, outputPool);
       }
       const auto remainingCapacity = maxOutputBatchRows - numOutputRows;
       BOLT_CHECK_GE(remainingCapacity, 0);
@@ -1313,7 +1342,7 @@ RowVectorPtr HashProbe::getOutput() {
       }
       if (numOutputRows > 0) {
         flushAccumulatedResults();
-        fillOutput(numOutputRows);
+        fillOutput(numOutputRows, outputPool);
         input_ = nullptr;
         return output_;
       }
@@ -1323,7 +1352,7 @@ RowVectorPtr HashProbe::getOutput() {
     BOLT_CHECK_LE(numJoinedRows, maxOutputBatchRows);
 
     const auto numJoinedRowsAfterFilter =
-        evalFilter(numJoinedRows, numOutputRows, maxOutputBatchRows);
+        evalFilter(numJoinedRows, numOutputRows, maxOutputBatchRows, outputCtx);
 
     if (numJoinedRowsAfterFilter == 0) {
       if (emptyBuildSide) {
@@ -1352,7 +1381,7 @@ RowVectorPtr HashProbe::getOutput() {
     }
 
     if (!filter_) {
-      fillOutput(numJoinedRowsAfterFilter);
+      fillOutput(numJoinedRowsAfterFilter, outputPool);
       if (isLeftSemiOrAntiJoinNoFilter || emptyBuildSide) {
         input_ = nullptr;
       }
@@ -1369,7 +1398,7 @@ RowVectorPtr HashProbe::getOutput() {
         mergeAndSpillProbeMatchFlags();
       }
       flushAccumulatedResults();
-      fillOutput(numOutputRows);
+      fillOutput(numOutputRows, outputPool);
       if (inputExhausted) {
         input_ = nullptr;
       }
@@ -1378,7 +1407,9 @@ RowVectorPtr HashProbe::getOutput() {
   }
 }
 
-RowVectorPtr HashProbe::fillFilterInput(vector_size_t size) {
+RowVectorPtr HashProbe::fillFilterInput(
+    vector_size_t size,
+    memory::MemoryPool* outputPool) {
   std::vector<VectorPtr> filterColumns(filterInputType_->size());
   for (auto projection : filterInputProjections_) {
     if (nullAware_ ||
@@ -1412,24 +1443,25 @@ RowVectorPtr HashProbe::fillFilterInput(vector_size_t size) {
       table_.get(),
       folly::Range<char**>(outputTableRows_.data(), size),
       filterTableProjections_,
-      pool(),
+      outputPool,
       filterInputType_->children(),
       filterColumns,
       /*allowSorting=*/true,
       /*mayHaveNullRows=*/joinIncludesMissesFromLeft(joinType_));
 
   return std::make_shared<RowVector>(
-      pool(), filterInputType_, nullptr, size, std::move(filterColumns));
+      outputPool, filterInputType_, nullptr, size, std::move(filterColumns));
 }
 
 void HashProbe::prepareFilterRowsForNullAwareJoin(
     const RowVector* filterInput,
     vector_size_t numRows,
-    bool filterPropagateNulls) {
+    bool filterPropagateNulls,
+    memory::MemoryPool* outputPool) {
   BOLT_CHECK_LE(numRows, kBatchSize);
   if (filterTableInput_ == nullptr) {
     filterTableInput_ =
-        BaseVector::create<RowVector>(filterInputType_, kBatchSize, pool());
+        BaseVector::create<RowVector>(filterInputType_, kBatchSize, outputPool);
   }
 
   if (FOLLY_UNLIKELY(!filterInputRows_.hasSelections())) {
@@ -1659,7 +1691,8 @@ SelectivityVector HashProbe::evalFilterForNullAwareJoin(
 int32_t HashProbe::evalFilter(
     int32_t numRows,
     vector_size_t outputOffset,
-    vector_size_t maxOutputBatchRows) {
+    vector_size_t maxOutputBatchRows,
+    core::ExecCtx* outputCtx) {
   if (!filter_) {
     return numRows;
   }
@@ -1690,19 +1723,21 @@ int32_t HashProbe::evalFilter(
     filterInputRows_.updateBounds();
   }
 
+  auto* execCtx = outputCtx ? outputCtx : operatorCtx_->execCtx();
   if (FOLLY_LIKELY(filterInputRows_.hasSelections())) {
-    auto filterInput = fillFilterInput(numRows);
+    auto filterInput = fillFilterInput(numRows, execCtx->pool());
     if (nullAware_) {
       prepareFilterRowsForNullAwareJoin(
-          filterInput.get(), numRows, filterPropagateNulls);
+          filterInput.get(), numRows, filterPropagateNulls, execCtx->pool());
     }
 
-    EvalCtx evalCtx(operatorCtx_->execCtx(), filter_.get(), filterInput.get());
+    EvalCtx evalCtx(execCtx, filter_.get(), filterInput.get());
     filter_->eval(0, 1, true, filterInputRows_, evalCtx, filterResult_);
 
     decodedFilterResult_.decode(*filterResult_[0], filterInputRows_);
   } else if (nullAware_) {
-    prepareFilterRowsForNullAwareJoin(nullptr, numRows, filterPropagateNulls);
+    prepareFilterRowsForNullAwareJoin(
+        nullptr, numRows, filterPropagateNulls, execCtx->pool());
   }
 
   int32_t numPassed = 0;
@@ -1913,6 +1948,10 @@ void HashProbe::ensureLoaded(column_index_t channel, bool forceLoaded) {
 
 void HashProbe::noMoreInput() {
   Operator::noMoreInput();
+  if (pendingOutputSpillStats_.spilledFiles > 0) {
+    Operator::recordSpillStats(pendingOutputSpillStats_);
+    pendingOutputSpillStats_ = {};
+  }
   noMoreInputInternal();
 }
 
@@ -1931,9 +1970,9 @@ void HashProbe::noMoreInputInternal() {
     recordSpillStats();
   }
 
-  // Setup spill partition data.
-  const bool hasSpillData = hasMoreSpillData();
-  if (!needLastProbe() && !hasSpillData) {
+  // Keep early peers at the barrier while the current table can be spilled.
+  const bool waitForPeers = hasMoreSpillData() || canSpillCurrentTable_;
+  if (!needLastProbe() && !waitForPeers) {
     return;
   }
 
@@ -1944,22 +1983,34 @@ void HashProbe::noMoreInputInternal() {
   if (!operatorCtx_->task()->allPeersFinished(
           planNodeId(),
           operatorCtx_->driver(),
-          hasSpillData ? &future_ : nullptr,
-          hasSpillData ? promises_ : promises,
+          waitForPeers ? &future_ : nullptr,
+          waitForPeers ? promises_ : promises,
           peers)) {
-    if (hasSpillData) {
+    if (waitForPeers) {
       BOLT_CHECK(future_.valid());
       setState(ProbeOperatorState::kWaitForPeers);
     }
     DCHECK(promises.empty());
     return;
   }
-  // NOTE: if 'hasSpillData' is false, then this is the last built table to
-  // probe. Correspondingly, the hash probe operator except the last one can
-  // simply finish its processing without waiting the other peers to reach the
-  // barrier.
+  // Without a peer barrier, other probers can finish independently.
   BOLT_CHECK(promises.empty());
-  BOLT_CHECK(hasSpillData || peers.empty());
+  BOLT_CHECK(waitForPeers || peers.empty());
+  if (isRightSemiProjectJoin(joinType_) && canSpillCurrentTable_) {
+    // Restored partitions can choose a different last prober. Carry the
+    // original probe-wide input and null-key state across all peer rounds.
+    for (const auto& peer : peers) {
+      const auto* probe =
+          static_cast<const HashProbe*>(peer->findOperator(operatorId()));
+      noInput_ &= probe->noInput_;
+      probeSideHasNullKeys_ |= probe->probeSideHasNullKeys_;
+    }
+    for (const auto& peer : peers) {
+      auto* probe = static_cast<HashProbe*>(peer->findOperator(operatorId()));
+      probe->noInput_ = noInput_;
+      probe->probeSideHasNullKeys_ = probeSideHasNullKeys_;
+    }
+  }
   lastProber_ = true;
 }
 
@@ -1971,14 +2022,12 @@ void HashProbe::recordSpillStats() {
   Operator::recordSpillStats(spillStats);
 }
 
-void HashProbe::recordSpillReadStats() {
-  if (spillInputReader_) {
-    common::SpillReadStats spillReadStats;
-    spillReadStats.spillReadTimeUs = spillInputReader_->getSpillReadTime();
-    spillReadStats.spillDecompressTimeUs =
-        spillInputReader_->getSpillDecompressTime();
-    Operator::recordSpillReadStats(spillReadStats);
-  }
+void HashProbe::recordSpillReadStats(
+    const UnorderedStreamReader<BatchStream>& reader) {
+  common::SpillReadStats stats;
+  stats.spillReadTimeUs = reader.getSpillReadTime();
+  stats.spillDecompressTimeUs = reader.getSpillDecompressTime();
+  Operator::recordSpillReadStats(stats);
 }
 
 bool HashProbe::isFinished() {
@@ -1997,6 +2046,174 @@ void HashProbe::setRunning() {
   setState(ProbeOperatorState::kRunning);
 }
 
+bool HashProbe::canReclaim() const {
+  return spillEnabled() &&
+      !(nullAware_ &&
+        (isAntiJoin(joinType_) || isLeftSemiProjectJoin(joinType_))) &&
+      !operatorCtx_->task()->isGroupedExecution() &&
+      !operatorCtx_->driverCtx()->queryConfig().morselDrivenEnabled();
+}
+
+bool HashProbe::canSpillTable() const {
+  return table_ != nullptr && table_->numDistinct() > 0 &&
+      spiller_ == nullptr && !probeRangePartition_ && dynamicFilters_.empty() &&
+      !canReplaceWithDynamicFilter_ && !hasSpilledOutput();
+}
+
+bool HashProbe::nonReclaimableState() const {
+  return (state_ != ProbeOperatorState::kRunning &&
+          state_ != ProbeOperatorState::kWaitForPeers) ||
+      nonReclaimableSection_ || !canSpillTable();
+}
+
+void HashProbe::reclaim(
+    uint64_t /*targetBytes*/,
+    memory::MemoryReclaimer::Stats& stats) {
+  if (!canReclaim() || !joinBridge_->canSpillHashTable()) {
+    return;
+  }
+  const auto& task = operatorCtx_->task();
+  BOLT_CHECK(task->pauseRequested());
+  const auto operators =
+      task->findPeerOperators(operatorCtx_->driverCtx()->pipelineId, this);
+  BOLT_CHECK(!operators.empty());
+
+  bool hasMoreProbeInput = false;
+  for (auto* op : operators) {
+    auto* probe = static_cast<HashProbe*>(op);
+    if (probe->table_ != table_ || probe->nonReclaimableState()) {
+      ++stats.numNonReclaimableAttempts;
+      RECORD_METRIC_VALUE(kMetricMemoryNonReclaimableCount);
+      return;
+    }
+    hasMoreProbeInput |= probe->hasMoreInput();
+  }
+
+  for (auto* op : operators) {
+    auto* probe = static_cast<HashProbe*>(op);
+    RuntimeStatWriterScopeGuard statsWriterGuard(probe);
+    probe->spillPendingOutput();
+    probe->clearBuffers();
+    probe->pool()->release();
+  }
+
+  // Probed flags must include matches from pending input before spilling the
+  // build rows. If all input is exhausted, all remaining output is already
+  // spilled and the table can simply be discarded.
+  if (hasMoreProbeInput) {
+    auto [partitions, offsetToJoinBits] = joinBridge_->spillHashTable(table_);
+    BOLT_CHECK(!partitions.empty());
+    const auto ids = toSpillPartitionIdSet(partitions);
+    for (auto* op : operators) {
+      static_cast<HashProbe*>(op)->setupInputSpiller(ids, offsetToJoinBits);
+    }
+    joinBridge_->appendSpilledHashTablePartitions(
+        std::move(partitions), offsetToJoinBits);
+  }
+
+  table_->clear(true);
+  for (auto* rows : table_->allRows()) {
+    rows->pool()->release();
+  }
+}
+
+void HashProbe::spillPendingOutput() {
+  const bool spillBuildOutput =
+      !hasMoreInput() && needLastProbe() && lastProber_;
+  if (input_ == nullptr && !spillBuildOutput) {
+    return;
+  }
+  BOLT_CHECK(!hasSpilledOutput());
+  Operator::NonReclaimableSectionGuard guard(this);
+  auto* spillPool = memory::spillMemoryPool();
+  core::ExecCtx outputCtx(spillPool, operatorCtx_->task()->queryCtx().get());
+  // The downstream consumer may still hold the previous output. Build the
+  // next batch and filter temporaries with the same workspace as the spiller.
+  clearOutputBuffers();
+  auto clearSpillOutput = folly::makeGuard([this] { clearOutputBuffers(); });
+  const auto& config = spillConfig_.value();
+  std::unique_ptr<Spiller> outputSpiller;
+  const auto spill = [&](const RowVectorPtr& output) {
+    if (outputSpiller == nullptr) {
+      outputSpiller = std::make_unique<Spiller>(
+          Spiller::Type::kHashJoinProbe,
+          outputType_,
+          HashBitRange{},
+          &config,
+          config.maxFileSize);
+      outputSpiller->setPartitionsSpilled({0});
+    }
+    for (const auto& child : output->children()) {
+      child->loadedVector();
+    }
+    outputSpiller->spill(0, output);
+  };
+  while (input_ != nullptr) {
+    clearProjectedOutput();
+    if (auto output = getOutputForInput(&outputCtx)) {
+      spill(output);
+    }
+    // Right semi joins only mark build rows while processing input, so a
+    // null return does not imply the input batch has been consumed.
+  }
+  if (spillBuildOutput) {
+    while (auto output = getBuildSideOutput(spillPool)) {
+      spill(output);
+    }
+  }
+
+  if (outputSpiller != nullptr) {
+    spilledOutput_.emplace(outputSpiller->finishSpill());
+    if (noMoreInput_) {
+      Operator::recordSpillStats(outputSpiller->stats());
+    } else {
+      pendingOutputSpillStats_ += outputSpiller->stats();
+    }
+  }
+}
+
+RowVectorPtr HashProbe::readSpilledOutput() {
+  if (spilledOutput_.has_value()) {
+    BOLT_CHECK_NULL(spillOutputReader_);
+    spillOutputReader_ = spilledOutput_->createUnorderedReader(
+        pool(), spillConfig_->spillUringEnabled);
+    spilledOutput_.reset();
+  }
+  if (spillOutputReader_ == nullptr) {
+    return nullptr;
+  }
+  RowVectorPtr output;
+  if (spillOutputReader_->nextBatch(output)) {
+    return output;
+  }
+
+  recordSpillReadStats(*spillOutputReader_);
+  spillOutputReader_.reset();
+  return nullptr;
+}
+
+void HashProbe::clearBuffers() {
+  results_ = {};
+  lastProbeIterator_.reset();
+  nonSpillInputIndicesBuffer_.reset();
+  spillInputIndicesBuffers_.clear();
+  clearOutputBuffers();
+}
+
+void HashProbe::clearOutputBuffers() {
+  outputRowMapping_.reset();
+  output_.reset();
+  accumulatedRowMapping_.reset();
+  accumulatedTableRows_.clear();
+  filterTableInput_.reset();
+  for (auto& result : filterResult_) {
+    result.reset();
+  }
+  for (auto& result : filterTableResult_) {
+    result.reset();
+  }
+}
+
 void HashProbe::close() {
   Operator::close();
 
@@ -2005,14 +2222,11 @@ void HashProbe::close() {
   spiller_.reset();
   matchFlagSpiller_.reset();
   table_.reset();
-  outputRowMapping_.reset();
-  accumulatedRowMapping_.reset();
-  accumulatedTableRows_.clear();
-  output_.reset();
-  nonSpillInputIndicesBuffer_.reset();
-  spillInputIndicesBuffers_.clear();
   spillInputReader_.reset();
+  spilledOutput_.reset();
+  spillOutputReader_.reset();
   spillMatchFlagReader_.reset();
+  clearBuffers();
 }
 
 void HashProbe::updateAndSpillProbeMatchFlags(

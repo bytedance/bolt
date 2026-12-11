@@ -30,11 +30,19 @@
 
 #pragma once
 
+#include <functional>
+#include <utility>
+
 #include "bolt/exec/HashTable.h"
 #include "bolt/exec/JoinBridge.h"
 #include "bolt/exec/MemoryReclaimer.h"
 #include "bolt/exec/Spill.h"
 namespace bytedance::bolt::exec {
+
+// The returned bit map must remain valid for the published table's probe round.
+using HashJoinTableSpillFunc =
+    std::function<std::pair<SpillPartitionSet, SpillOffsetToBitsSet>(
+        const std::shared_ptr<BaseHashTable>&)>;
 
 /// Hands over a hash table from a multi-threaded build pipeline to a
 /// multi-threaded probe pipeline. This is owned by shared_ptr by all the build
@@ -51,14 +59,27 @@ class HashJoinBridge : public JoinBridge {
   void addBuilder();
 
   /// 'spillPartitionSet' contains the spilled partitions while building
-  /// 'table'. The function returns true if there is spill data to restore
-  /// after HashProbe operators process 'table', otherwise false. This only
-  /// applies if the disk spilling is enabled.
+  /// 'table'. Returns true if builders should wait for the probe side because
+  /// there are spilled partitions or 'tableSpillFunc' can spill the table.
   bool setHashTable(
       std::shared_ptr<BaseHashTable> table,
       SpillPartitionSet spillPartitionSet,
       bool hasNullKeys,
-      SpillOffsetToBitsSet offsetToJoinBits = nullptr);
+      SpillOffsetToBitsSet offsetToJoinBits = nullptr,
+      HashJoinTableSpillFunc tableSpillFunc = {});
+
+  /// Returns whether the published table can be spilled and its builders will
+  /// wait for probe to finish.
+  bool canSpillHashTable();
+
+  /// Spills the current table on behalf of the paused probe operators.
+  std::pair<SpillPartitionSet, SpillOffsetToBitsSet> spillHashTable(
+      const std::shared_ptr<BaseHashTable>& table);
+
+  /// Registers the table partitions spilled during probing for later restore.
+  void appendSpilledHashTablePartitions(
+      SpillPartitionSet spillPartitionSet,
+      SpillOffsetToBitsSet offsetToJoinBits);
 
   void setAntiJoinHasNullKeys();
 
@@ -138,6 +159,8 @@ class HashJoinBridge : public JoinBridge {
   uint32_t numBuilders_{0};
 
   std::optional<HashBuildResult> buildResult_;
+
+  HashJoinTableSpillFunc tableSpillFunc_{nullptr};
 
   // restoringSpillPartitionXxx member variables are populated by the
   // bridge itself. When probe side finished processing, the bridge picks the
