@@ -37,6 +37,7 @@
 #include "bolt/dwio/common/ReaderFactory.h"
 #include "bolt/dwio/common/SelectiveColumnReader.h"
 #include "bolt/dwio/parquet/reader/Metadata.h"
+#include "bolt/dwio/parquet/reader/ParquetReaderCast.h"
 #include "bolt/dwio/parquet/reader/ParquetTypeWithId.h"
 #include "bolt/dwio/parquet/reader/Statistics.h"
 #include "bolt/dwio/parquet/thrift/codegen/parquet_types.h"
@@ -47,9 +48,6 @@ class BufferedInput;
 
 } // namespace bytedance::bolt::dwio::common
 namespace bytedance::bolt::parquet {
-
-inline constexpr const char* kParquetTypeMappingErrorPrefix =
-    "ParquetReader::convertType() cannot convert column.";
 
 enum class ParquetMetricsType { HEADER, FILE_METADATA, FILE, BLOCK, TEST };
 

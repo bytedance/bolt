@@ -29,6 +29,9 @@
 #include "bolt/common/base/Exceptions.h"
 #include "bolt/common/base/NumberParsing.h"
 #include "bolt/connectors/hive/storage_adapters/hdfs/StorageException.h"
+#include "bolt/dwio/dwrf/utils/ProtoUtils.h"
+#include "bolt/dwio/parquet/reader/ParquetReaderCast.h"
+#include "bolt/type/filter/FilterBase.h"
 
 class IgnoreCorruptFileHelper {
  public:
@@ -99,16 +102,22 @@ class IgnoreCorruptFileHelper {
       std::vector<std::string>& exceptionKeyWords,
       bool overrideSet) {
     // only init exceptionSet exactly once
-    if (exceptionStr.empty()) {
-      return;
-    }
     if (!exceptionKeyWords.empty() && !overrideSet) {
       return;
     }
-    exceptionKeyWords.clear();
+    exceptionKeyWords = {
+        "java.io.IOException",
+        "org.apache.hadoop.hdfs.BlockMissingException",
+        bytedance::bolt::parquet::kParquetTypeMappingErrorPrefix,
+        bytedance::bolt::common::kBigintRangeTestBytesRangeErrorPrefix,
+        bytedance::bolt::dwrf::kDwrfProtoParseErrorPrefix};
+    if (exceptionStr.empty()) {
+      return;
+    }
     const char delimiter = exceptionStr.back();
     exceptionStr.pop_back();
-    folly::split(delimiter, exceptionStr, exceptionKeyWords);
+    folly::split(
+        delimiter, exceptionStr, exceptionKeyWords, /*ignoreEmpty=*/true);
     LOG(INFO) << "Split exception str by " << (char)delimiter
               << ", and split result is: "
               << fmt::format("{}", fmt::join(exceptionKeyWords, ", "));
