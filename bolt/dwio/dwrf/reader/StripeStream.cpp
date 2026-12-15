@@ -215,10 +215,12 @@ void StripeStreamsImpl::loadStreams() {
     addStream(stream, streamOffset);
   }
 
-  // update column encoding for each stream
+  // ORC uses the column ordinal. Field 3 is bloomEncoding in ORC and node in
+  // DWRF.
+  const bool isDwrf = format() == DwrfFormat::kDwrf;
   for (uint32_t i = 0; i < stripeFooter.encoding_size(); ++i) {
     auto& e = stripeFooter.encoding(i);
-    auto node = e.has_node() ? e.node() : i;
+    const auto node = isDwrf && e.has_node() ? e.node() : i;
     if (projectedNodes.contains(node)) {
       encodings_[{node, e.has_sequence() ? e.sequence() : 0}] = i;
     }

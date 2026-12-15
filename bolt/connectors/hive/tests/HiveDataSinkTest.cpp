@@ -37,6 +37,7 @@
 #include "bolt/common/config/Config.h"
 #include "bolt/common/testutil/TestValue.h"
 #include "bolt/dwio/common/Options.h"
+#include "bolt/dwio/dwrf/reader/DwrfReader.h"
 #include "bolt/exec/tests/utils/PlanBuilder.h"
 #include "bolt/exec/tests/utils/TempDirectoryPath.h"
 #include "bolt/vector/fuzzer/VectorFuzzer.h"
@@ -969,6 +970,48 @@ DEBUG_ONLY_TEST_F(HiveDataSinkTest, sortWriterFailureTest) {
 
   BOLT_ASSERT_THROW(dataSink->close(), "inject failure");
 }
+
+#ifdef BOLT_ENABLE_ORC
+TEST_F(HiveDataSinkTest, orcWriterProperties) {
+  const auto directory = TempDirectoryPath::create();
+  const auto input = makeRowVector(
+      {"p", "id"},
+      {makeFlatVector<int32_t>({1, 1}), makeFlatVector<int64_t>({2, 3})});
+  const std::vector<std::shared_ptr<const HiveColumnHandle>> columns{
+      partitionKey("p", INTEGER()), regularColumn("id", BIGINT())};
+  const std::unordered_map<std::string, std::string> properties{
+      {"orc.compress.size", "131072"}, {"orc.bloom.filter.columns", "id"}};
+  auto handle = std::make_shared<HiveInsertTableHandle>(
+      columns,
+      makeLocationHandle(directory->path),
+      dwio::common::FileFormat::ORC,
+      nullptr,
+      CompressionKind_ZSTD,
+      properties);
+  HiveDataSink sink(
+      asRowType(input->type()),
+      handle,
+      connectorQueryCtx_.get(),
+      CommitStrategy::kNoCommit,
+      connectorConfig_,
+      queryConfig_);
+  sink.appendData(input);
+  sink.close();
+
+  const auto files = listFiles(directory->path);
+  ASSERT_EQ(files.size(), 1);
+  dwio::common::ReaderOptions options{pool()};
+  options.setFileFormat(dwio::common::FileFormat::ORC);
+  const auto reader = dwrf::DwrfReader::create(
+      std::make_unique<dwio::common::BufferedInput>(
+          std::make_unique<LocalReadFile>(files.front()),
+          options.getMemoryPool()),
+      options);
+  EXPECT_EQ(*reader->rowType(), *ROW({"id"}, {BIGINT()}));
+  EXPECT_EQ(reader->getCompressionBlockSize(), 128 * 1024);
+  EXPECT_EQ(reader->numberOfRows(), 2);
+}
+#endif
 
 #ifdef BOLT_ENABLE_PARQUET
 TEST_F(HiveDataSinkTest, lazyVectorForParquet) {
