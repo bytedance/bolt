@@ -1283,7 +1283,7 @@ class QueryConfig {
   }
 
   bool orderByRadixSortEnabled() const {
-    return get<bool>(kOrderByRadixSortEnabled, false);
+    return get<bool>(kOrderByRadixSortEnabled, true);
   }
 
   bool orderByRadixSortFallbackForFloatingPointKeysEnabled() const {
@@ -1618,7 +1618,7 @@ class QueryConfig {
   }
 
   bool simdHashTableEnabled() const {
-    return get<bool>(kSimdHashTableEnabled, false);
+    return get<bool>(kSimdHashTableEnabled, true);
   }
 
   bool isExchangeCompressionEnabled() const {

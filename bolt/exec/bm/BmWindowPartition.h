@@ -76,7 +76,7 @@ std::shared_ptr<const BmWindowPartitionSchema> makeBmWindowPartitionSchema(
     std::vector<TypePtr> logicalTypes,
     const std::vector<column_index_t>& inputMapping);
 
-class BmWindowPartition : public exec::WindowPartition {
+class BmWindowPartition final : public exec::WindowPartition {
  private:
   enum class RowAccessMode {
     kResidentRows,
