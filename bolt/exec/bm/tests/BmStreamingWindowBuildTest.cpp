@@ -3809,6 +3809,40 @@ TEST_F(
   EXPECT_GT(result.bufferManager.spillReadCount, 0);
 }
 
+TEST_F(BmStreamingWindowBuildDiskIoTest, rangeBoundsReadOneChunkAtATime) {
+  constexpr vector_size_t kSize = 12'288;
+  // The 56 MiB input and its full output cannot both fit. f_0 is the
+  // precomputed bound f_1 - 1, including across chunk boundaries.
+  auto batches = makeWideMultiChunkBatches(vectorMaker_, kSize, 512, 0, 'a');
+  const auto result = runSinglePartitionResidentAdmissionTest(
+      pool(),
+      "bm-window-range-output-pressure",
+      96LL << 20,
+      batches,
+      kSize,
+      {"count(d) over (partition by p order by f_1 "
+       "range between f_0 preceding and current row)"},
+      {
+          {core::QueryConfig::kPreferredOutputBatchRows, std::to_string(kSize)},
+          {core::QueryConfig::kMaxOutputBatchRows, std::to_string(kSize)},
+          {core::QueryConfig::kPreferredOutputBatchBytes,
+           std::to_string(64LL << 20)},
+      },
+      [=](const RowVectorPtr& output, vector_size_t /*start*/) {
+        ASSERT_EQ(kSize, output->size());
+        auto* counts = output->childAt(kResidentAdmissionRowNumChannel)
+                           ->asFlatVector<int64_t>();
+        for (vector_size_t row = 0; row < output->size(); ++row) {
+          EXPECT_EQ(row == 0 ? 1 : 2, counts->valueAt(row));
+        }
+      });
+  EXPECT_EQ(0, result.spillWriteBytesAfterInput);
+  EXPECT_EQ(1, result.windowReadPartitions);
+  EXPECT_GT(result.bufferManager.spillWriteBytes, 0);
+  EXPECT_GT(result.bufferManager.spillReadBytes, 0);
+  EXPECT_EQ(0, result.bufferManager.prefetchingBytes);
+}
+
 TEST_F(
     BmStreamingWindowBuildDiskIoTest,
     multiChunkPartitionKeepsFastPathWhenHeadroomSufficient) {

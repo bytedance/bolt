@@ -16,6 +16,7 @@
 
 #include "bolt/exec/bm/BmWindowPartition.h"
 
+#include "bolt/exec/RowContainer.h"
 #include "bolt/exec/WindowFunction.h"
 #include "bolt/exec/bm/tests/BmRowContainerTestBase.h"
 
@@ -24,6 +25,7 @@
 #include <fmt/format.h>
 #include <folly/ScopeGuard.h>
 
+#include <limits>
 #include <numeric>
 
 namespace bytedance::bolt::exec::bm {
@@ -922,6 +924,115 @@ TEST_F(BmRowContainerDiskIoTest, BmWindowPartitionUsesPeerMetadataAfterSpill) {
   EXPECT_EQ(0, stats.loadRowsCalls);
   EXPECT_EQ(0, stats.loadedRows);
 #endif
+}
+
+TEST_F(BmRowContainerTest, windowReadRangeBoundsMatchRowContainer) {
+  constexpr vector_size_t kSize = 3'079;
+  constexpr uint32_t kBlockSize = 32 << 10;
+  // Logical columns are [bound, order key], physical columns are reversed.
+  const std::vector<column_index_t> mapping{1, 0};
+  const auto check = [&](const RowVectorPtr& input, SortOrder order) {
+    const auto& types = input->type()->asRow().children();
+    SCOPED_TRACE(fmt::format(
+        "{} asc={} nullsFirst={}",
+        types[0]->toString(),
+        order.isAscending(),
+        order.isNullsFirst()));
+    const std::vector<std::pair<column_index_t, SortOrder>> sortKeys{
+        {0, order}};
+    RowContainer data(types, pool());
+    data.store(input);
+    std::vector<char*> rows(kSize);
+    RowContainerIterator iterator;
+    ASSERT_EQ(kSize, data.listRows(&iterator, kSize, rows.data()));
+    WindowPartitionImpl<RowFormat::kRowContainer> reference(
+        &data, {rows.data(), rows.size()}, mapping, sortKeys);
+    std::vector<vector_size_t> starts(kSize), ends(kSize);
+    reference.computePeerBuffers(0, kSize, 0, 0, starts.data(), ends.data());
+
+    BmRowContainer container(
+        types,
+        {true, true},
+        1,
+        bufferManager_,
+        MemoryTag::kTesting,
+        kBlockSize,
+        kBlockSize);
+    container.appendBatch(input);
+    auto segment = container.finalizeActiveSegmentResident();
+    const auto ids =
+        container.beginReadOnlyWindowReadSegments({&segment, 1}).listRowIds();
+    vector_size_t split = 1;
+    while (split < kSize &&
+           (ids[split].rowBlockId == ids[split - 1].rowBlockId ||
+            starts[split] == split)) {
+      ++split;
+    }
+    ASSERT_LT(split, kSize) << "Expected a peer group spanning two chunks";
+    auto stats = std::make_shared<window::BmWindowAccessStats>();
+    window::BmWindowPartition partition(
+        &container,
+        pool(),
+        types,
+        makeDescriptor(kSize, segment, false),
+        mapping,
+        sortKeys,
+        stats);
+
+    constexpr vector_size_t kBatch = 53;
+    for (auto start : {0, split - 1, kSize - kBatch}) {
+      for (bool isStart : {false, true}) {
+        const auto* peers = (isStart ? starts : ends).data() + start;
+        for (bool preceding : {false, true}) {
+          SCOPED_TRACE(fmt::format(
+              "row={} start={} preceding={}", start, isStart, preceding));
+          std::vector<vector_size_t> expected(kBatch), actual(kBatch);
+          reference.computeKRangeFrameBounds(
+              isStart, preceding, 0, start, kBatch, peers, expected.data());
+          partition.computeKRangeFrameBounds(
+              isStart, preceding, 0, start, kBatch, peers, actual.data());
+          ASSERT_EQ(expected, actual);
+        }
+      }
+    }
+    EXPECT_EQ(1, stats->windowReadPartitions);
+    EXPECT_EQ(0, bufferManager_->stats().pinnedResidentBytes);
+  };
+
+  for (bool ascending : {false, true}) {
+    for (bool nullsFirst : {false, true}) {
+      const auto isNull = [=](auto i) {
+        return nullsFirst ? i < 7 : i >= kSize - 7;
+      };
+      const auto key = [=](auto i) {
+        return (ascending ? i : kSize - 1 - i) / 7;
+      };
+      // Alternate far, peer, out-of-partition and NULL targets. Inverted
+      // bounds also exercise empty frames.
+      const auto bound = [=](auto i) {
+        return i % 3 == 0 ? -1 : (i % 3 == 1 ? key(i) : kSize);
+      };
+      const auto nullBound = [=](auto i) { return isNull(i) || i % 11 == 0; };
+      const SortOrder order{ascending, nullsFirst};
+      check(
+          makeRowVector(
+              {makeFlatVector<int64_t>(kSize, key, isNull),
+               makeFlatVector<int64_t>(kSize, bound, nullBound)}),
+          order);
+      const auto withNaN = [](int i) {
+        return i >= kSize / 7 - 2 ? std::numeric_limits<double>::quiet_NaN()
+                                  : static_cast<double>(i);
+      };
+      check(
+          makeRowVector({
+              makeFlatVector<double>(
+                  kSize, [=](auto i) { return withNaN(key(i)); }, isNull),
+              makeFlatVector<double>(
+                  kSize, [=](auto i) { return withNaN(bound(i)); }, nullBound),
+          }),
+          order);
+    }
+  }
 }
 
 TEST_F(
