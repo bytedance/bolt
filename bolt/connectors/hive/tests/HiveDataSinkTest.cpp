@@ -41,6 +41,11 @@
 #include "bolt/exec/tests/utils/PlanBuilder.h"
 #include "bolt/exec/tests/utils/TempDirectoryPath.h"
 #include "bolt/vector/fuzzer/VectorFuzzer.h"
+
+#ifdef BOLT_ENABLE_ORC
+#include "bolt/dwio/orc/test/OrcTestUtils.h"
+#endif
+
 namespace bytedance::bolt::connector::hive {
 namespace {
 using namespace bytedance::bolt::common;
@@ -1010,6 +1015,16 @@ TEST_F(HiveDataSinkTest, orcWriterProperties) {
   EXPECT_EQ(*reader->rowType(), *ROW({"id"}, {BIGINT()}));
   EXPECT_EQ(reader->getCompressionBlockSize(), 128 * 1024);
   EXPECT_EQ(reader->numberOfRows(), 2);
+
+  // The partition column is absent from the file, so id has ORC column ID 1.
+  const auto footer = orc::test::firstStripeFooter(*reader);
+  EXPECT_EQ(orc::test::bloomFilterColumns(*footer), std::vector<uint32_t>{1});
+
+  auto rows = reader->createRowReader(dwio::common::RowReaderOptions{});
+  VectorPtr result;
+  ASSERT_EQ(rows->next(2, result), 2);
+  bolt::test::assertEqualVectors(
+      input->childAt(1), result->as<RowVector>()->childAt(0));
 }
 #endif
 

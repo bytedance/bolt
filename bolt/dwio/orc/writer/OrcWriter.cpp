@@ -26,6 +26,9 @@
 #include <arrow/util/compression.h>
 #include <folly/Conv.h>
 #include <folly/String.h>
+#include <cmath>
+#include <limits>
+#include <numbers>
 #include <utility>
 #include "bolt/dwio/common/DataBuffer.h"
 #include "bolt/dwio/common/TypeWithId.h"
@@ -448,6 +451,9 @@ bool ArrowOrcWriter::isCodecAvailable(common::CompressionKind compression) {
 }
 
 void ArrowOrcWriter::close() {
+  if (stream_->closed()) {
+    return;
+  }
   flush();
 
   if (!arrowContext_->writer) {
@@ -536,7 +542,8 @@ BoltOrcWriteOption getOrcOptions(const dwio::common::WriterOptions& options) {
       orcOptions.dictionaryKeySizeThreshold,
       [](auto n) { return n >= 0 && n <= 1; });
   read("orc.row.index.stride", orcOptions.rowIndexStride, [](auto n) {
-    return std::in_range<uint32_t>(n);
+    // Java ORC uses zero to disable indexes and a minimum stride of 1,000.
+    return n == 0 || (n >= 1'000 && std::in_range<uint32_t>(n));
   });
   read("orc.bloom.filter.fpp", orcOptions.bloomFilterFpp, [](auto n) {
     return n > 0 && n < 1;
@@ -550,7 +557,7 @@ BoltOrcWriteOption getOrcOptions(const dwio::common::WriterOptions& options) {
       if (name.empty()) {
         continue;
       }
-      // Like Java ORC, ignore absent fields and include a selected subtree.
+      // Java ORC treats only the entire property "*" as a wildcard.
       const auto* node =
           it->second == "*" ? root.get() : findBloomFilterColumn(*root, name);
       if (node) {
@@ -559,6 +566,18 @@ BoltOrcWriteOption getOrcOptions(const dwio::common::WriterOptions& options) {
         }
       }
     }
+  }
+  if (!orcOptions.bloomFilterColumns.empty()) {
+    // liborc converts the bit count to int32_t before allocating the filter.
+    constexpr auto kLn2 = std::numbers::ln2;
+    const auto bits = -orcOptions.rowIndexStride *
+        std::log(orcOptions.bloomFilterFpp) / (kLn2 * kLn2);
+    BOLT_USER_CHECK_LE(
+        bits,
+        std::numeric_limits<int32_t>::max(),
+        "ORC Bloom filter too large for orc.row.index.stride={} and orc.bloom.filter.fpp={}",
+        orcOptions.rowIndexStride,
+        orcOptions.bloomFilterFpp);
   }
   return orcOptions;
 }

@@ -21,12 +21,15 @@
 #include "bolt/common/base/tests/GTestUtils.h"
 #include "bolt/dwio/common/tests/utils/BatchMaker.h"
 #include "bolt/dwio/dwrf/reader/DwrfReader.h"
+#include "bolt/dwio/orc/test/OrcTestUtils.h"
 #include "bolt/dwio/orc/writer/OrcWriter.h"
 #include "bolt/exec/tests/utils/TempDirectoryPath.h"
 #include "bolt/type/fbhive/HiveTypeParser.h"
 using namespace bytedance::bolt;
 using namespace bytedance::bolt::common;
 using namespace bytedance::bolt::dwio::common;
+using bytedance::bolt::orc::test::bloomFilterColumns;
+using bytedance::bolt::orc::test::firstStripeFooter;
 using namespace bytedance::bolt::orc::writer;
 using namespace bytedance::bolt::dwrf;
 
@@ -122,18 +125,6 @@ class OrcWriterTest : public testing::Test, public test::VectorTestBase {
     writer->write(data);
     writer->close();
     return createLocalReader(path);
-  }
-
-  static std::unique_ptr<proto::orc::StripeFooter> firstStripeFooter(
-      const DwrfReader& reader) {
-    auto* base = reader.testingReaderBase();
-    const auto stripe = reader.getFooter().stripes(0);
-    auto stream = base->getBufferedInput().read(
-        stripe.offset() + stripe.indexLength() + stripe.dataLength(),
-        stripe.footerLength(),
-        LogType::STRIPE_FOOTER);
-    return ProtoUtils::readProto<proto::orc::StripeFooter>(
-        base->createDecompressedStream(std::move(stream), "Stripe footer"));
   }
 
   int fileNumber_{0};
@@ -234,16 +225,60 @@ TEST_F(OrcWriterTest, dictionaryAndBloomFilters) {
   const auto footer = firstStripeFooter(*reader);
   EXPECT_EQ(
       footer->columns(3).kind(), proto::orc::ColumnEncoding::DICTIONARY_V2);
-  std::vector<uint32_t> columns;
-  for (const auto& stream : footer->streams()) {
-    if (stream.kind() == proto::orc::Stream::BLOOM_FILTER_UTF8) {
-      columns.push_back(stream.column());
-    }
-  }
-  EXPECT_THAT(columns, testing::UnorderedElementsAre(2, 3));
+  EXPECT_THAT(bloomFilterColumns(*footer), testing::UnorderedElementsAre(2, 3));
   auto rows = reader->createRowReader(RowReaderOptions{});
   assertReadWithReaderAndExpected(
       asRowType(data->type()), *rows, data, *leafPool_);
+}
+
+TEST_F(OrcWriterTest, bloomFilterColumnSelection) {
+  const auto data = makeRowVector(
+      {"info", "name"},
+      {makeRowVector({"code"}, {makeFlatVector<int64_t>({42})}),
+       makeFlatVector<std::string>({"dog"})});
+  // Match Java ORC, including root (0) and struct (1) streams.
+  const std::map<std::string, std::vector<uint32_t>> cases{
+      {"*", {0, 1, 2, 3}},
+      {" * ", {}},
+      {"name, *", {3}},
+      {"info", {1, 2}},
+      {"info.", {1, 2}},
+      {"info, info.code", {1, 2}},
+      {"name, NAME", {3}}};
+  for (const auto& [columns, expected] : cases) {
+    SCOPED_TRACE(columns);
+    auto reader =
+        writeWithOptions(data, {{"orc.bloom.filter.columns", columns}});
+    EXPECT_THAT(
+        bloomFilterColumns(*firstStripeFooter(*reader)),
+        testing::UnorderedElementsAreArray(expected));
+  }
+}
+
+TEST_F(OrcWriterTest, bloomFilterSizing) {
+  const auto data = makeRowVector({"id"}, {makeFlatVector<int64_t>({42})});
+  std::map<std::string, std::string> options{
+      {"orc.bloom.filter.columns", "id"},
+      {"orc.row.index.stride", "100000000"},
+      {"orc.bloom.filter.fpp", "1e-5"}};
+  BOLT_ASSERT_USER_THROW(
+      writeWithOptions(data, options), "ORC Bloom filter too large");
+
+  options["orc.bloom.filter.columns"] = "missing";
+  auto reader = writeWithOptions(data, options);
+  EXPECT_TRUE(bloomFilterColumns(*firstStripeFooter(*reader)).empty());
+
+  options["orc.bloom.filter.columns"] = "id";
+  options["orc.row.index.stride"] = "0";
+  reader = writeWithOptions(data, options);
+  EXPECT_EQ(reader->strideSize(), 0);
+  EXPECT_TRUE(bloomFilterColumns(*firstStripeFooter(*reader)).empty());
+
+  options["orc.row.index.stride"] = "1000";
+  reader = writeWithOptions(data, options);
+  EXPECT_EQ(reader->strideSize(), 1000);
+  EXPECT_THAT(
+      bloomFilterColumns(*firstStripeFooter(*reader)), testing::ElementsAre(1));
 }
 
 TEST_F(OrcWriterTest, emptyFile) {
@@ -257,6 +292,7 @@ TEST_F(OrcWriterTest, emptyFile) {
       writer->write(BaseVector::create(schema, 0, pool()));
     }
     writer->close();
+    EXPECT_NO_THROW(writer->close());
     auto reader = createLocalReader(path);
     EXPECT_EQ(reader->numberOfRows(), 0);
     EXPECT_EQ(*reader->rowType(), *schema);
@@ -265,10 +301,12 @@ TEST_F(OrcWriterTest, emptyFile) {
 
 TEST_F(OrcWriterTest, invalidWriterOptions) {
   const auto data = makeRowVector({makeFlatVector<int64_t>({42})});
-  const std::map<std::string, std::string> invalid{
+  const std::vector<std::pair<std::string, std::string>> invalid{
       {"orc.stripe.size", "0"},
       {"orc.compress.size", "8388608"},
       {"orc.row.index.stride", "-1"},
+      {"orc.row.index.stride", "999"},
+      {"orc.row.index.stride", "4294967296"},
       {"orc.dictionary.key.threshold", "1.5"},
       {"orc.bloom.filter.fpp", "bad"}};
   for (const auto& entry : invalid) {
@@ -310,6 +348,7 @@ TEST_F(OrcWriterTest, base) {
   auto writer = createLocalWriter(orcTestPath, schema, writerOptions);
   writer->write(data);
   writer->close();
+  EXPECT_NO_THROW(writer->close());
 
   auto reader = createLocalReader(orcTestPath);
   ASSERT_EQ(reader->numberOfRows(), kRows);
