@@ -565,6 +565,31 @@ TEST_F(ParquetPageReaderTest, zeroStreamingWindowUsesLegacyRepDefPath) {
       pageReader.repDefOutputSize(LevelMode::kList, listInfo), kNumValues);
 }
 
+TEST_F(ParquetPageReaderTest, streamingRepDefsRejectNegativeValueCount) {
+  constexpr int32_t kNumValues = -1;
+  const std::vector<std::string> pages{
+      serializePageHeader(makePageHeader(0, 0, kNumValues)),
+      makeDataPageV2(kNumValues, "", "", "", 0, 0)};
+  auto nestedType = makeNestedInt64Type();
+
+  for (size_t i = 0; i < pages.size(); ++i) {
+    SCOPED_TRACE(fmt::format("Data page V{}", i + 1));
+    const auto& page = pages[i];
+    dwio::common::RuntimeStatistics stats;
+    PageReader pageReader(
+        std::make_unique<SeekableArrayInputStream>(page.data(), page.size()),
+        *leafPool_,
+        nestedType.leaf,
+        thrift::CompressionCodec::UNCOMPRESSED,
+        page.size(),
+        &stats,
+        std::make_unique<SeekableArrayInputStream>(page.data(), page.size()));
+
+    BOLT_ASSERT_RUNTIME_THROW(
+        pageReader.decodeRepDefs(1), "Invalid Parquet page value count");
+  }
+}
+
 TEST_F(ParquetPageReaderTest, streamingRepDefsSkipEmptyDataPages) {
   auto emptyV1Header = makePageHeader(0, 0);
   emptyV1Header.data_page_header.__set_num_values(0);
