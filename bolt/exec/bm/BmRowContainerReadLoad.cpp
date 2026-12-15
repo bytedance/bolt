@@ -42,6 +42,24 @@ uint64_t unloadedBytesForChunk(const ChunkData& chunk) {
   return bytes;
 }
 
+uint64_t spilledBytesForChunk(
+    const ChunkData& chunk,
+    const memory::bm::BufferManager& bufferManager) {
+  if (chunk.consumed) {
+    return 0;
+  }
+  uint64_t bytes = (!isPinnedLoaded(chunk.rowBlock) &&
+                    bufferManager.IsSpilled(chunk.rowBlock.block))
+      ? chunk.rowBlock.size
+      : 0;
+  for (const auto& block : chunk.heapBlocks) {
+    if (!isPinnedLoaded(block) && bufferManager.IsSpilled(block.block)) {
+      bytes += block.size;
+    }
+  }
+  return bytes;
+}
+
 } // namespace
 
 uint64_t BmRowContainer::unloadedBytes(
@@ -83,6 +101,22 @@ bool BmRowContainer::canBulkRead(
   return reserved;
 }
 
+bool BmRowContainer::canKeepActiveSegmentResident(PartitionId partition) const {
+  const auto [liveChunks, totalBytes] =
+      segments_.activeSegmentLiveChunksAndBytes(partition);
+  if (liveChunks <= 1) {
+    return true;
+  }
+  const auto* context = exec::driverThreadContext();
+  const auto* driverCtx = context != nullptr ? context->driverCtx() : nullptr;
+  const auto guard = driverCtx != nullptr
+      ? driverCtx->task->maybeScopedDisableMemoryExpansion()
+      : std::nullopt;
+  const auto reserved = allocationPool_->maybeReserve(totalBytes);
+  allocationPool_->release();
+  return reserved;
+}
+
 void BmRowContainer::ensureSegmentsLoaded(
     folly::Range<const SegmentId*> segments) {
   validateSegments(segments);
@@ -105,7 +139,7 @@ void BmRowContainer::ensureChunksLoaded(
   uint64_t bytes = 0;
   for (auto* chunk : chunks) {
     BOLT_CHECK_NOT_NULL(chunk);
-    bytes += unloadedBytesForChunk(*chunk);
+    bytes += spilledBytesForChunk(*chunk, *bufferManager_);
   }
 
   const bool reserved = bytes == 0 || allocationPool_->maybeReserve(bytes);

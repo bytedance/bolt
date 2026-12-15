@@ -24,6 +24,7 @@
 #include <vector>
 
 #include <fmt/format.h>
+#include <folly/ScopeGuard.h>
 #include <gtest/gtest.h>
 
 namespace bytedance::bolt::memory::bm {
@@ -98,6 +99,45 @@ TEST(BufferManagerExecutionMemoryPoolTest, AutomaticSpillerReclaimsBmBlocks) {
 
   auto repin = bm->Pin(blocks.front());
   EXPECT_EQ(1, repin.Ptr()[0]);
+}
+
+TEST(BufferManagerExecutionMemoryPoolTest, BatchPinProtectsLaterResidentBlock) {
+  constexpr size_t kBlockSize = 4 << 20;
+  SparkListenableArbitratorContext context{
+      SparkListenableArbitratorContextOptions{
+          .name = "bm-mixed-batch-pin",
+          .memoryLimitBytes = 3 * kBlockSize,
+          .sessionConf = {}}};
+  context.installAutomaticReclaimSpill();
+  auto root = context.rootPool();
+  auto bm = makeBufferManager(*root, "mixed-batch-pin");
+
+  // Queue block 1 before block 2. Only block 2 is outside the requested batch.
+  std::vector<std::shared_ptr<BlockHandle>> blocks;
+  for (int i = 0; i < 3; ++i) {
+    auto handle = bm->Allocate(kBlockSize, MemoryTag::kTesting);
+    handle.Ptr()[0] = i + 1;
+    blocks.push_back(handle.block());
+  }
+  try {
+    ASSERT_EQ(kBlockSize, bm->Reclaim(kBlockSize));
+  } catch (const std::exception& e) {
+    if (IsIoUringUnavailable(e)) {
+      GTEST_SKIP() << e.what();
+    }
+    throw;
+  }
+  bm->ReleaseUnusedReservation();
+  auto pressure = root->addLeafChild("pressure");
+  auto* allocation = pressure->allocate(kBlockSize);
+  auto release =
+      folly::makeGuard([&] { pressure->free(allocation, kBlockSize); });
+
+  auto handles = bm->BatchPin(std::span(blocks).first(2));
+  EXPECT_EQ(1, handles[0].Ptr()[0]);
+  EXPECT_EQ(2, handles[1].Ptr()[0]);
+  EXPECT_TRUE(bm->IsSpilled(blocks[2]));
+  EXPECT_EQ(kBlockSize, bm->stats().spillReadBytes);
 }
 
 } // namespace bytedance::bolt::memory::bm

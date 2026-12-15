@@ -1098,6 +1098,42 @@ TEST_F(BmRowContainerDiskIoTest, ScopedRowsPreserveBulkReaderPins) {
   EXPECT_EQ("alpha", result->asFlatVector<StringView>()->valueAt(1).str());
 }
 
+TEST_F(BmRowContainerDiskIoTest, FinalizeResidentReleasesTailChunkFirst) {
+  constexpr uint32_t kRowBlock = 4 << 20;
+  constexpr uint32_t kHeapBlock = 8 << 20;
+  BmRowContainer container(
+      {VARCHAR()},
+      {false},
+      0,
+      bufferManager_,
+      MemoryTag::kTesting,
+      kRowBlock,
+      kHeapBlock,
+      nullptr,
+      kHeapBlock);
+  for (char c : {'a', 'b'}) {
+    container.appendBatch(
+        makeRowVector({makeFlatVector<std::string>({std::string(128, c)})}));
+  }
+  const auto segment = container.finalizeActiveSegmentResident();
+  ASSERT_EQ(2, container.heapTargetSealedChunks());
+  EXPECT_EQ(0, bufferManager_->stats().spillWriteBytes);
+  ASSERT_EQ(kRowBlock, bufferManager_->Reclaim(kRowBlock));
+
+  auto window = container.beginReadOnlyWindowReadSegments({&segment, 1});
+  const auto ids = window.listRowIds();
+  ASSERT_EQ(2, ids.size());
+  for (size_t i = 0; i < ids.size(); ++i) {
+    auto rows = window.loadRowsScoped({&ids[i], 1});
+    EXPECT_EQ(i * kRowBlock, bufferManager_->stats().spillReadBytes);
+    auto result = BaseVector::create(VARCHAR(), 1, pool());
+    container.extractColumnResident(rows.data(), 1, 0, result);
+    EXPECT_EQ(
+        std::string(128, 'a' + i),
+        result->asFlatVector<StringView>()->valueAt(0).str());
+  }
+}
+
 TEST_F(BmRowContainerDiskIoTest, ScopedRowsRollBackLeasesWhenReservationFails) {
   BmRowContainer container(
       {BIGINT(), VARCHAR()},
@@ -1136,6 +1172,52 @@ TEST_F(BmRowContainerDiskIoTest, ScopedRowsRollBackLeasesWhenReservationFails) {
     EXPECT_GT(bufferManager_->stats().pinnedResidentBytes, 0);
   }
   EXPECT_EQ(0, bufferManager_->stats().pinnedResidentBytes);
+}
+
+TEST_F(BmRowContainerDiskIoTest, ScopedReadKeepsResidentHeapOnPartialSpill) {
+  constexpr uint64_t kBlock = 4 << 20;
+  const std::vector<std::string> values{
+      std::string(3 << 20, 'a'),
+      std::string(3 << 20, 'b'),
+      std::string(3 << 20, 'c')};
+  BmRowContainer container(
+      {VARCHAR()},
+      {false},
+      0,
+      bufferManager_,
+      MemoryTag::kTesting,
+      kBlock,
+      kBlock);
+  container.appendBatch(makeRowVector({makeFlatVector<std::string>(values)}));
+  const auto segment = container.finalizeActiveSegmentResident();
+  auto window = container.beginReadOnlyWindowReadSegments({&segment, 1});
+  const auto ids = window.listRowIds();
+
+  // Evict the row block and two of its three heap blocks, leaving one heap
+  // block resident and unpinned.
+  ASSERT_EQ(4 * kBlock, bufferManager_->reclaimableBytes());
+  ASSERT_EQ(3 * kBlock, bufferManager_->Reclaim(3 * kBlock));
+  bufferManager_->ReleaseUnusedReservation();
+  const auto before = bufferManager_->stats();
+
+  // Exactly three blocks fit. An explicit 12 MiB reservation would round up
+  // to 16 MiB (8 MiB growth quantum) and fail.
+  auto pressure = root_->addLeafChild("scoped-read-pressure");
+  const auto bytes = root_->freeBytes() - 3 * kBlock;
+  auto* allocation = pressure->allocate(bytes);
+  auto release = folly::makeGuard([&] { pressure->free(allocation, bytes); });
+
+  auto rows = window.loadRowsScoped({ids.data(), ids.size()});
+  auto result = BaseVector::create(VARCHAR(), rows.size(), pool());
+  container.extractColumnResident(rows.data(), rows.size(), 0, result);
+  ASSERT_EQ(values.size(), rows.size());
+  for (size_t i = 0; i < values.size(); ++i) {
+    EXPECT_EQ(values[i], result->asFlatVector<StringView>()->valueAt(i).str());
+  }
+  EXPECT_EQ(
+      3 * kBlock,
+      bufferManager_->stats().spillReadBytes - before.spillReadBytes);
+  EXPECT_EQ(before.spillWriteBytes, bufferManager_->stats().spillWriteBytes);
 }
 
 TEST_F(BmRowContainerDiskIoTest, CanBulkReadReservesForUnpinnedResidentBlocks) {

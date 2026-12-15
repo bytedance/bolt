@@ -18,6 +18,7 @@
 
 #include "bolt/common/base/Exceptions.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace bytedance::bolt::exec::bm {
@@ -52,6 +53,16 @@ bool chunkIsSpilled(
     }
   }
   return true;
+}
+
+bool isPartiallySpilled(
+    const ChunkData& chunk,
+    const memory::bm::BufferManager& bufferManager) {
+  const bool rowSpilled = bufferManager.IsSpilled(chunk.rowBlock.block);
+  return std::any_of(
+      chunk.heapBlocks.begin(), chunk.heapBlocks.end(), [&](const auto& heap) {
+        return bufferManager.IsSpilled(heap.block) != rowSpilled;
+      });
 }
 
 uint64_t releaseLoadedBlock(BlockRef& block) {
@@ -213,7 +224,14 @@ ScopedLoadedRows ReadOnlyWindowReadSession::loadRowsScoped(
     }
   }
 
-  container_->ensureChunksLoaded({chunks.data(), chunks.size()});
+  if (chunks.size() == 1 &&
+      isPartiallySpilled(*chunks.front(), *container_->bufferManager_)) {
+    // Reserving first can evict the rest of this chunk. Let BatchPin pin
+    // the resident blocks before allocating space for the missing ones.
+    container_->blockLoader_.loadChunk(*chunks.front());
+  } else {
+    container_->ensureChunksLoaded({chunks.data(), chunks.size()});
+  }
   for (size_t i = 0; i < rows.size(); ++i) {
     result.rows_[i] = container_->segments_.rowPointer(rows[i]);
   }
@@ -252,6 +270,22 @@ ScopedLoadedRows ReadOnlyWindowReadSession::loadChunkBoundedRowsScoped(
   const SegmentRowRange chunkRange{
       range.segment, range.begin, std::min(range.count, rowsUntilChunkEnd)};
   return loadRowsScoped({&chunkRange, 1});
+}
+
+void ReadOnlyWindowReadSession::forEachSelectedChunk(
+    folly::Range<const SegmentRowRange*> ranges,
+    folly::FunctionRef<void(const ScopedLoadedRows&, size_t)> visit) {
+  const auto ids = expandRanges(ranges);
+  for (size_t begin = 0; begin < ids.size();) {
+    size_t end = begin + 1;
+    while (end < ids.size() && ids[end].segmentId == ids[begin].segmentId &&
+           ids[end].rowBlockId == ids[begin].rowBlockId) {
+      ++end;
+    }
+    auto rows = loadRowsScoped({ids.data() + begin, end - begin});
+    visit(rows, begin);
+    begin = end;
+  }
 }
 
 void ReadOnlyWindowReadSession::releaseConsumedChunk(
@@ -293,7 +327,12 @@ std::vector<RowId> ReadOnlyWindowReadSession::expandRanges(
     folly::Range<const SegmentRowRange*> ranges) const {
   BOLT_CHECK_NOT_NULL(container_);
 
+  size_t numRows = 0;
+  for (const auto& range : ranges) {
+    numRows += range.count;
+  }
   std::vector<RowId> rows;
+  rows.reserve(numRows);
   for (const auto& range : ranges) {
     BOLT_CHECK(
         segments_.count(range.segment) != 0,
@@ -311,7 +350,6 @@ std::vector<RowId> ReadOnlyWindowReadSession::expandRanges(
         range.begin + range.count,
         range.segment,
         segment.nextRowNumber);
-    rows.reserve(rows.size() + range.count);
     for (RowNumber offset = 0; offset < range.count; ++offset) {
       rows.push_back(container_->segments_.rowIdForRowNumber(
           segment, range.begin + offset));

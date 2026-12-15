@@ -146,6 +146,10 @@ class BmRowContainer {
 
   SegmentId spillActiveSegment();
   SegmentId spillActivePartitionSegment(PartitionId partition);
+  // Closes the active segment for writes and unpins its blocks so
+  // BufferManager can evict them on demand without spilling them upfront.
+  SegmentId finalizeActiveSegmentResident(
+      PartitionId partition = kDefaultPartition);
 
   // Materializes resident rows in the supplied order into a new
   // finalized/flushed segment. The returned SegmentId can be scanned through
@@ -170,6 +174,11 @@ class BmRowContainer {
   bool canBulkRead(
       folly::Range<const SegmentId*> segments,
       size_t admissionMultiplier = 2) const;
+
+  // Keep a multi-chunk segment pinned only if there is room for another
+  // copy of its live bytes. A single chunk is also the minimum read unit.
+  bool canKeepActiveSegmentResident(
+      PartitionId partition = kDefaultPartition) const;
 
   BulkReadSession beginBulkReadSegments(
       folly::Range<const SegmentId*> segments);

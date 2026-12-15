@@ -131,6 +131,136 @@ TEST_F(BmRowContainerTest, BmWindowPartitionExtractsFromResidentPointers) {
   EXPECT_EQ(0, accessStats->windowReadPartitions);
 }
 
+TEST_F(BmRowContainerTest, BmWindowPartitionReadsAcrossChunkBoundaries) {
+  constexpr vector_size_t kStart = 3;
+  constexpr vector_size_t kCount = 9'000;
+  const std::vector<TypePtr> types{BIGINT(), BIGINT()};
+  BmRowContainer container(
+      types, {true, false}, 0, bufferManager_, MemoryTag::kTesting, 128 << 10);
+  auto input = makeRowVector({
+      makeFlatVector<int64_t>(
+          kStart + kCount,
+          [](auto i) { return i; },
+          [](auto i) { return i % 7 == 0; }),
+      makeFlatVector<int64_t>(kStart + kCount, [](auto i) { return -i; }),
+  });
+  container.appendBatch(input);
+  window::BmWindowPartition partition(
+      &container,
+      pool(),
+      types,
+      makeDescriptor(
+          input->size(), container.finalizeActiveSegmentResident(), false),
+      {0, 1},
+      {});
+
+  // Start inside the first chunk so the next chunk starts mid-bitmap word.
+  auto nulls = AlignedBuffer::allocate<bool>(kCount, pool());
+  partition.extractNulls(0, kStart, kCount, nulls);
+  for (vector_size_t i = 0; i < kCount; ++i) {
+    EXPECT_EQ(
+        input->childAt(0)->isNullAt(kStart + i),
+        bits::isBitSet(nulls->as<uint64_t>(), i));
+  }
+
+  VectorPtr values = makeFlatVector<int64_t>({-1});
+  partition.extractColumn(0, kStart, kCount, 1, values);
+  EXPECT_EQ(-1, values->asFlatVector<int64_t>()->valueAt(0));
+  test::assertEqualVectors(
+      input->childAt(0)->slice(kStart, kCount), values->slice(1, kCount));
+
+  const column_index_t columns[] = {1, 0};
+  VectorPtr results[] = {
+      BaseVector::create(BIGINT(), 0, pool()),
+      BaseVector::create(BIGINT(), 0, pool())};
+  partition.extractColumns({columns, 2}, kStart, kCount, {results, 2});
+  for (auto i = 0; i < 2; ++i) {
+    test::assertEqualVectors(
+        input->childAt(columns[i])->slice(kStart, kCount), results[i]);
+  }
+  EXPECT_EQ(0, bufferManager_->stats().pinnedResidentBytes);
+}
+
+TEST_F(BmRowContainerTest, BmWindowPartitionReadsSparseRowsInRequestOrder) {
+  constexpr uint32_t kBlockSize = 32 << 10;
+  constexpr vector_size_t kRows = 4096;
+  const std::vector<TypePtr> types{BIGINT(), VARCHAR(), ARRAY(BIGINT())};
+  BmRowContainer container(
+      types,
+      {true, true, true},
+      0,
+      bufferManager_,
+      MemoryTag::kTesting,
+      kBlockSize,
+      kBlockSize);
+  const auto isNull = [](auto i) { return i == 3; };
+  auto input = makeRowVector({
+      makeFlatVector<int64_t>(
+          2 * kRows, [](auto i) { return i; }, isNull),
+      makeFlatVector<std::string>(
+          2 * kRows,
+          [](auto i) { return fmt::format("string-payload-{}", i); },
+          isNull),
+      makeArrayVector<int64_t>(
+          2 * kRows,
+          [](auto i) { return i % 4; },
+          [](auto i) { return i; },
+          isNull,
+          [](auto i) { return i % 5 == 0; },
+          types[2]),
+  });
+  window::BmWindowPartitionDescriptor descriptor;
+  for (auto start : {0, kRows}) {
+    container.appendBatch(
+        std::static_pointer_cast<RowVector>(input->slice(start, kRows)));
+    descriptor.ranges.push_back(
+        {container.finalizeActiveSegmentResident(), 0, kRows});
+    descriptor.numRows += kRows;
+  }
+  auto stats = std::make_shared<window::BmWindowAccessStats>();
+  window::BmWindowPartition partition(
+      &container,
+      pool(),
+      types,
+      std::move(descriptor),
+      {0, 1, 2},
+      {{0, SortOrder{true, true}}},
+      stats);
+
+  // The prefix and values from earlier chunks must survive scratch reuse.
+  const std::vector<vector_size_t> selected{
+      2, 2, kRows - 1, WindowFunction::kNullRow, kRows + 1, 3, 1};
+  const std::vector<vector_size_t> ordered{
+      1, 2, 2, 3, kRows - 1, kRows + 1, WindowFunction::kNullRow};
+  for (auto column = 0; column < types.size(); ++column) {
+    SCOPED_TRACE(types[column]->toString());
+    const auto& source = input->childAt(column);
+    auto result = BaseVector::create(types[column], 1, pool());
+    result->copy(source.get(), 0, 5, 1);
+    const auto check = [&](const auto& rows) {
+      auto expected =
+          BaseVector::create(types[column], rows.size() + 1, pool());
+      expected->copy(source.get(), 0, 5, 1);
+      for (auto i = 0; i < rows.size(); ++i) {
+        if (rows[i] < 0) {
+          expected->setNull(1 + i, true);
+        } else {
+          expected->copy(source.get(), 1 + i, rows[i], 1);
+        }
+      }
+      const auto before = bufferManager_->stats().pinCount;
+      partition.extractColumn(column, {rows.data(), rows.size()}, 1, result);
+      test::assertEqualVectors(expected, result);
+      return bufferManager_->stats().pinCount - before;
+    };
+    const auto pins = check(selected);
+    EXPECT_GT(pins, 0);
+    EXPECT_EQ(pins, check(ordered));
+  }
+  EXPECT_EQ(1, stats->windowReadPartitions);
+  EXPECT_EQ(0, bufferManager_->stats().pinnedResidentBytes);
+}
+
 TEST_F(BmRowContainerTest, BmWindowPartitionCanUseResidentRowsFromDescriptor) {
   BmRowContainer container(
       {BIGINT(), VARCHAR()},

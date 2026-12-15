@@ -75,6 +75,10 @@ SegmentId BmRowContainer::spillActivePartitionSegment(PartitionId partition) {
   return segments_.spillActivePartitionSegment(partition);
 }
 
+SegmentId BmRowContainer::finalizeActiveSegmentResident(PartitionId partition) {
+  return segments_.finalizeActiveResident(partition);
+}
+
 void BmRowContainer::releaseSegment(SegmentId segment) {
   segments_.releaseSegment(segment);
 }
