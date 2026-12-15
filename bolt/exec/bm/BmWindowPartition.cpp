@@ -250,6 +250,18 @@ vector_size_t BmWindowPartition::numRows() const {
   return numRows_;
 }
 
+std::optional<uint64_t> BmWindowPartition::estimateInputRowSize(
+    vector_size_t partitionOffset) const {
+  for (const auto& range : rowRanges_) {
+    if (partitionOffset < range.count) {
+      return data_->estimateChunkRowSize(
+          range.segment, range.begin + partitionOffset, calibratedOutputChunk_);
+    }
+    partitionOffset -= range.count;
+  }
+  return std::nullopt;
+}
+
 exec::bm::ScopedLoadedRows BmWindowPartition::loadRows(
     vector_size_t partitionOffset,
     vector_size_t numRows) const {

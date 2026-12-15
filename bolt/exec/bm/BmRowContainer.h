@@ -202,6 +202,13 @@ class BmRowContainer {
       PartitionId partition = kDefaultPartition) const;
   uint32_t rowSize() const;
 
+  // Returns the estimated stored row width of the chunk containing rowNumber
+  // when its identity or row count differs from lastChunk.
+  std::optional<uint64_t> estimateChunkRowSize(
+      SegmentId segment,
+      RowNumber rowNumber,
+      std::optional<std::pair<BlockId, uint32_t>>& lastChunk) const;
+
   /// Copies the fixed-width row into 'rowCopy' and deep-copies non-inline
   /// payloads for the selected variable-width columns into 'variableCopy',
   /// rebasing their StringViews to caller-owned storage. This lets callers

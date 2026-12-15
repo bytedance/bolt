@@ -521,6 +521,157 @@ TEST_F(BmStreamingWindowBuildTest, nonBmOutputBatchSizingIgnoresBmConfig) {
   }
 }
 
+TEST_F(BmStreamingWindowBuildTest, firstOutputUsesStoredChunkWidth) {
+  constexpr vector_size_t kRows = 128;
+  constexpr vector_size_t kStringBytes = 128 << 10;
+  auto input = makeRowVector(
+      {"p", "v"},
+      {makeFlatVector<int64_t>(kRows, [](auto) { return 0; }),
+       makeFlatVector<std::string>(kRows, [](auto row) {
+         return std::string(kStringBytes, 'a' + row % 26);
+       })});
+  CursorParameters params;
+  params.planNode =
+      PlanBuilder()
+          .values({input})
+          .streamingWindow({"count(1) over (partition by p rows between "
+                            "unbounded preceding and unbounded following)"})
+          .planNode();
+  params.serialExecution = true;
+  auto spillDirectory = TempDirectoryPath::create();
+  params.spillDirectory = spillDirectory->path;
+  params.queryConfigs = {
+      {core::QueryConfig::kPreferredOutputBatchRows, "128"},
+      {core::QueryConfig::kMaxOutputBatchRows, "128"},
+      {core::QueryConfig::kPreferredOutputBatchBytes, "1048576"},
+      {core::QueryConfig::kBufferManagerEnabled, "true"},
+      {core::QueryConfig::kBmStreamingWindowBuildEnabled, "true"}};
+  TestWindowInjection injection(WindowBuildType::kBmStreamingWindowBuild);
+  auto cursor = TaskCursor::create(params);
+  vector_size_t rows = 0;
+  while (cursor->moveNext()) {
+    const auto& output = cursor->current();
+    if (rows == 0) {
+      ASSERT_GT(output->size(), 0);
+      EXPECT_LE(output->size(), 8);
+    }
+    DecodedVector strings(*output->childAt(1));
+    DecodedVector counts(*output->childAt(2));
+    for (auto i = 0; i < output->size(); ++i) {
+      const auto value = strings.valueAt<StringView>(i);
+      EXPECT_EQ(kStringBytes, value.size());
+      EXPECT_EQ('a' + (rows + i) % 26, value.data()[0]);
+      EXPECT_EQ(kRows, counts.valueAt<int64_t>(i));
+    }
+    rows += output->size();
+    cursor->current().reset();
+  }
+  EXPECT_EQ(kRows, rows);
+}
+
+TEST_F(BmStreamingWindowBuildTest, outputBatchUsesNextChunkWidth) {
+  // 128 x 1 MiB reaches the 128 MiB chunk heap target and seals chunk 0 before
+  // the 32 x 4 MiB rows are written into chunk 1.
+  constexpr vector_size_t kFirstRows = 128;
+  constexpr vector_size_t kRows = kFirstRows + 32;
+  auto input = makeRowVector(
+      {"p", "v"},
+      {makeFlatVector<int64_t>(kRows, [](auto) { return 0; }),
+       makeFlatVector<std::string>(kRows, [](auto row) {
+         return std::string(row < kFirstRows ? 1 << 20 : 4 << 20, 'x');
+       })});
+  CursorParameters params;
+  params.planNode =
+      PlanBuilder()
+          .values({input})
+          .streamingWindow({"count(1) over (partition by p rows between "
+                            "unbounded preceding and unbounded following)"})
+          .planNode();
+  params.serialExecution = true;
+  auto spillDirectory = TempDirectoryPath::create();
+  params.spillDirectory = spillDirectory->path;
+  params.queryConfigs = {
+      {core::QueryConfig::kPreferredOutputBatchRows, "128"},
+      {core::QueryConfig::kMaxOutputBatchRows, "128"},
+      {core::QueryConfig::kPreferredOutputBatchBytes, "9437184"},
+      {core::QueryConfig::kBufferManagerEnabled, "true"},
+      {core::QueryConfig::kBmStreamingWindowBuildEnabled, "true"}};
+  TestWindowInjection injection(WindowBuildType::kBmStreamingWindowBuild);
+  auto cursor = TaskCursor::create(params);
+  vector_size_t rows = 0;
+  bool sawNextChunkStart = false;
+  while (cursor->moveNext()) {
+    const auto& output = cursor->current();
+    if (rows == kFirstRows) {
+      sawNextChunkStart = true;
+    }
+    if (rows >= kFirstRows) {
+      EXPECT_LE(output->size(), 2);
+    }
+    rows += output->size();
+    cursor->current().reset();
+  }
+  EXPECT_TRUE(sawNextChunkStart);
+  EXPECT_EQ(kRows, rows);
+}
+
+TEST_F(
+    BmStreamingWindowBuildTest,
+    variableWidthWindowResultSamplesFirstOutputBatch) {
+  constexpr vector_size_t kRows = 512;
+  constexpr vector_size_t kPayloadBytes = 3'072;
+  auto input = makeRowVector(
+      {"p", "s", "v"},
+      {makeFlatVector<int64_t>(kRows, [](auto) { return 0; }),
+       makeFlatVector<int64_t>(kRows, [](auto row) { return row; }),
+       makeFlatVector<std::string>(kRows, [](auto row) {
+         return std::string(kPayloadBytes, 'a' + (row % 26));
+       })});
+  CursorParameters params;
+  params.planNode =
+      PlanBuilder()
+          .values({input})
+          .streamingWindow({"lag(v, 1) over (partition by p order by s)"})
+          .planNode();
+  params.serialExecution = true;
+  auto spillDirectory = TempDirectoryPath::create();
+  params.spillDirectory = spillDirectory->path;
+  params.queryConfigs = {
+      {core::QueryConfig::kPreferredOutputBatchRows, "512"},
+      {core::QueryConfig::kMaxOutputBatchRows, "512"},
+      {core::QueryConfig::kPreferredOutputBatchBytes,
+       std::to_string(64LL << 20)},
+      {core::QueryConfig::kBufferManagerEnabled, "true"},
+      {core::QueryConfig::kBmStreamingWindowBuildEnabled, "true"}};
+  TestWindowInjection injection(WindowBuildType::kBmStreamingWindowBuild);
+  auto cursor = TaskCursor::create(params);
+  vector_size_t rows = 0;
+  std::vector<vector_size_t> batchSizes;
+  while (cursor->moveNext()) {
+    const auto& output = cursor->current();
+    batchSizes.push_back(output->size());
+    auto* lagValues = output->childAt(3)->asFlatVector<StringView>();
+    ASSERT_NE(nullptr, lagValues);
+    for (vector_size_t i = 0; i < output->size(); ++i) {
+      const auto expectedRow = rows + i;
+      if (expectedRow == 0) {
+        EXPECT_TRUE(lagValues->isNullAt(i));
+      } else {
+        ASSERT_FALSE(lagValues->isNullAt(i));
+        EXPECT_EQ(
+            std::string(kPayloadBytes, 'a' + ((expectedRow - 1) % 26)),
+            lagValues->valueAt(i).str());
+      }
+    }
+    rows += output->size();
+    cursor->current().reset();
+  }
+  EXPECT_EQ(kRows, rows);
+  ASSERT_GE(batchSizes.size(), 2);
+  EXPECT_EQ(64, batchSizes[0]);
+  EXPECT_GT(batchSizes[1], 64);
+}
+
 TEST_F(BmStreamingWindowBuildTest, outputBatchSizeRecoversAfterShortWideSlice) {
   constexpr vector_size_t batchRows = 128;
   auto first = makeRowVector(

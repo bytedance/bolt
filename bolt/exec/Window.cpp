@@ -257,6 +257,12 @@ void Window::setBmStreamingWindowBuild(
   windowBuildKind_ = WindowBuildKind::kBmStreaming;
   windowBuild_->setIgnorePeer(ignorePeer);
   isBmStreamingWindowBuild_ = true;
+  for (auto i = numInputColumns_; i < outputType_->size(); ++i) {
+    if (!outputType_->childAt(i)->isFixedWidth()) {
+      needInitialVariableOutputSample_ = true;
+      break;
+    }
+  }
 }
 
 memory::MemoryPool* Window::externalReclaimPool() const {
@@ -1089,6 +1095,22 @@ RowVectorPtr Window::getOutput() {
   }
 
   auto numOutputRows = std::min(numRowsPerOutput_, numRowsLeft);
+  if (isBmStreamingWindowBuild_) {
+    const auto* bmPartition =
+        static_cast<const window::BmWindowPartition*>(currentPartition_.get());
+    if (const auto rowSize =
+            bmPartition->estimateInputRowSize(partitionOffset_)) {
+      numOutputRows = std::min(numOutputRows, outputBatchRows(*rowSize));
+    }
+    // Sample the first output batch like TableScan when variable-width window
+    // function results (e.g. lag(varchar), collect_list) can expand output
+    // beyond the stored input chunk width before estimateFlatSize() runs.
+    if (needInitialVariableOutputSample_) {
+      needInitialVariableOutputSample_ = false;
+      constexpr vector_size_t kInitialVariableOutputSampleRows = 64;
+      numOutputRows = std::min(numOutputRows, kInitialVariableOutputSampleRows);
+    }
+  }
   const auto usedBytes =
       isBmStreamingWindowBuild_ ? 0 : operatorCtx_->pool()->currentBytes();
   auto result = BaseVector::create<RowVector>(
