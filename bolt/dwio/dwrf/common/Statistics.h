@@ -55,11 +55,8 @@ std::unique_ptr<dwio::common::ColumnStatistics> buildColumnStatisticsFromProto(
     const proto::ColumnStatistics& stats,
     const StatsContext& statsContext);
 
-class FooterWrapper;
-
-std::unique_ptr<dwio::common::ColumnStatistics> buildColumnStatisticsFromFooter(
-    const FooterWrapper& footer,
-    uint32_t index,
+std::unique_ptr<dwio::common::ColumnStatistics> buildColumnStatisticsFromProto(
+    const proto::orc::ColumnStatistics& stats,
     const StatsContext& statsContext);
 
 } // namespace bytedance::bolt::dwrf

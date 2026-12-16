@@ -226,9 +226,8 @@ TEST_F(OrcWriterTest, readWithoutFooterStatistics) {
   auto ps = *original->getPostscript().getOrcPtr();
   const auto prefixSize =
       original->getFileLength() - ps.ByteSizeLong() - 1 - ps.footerlength();
-  auto file = std::make_shared<LocalReadFile>(path);
-  std::string prefix(prefixSize, '\0');
-  file->pread(0, prefixSize, prefix.data());
+  std::shared_ptr<ReadFile> file = std::make_shared<LocalReadFile>(path);
+  const auto prefix = file->pread(0, prefixSize);
 
   for (int count : {1, 0}) {
     SCOPED_TRACE(count);

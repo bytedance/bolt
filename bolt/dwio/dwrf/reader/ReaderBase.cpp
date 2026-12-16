@@ -81,7 +81,10 @@ FooterStatisticsImpl::FooterStatisticsImpl(
   // fill in unencrypted stats if not found in encryption groups
   for (int32_t i = 0; i < footer.statisticsSize(); i++) {
     if (!colStats_[i]) {
-      colStats_[i] = buildColumnStatisticsFromFooter(footer, i, statsContext);
+      colStats_[i] = footer.format() == DwrfFormat::kOrc
+          ? buildColumnStatisticsFromProto(
+                footer.getOrcPtr()->statistics(i), statsContext)
+          : buildColumnStatisticsFromProto(footer.statistics(i), statsContext);
     }
   }
 }
@@ -255,13 +258,18 @@ std::unique_ptr<ColumnStatistics> ReaderBase::getColumnStatistics(
       index,
       static_cast<uint32_t>(footer_->typesSize()),
       "column index out of range");
-  // An ORC file can omit statistics for a valid schema node.
+  // A valid schema node may have no footer statistics.
   if (index >= footer_->statisticsSize()) {
     return nullptr;
   }
   StatsContext statsContext(getWriterVersion());
+  if (footer_->format() == DwrfFormat::kOrc) {
+    return buildColumnStatisticsFromProto(
+        footer_->getOrcPtr()->statistics(index), statsContext);
+  }
   if (!handler_->isEncrypted(index)) {
-    return buildColumnStatisticsFromFooter(*footer_, index, statsContext);
+    auto& stats = footer_->statistics(index);
+    return buildColumnStatisticsFromProto(stats, statsContext);
   }
 
   auto root = handler_->getEncryptionRoot(index);
@@ -271,7 +279,8 @@ std::unique_ptr<ColumnStatistics> ReaderBase::getColumnStatistics(
 
   // if key is not loaded, return plaintext stats
   if (!decrypter.isKeyLoaded()) {
-    return buildColumnStatisticsFromFooter(*footer_, index, statsContext);
+    auto& stats = footer_->statistics(index);
+    return buildColumnStatisticsFromProto(stats, statsContext);
   }
 
   // find the right offset inside the group

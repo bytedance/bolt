@@ -41,25 +41,6 @@ inline std::string getExamplesFilePath(const std::string& fileName) {
 
 } // namespace
 
-TEST_F(OrcReaderTest, typedColumnStatistics) {
-  dwio::common::ReaderOptions options{pool()};
-  options.setFileFormat(FileFormat::ORC);
-  auto reader = DwrfReader::create(
-      createFileBufferedInput(
-          getExamplesFilePath("orc_index_int_string.orc"), *pool()),
-      options);
-  const auto stats = reader->columnStatistics(1);
-  ASSERT_NE(stats, nullptr);
-  const auto* ints = dynamic_cast<const IntegerColumnStatistics*>(stats.get());
-  ASSERT_NE(ints, nullptr);
-  EXPECT_EQ(ints->getMinimum(), 1);
-  EXPECT_EQ(ints->getMaximum(), 6000);
-  EXPECT_EQ(ints->getNumberOfValues(), 6000);
-  EXPECT_EQ(ints->hasNull(), std::nullopt);
-  auto all = reader->getStatistics();
-  EXPECT_EQ(all->getColumnStatistics(1).getNumberOfValues(), 6000);
-}
-
 TEST_F(OrcReaderTest, testOrcReaderSimple) {
   const std::string simpleTest(
       getExamplesFilePath("TestStringDictionary.testRowIndex.orc"));
@@ -139,6 +120,16 @@ TEST_F(OrcReaderTest, testOrcReaderVarchar) {
     }
   }
   EXPECT_EQ(counter, 6000);
+
+  const auto stats = reader->columnStatistics(1);
+  const auto* ints = dynamic_cast<const IntegerColumnStatistics*>(stats.get());
+  ASSERT_NE(ints, nullptr);
+  EXPECT_EQ(ints->getMinimum(), 1);
+  EXPECT_EQ(ints->getMaximum(), counter);
+  EXPECT_EQ(ints->getNumberOfValues(), counter);
+  EXPECT_EQ(ints->hasNull(), std::nullopt);
+  auto all = reader->getStatistics();
+  EXPECT_EQ(all->getColumnStatistics(1).getNumberOfValues(), counter);
 }
 
 TEST_F(OrcReaderTest, testOrcReaderDate) {

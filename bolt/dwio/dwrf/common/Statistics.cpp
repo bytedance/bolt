@@ -29,8 +29,6 @@
  */
 
 #include "bolt/dwio/dwrf/common/Statistics.h"
-#include "bolt/dwio/dwrf/common/FileMetadata.h"
-
 namespace bytedance::bolt::dwrf {
 
 using namespace dwio::common;
@@ -41,7 +39,14 @@ template <typename Stats>
 std::unique_ptr<ColumnStatistics> buildColumnStatistics(
     const Stats& s,
     const StatsContext& statsContext,
-    const ColumnStatistics& colStats) {
+    std::optional<uint64_t> rawSize,
+    std::optional<uint64_t> size) {
+  ColumnStatistics colStats(
+      s.has_numberofvalues() ? std::optional(s.numberofvalues()) : std::nullopt,
+      s.has_hasnull() ? std::optional(s.hasnull()) : std::nullopt,
+      rawSize,
+      size);
+
   // detailed stats is only defined when has non-null value
   if (!s.has_numberofvalues() || s.numberofvalues() > 0) {
     if (s.has_intstatistics()) {
@@ -117,30 +122,17 @@ std::unique_ptr<ColumnStatistics> buildColumnStatistics(
 std::unique_ptr<ColumnStatistics> buildColumnStatisticsFromProto(
     const proto::ColumnStatistics& s,
     const StatsContext& statsContext) {
-  ColumnStatistics colStats(
-      s.has_numberofvalues() ? std::optional(s.numberofvalues()) : std::nullopt,
-      s.has_hasnull() ? std::optional(s.hasnull()) : std::nullopt,
+  return buildColumnStatistics(
+      s,
+      statsContext,
       s.has_rawsize() ? std::optional(s.rawsize()) : std::nullopt,
       s.has_size() ? std::optional(s.size()) : std::nullopt);
-  return buildColumnStatistics(s, statsContext, colStats);
 }
 
-std::unique_ptr<ColumnStatistics> buildColumnStatisticsFromFooter(
-    const FooterWrapper& footer,
-    uint32_t index,
+std::unique_ptr<ColumnStatistics> buildColumnStatisticsFromProto(
+    const proto::orc::ColumnStatistics& s,
     const StatsContext& statsContext) {
-  if (footer.format() == DwrfFormat::kDwrf) {
-    return buildColumnStatisticsFromProto(
-        footer.statistics(index), statsContext);
-  }
-
-  const auto& s = footer.getOrcPtr()->statistics(index);
-  ColumnStatistics colStats(
-      s.has_numberofvalues() ? std::optional(s.numberofvalues()) : std::nullopt,
-      s.has_hasnull() ? std::optional(s.hasnull()) : std::nullopt,
-      std::nullopt,
-      s.has_bytesondisk() ? std::optional(s.bytesondisk()) : std::nullopt);
-  return buildColumnStatistics(s, statsContext, colStats);
+  return buildColumnStatistics(s, statsContext, std::nullopt, std::nullopt);
 }
 
 } // namespace bytedance::bolt::dwrf
