@@ -22,6 +22,7 @@
 #include "bolt/exec/Driver.h"
 #include "bolt/exec/Task.h"
 
+#include <folly/ScopeGuard.h>
 #include <limits>
 
 namespace bytedance::bolt::exec::bm {
@@ -217,6 +218,90 @@ TEST_F(BmBulkReadAdmissionTest, LargePartitionSelectsWindowReadBeforeBulkPin) {
   bytedance::bolt::test::assertEqualVectors(input->childAt(1), values);
   EXPECT_EQ(1, stats->windowReadPartitions);
   EXPECT_EQ(0, stats->fastPathPartitions);
+}
+
+TEST_F(BmBulkReadAdmissionTest, FastPathAvoidsReserveWhenRootHasFreeCapacity) {
+  useTaskPool(64 * kMiB);
+  auto allocPool = bufferManager_->addOperatorPool("bm.admission.fastpath");
+  // Pre-warm root capacity so steady-state root->freeBytes() covers the probe.
+  ASSERT_TRUE(probe_->maybeReserve(48 * kMiB));
+  probe_->release();
+
+  BmRowContainer container(
+      {BIGINT(), VARCHAR()},
+      {false, false},
+      0,
+      bufferManager_,
+      memory::bm::MemoryTag::kTesting,
+      128,
+      128,
+      allocPool);
+  // Multiple live chunks so canKeepActiveSegmentResident() runs the admission
+  // probe rather than returning early on liveChunks <= 1.
+  storeAll(container, makeInput());
+  storeAll(container, makeInput());
+
+  auto task = makeTask();
+  DriverCtx driverCtx(task, 0, 0, 0, 0);
+  ScopedDriverThreadContext driverContext(&driverCtx);
+  ASSERT_GE(root_->freeBytes(), 16 * kMiB);
+
+  // MemoryPoolForGluten::maybeReserve() does not increment numReserves, so
+  // numReleases (from the matching release() call) tracks slow-path probes.
+  const auto releasesBeforeResident = allocPool->stats().numReleases;
+  EXPECT_TRUE(container.canKeepActiveSegmentResident());
+  EXPECT_EQ(releasesBeforeResident, allocPool->stats().numReleases);
+
+  // Control on the same container: shrink root free capacity below 8 MiB and
+  // confirm the same active segment reaches the slow probe (proving liveChunks
+  // > 1 held during the fast-path check above).
+  const auto freeBeforePressure = root_->freeBytes();
+  ASSERT_GT(freeBeforePressure, 4 * kMiB);
+  const auto pressureBytes = freeBeforePressure - 4 * kMiB;
+  void* pressure = probe_->allocate(pressureBytes);
+  auto releasePressure =
+      folly::makeGuard([&]() { probe_->free(pressure, pressureBytes); });
+  ASSERT_LT(root_->freeBytes(), 8 * kMiB);
+  EXPECT_TRUE(container.canKeepActiveSegmentResident());
+  EXPECT_GT(allocPool->stats().numReleases, releasesBeforeResident);
+
+  // Free pressure so root has ample headroom again and verify canBulkRead()
+  // takes the fast path too.
+  releasePressure.dismiss();
+  probe_->free(pressure, pressureBytes);
+  ASSERT_GE(root_->freeBytes(), 16 * kMiB);
+  const auto segment = container.spillActiveSegment();
+  const auto releasesBeforeBulk = allocPool->stats().numReleases;
+  EXPECT_TRUE(container.canBulkRead({&segment, 1}));
+  EXPECT_EQ(releasesBeforeBulk, allocPool->stats().numReleases);
+}
+
+TEST_F(
+    BmBulkReadAdmissionTest,
+    ActiveSegmentSlowPathBlocksBorrowingWhenRootFreeCapacityIsInsufficient) {
+  useTaskPool(4 * kMiB);
+  auto allocPool = bufferManager_->addOperatorPool("bm.admission.slowpath");
+  BmRowContainer container(
+      {BIGINT(), VARCHAR()},
+      {false, false},
+      0,
+      bufferManager_,
+      memory::bm::MemoryTag::kTesting,
+      128,
+      128,
+      allocPool);
+  storeAll(container, makeInput());
+  storeAll(container, makeInput());
+
+  auto task = makeTask();
+  DriverCtx driverCtx(task, 0, 0, 0, 0);
+  ScopedDriverThreadContext driverContext(&driverCtx);
+  ASSERT_LT(root_->freeBytes(), 8 * kMiB);
+
+  const auto releasesBefore = allocPool->stats().numReleases;
+  EXPECT_FALSE(container.canKeepActiveSegmentResident());
+  EXPECT_GT(allocPool->stats().numReleases, releasesBefore);
+  EXPECT_EQ(tasks_->configuredPoolSize(), tasks_->poolSize());
 }
 
 } // namespace

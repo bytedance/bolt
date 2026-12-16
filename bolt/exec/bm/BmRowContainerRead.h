@@ -20,6 +20,7 @@
 #include "bolt/exec/bm/BmScopedLoadedRows.h"
 #include "bolt/vector/TypeAliases.h"
 
+#include <folly/Function.h>
 #include <folly/Range.h>
 
 #include <cstdint>
@@ -82,6 +83,12 @@ class ReadOnlyWindowReadSession {
 
   ScopedLoadedRows loadRowsScoped(folly::Range<const RowId*> rows);
   ScopedLoadedRows loadRowsScoped(folly::Range<const SegmentRowRange*> ranges);
+
+  // Loads selected rows one chunk at a time, releasing each chunk's lease
+  // before loading the next. Rows within a chunk need not be contiguous.
+  void forEachSelectedChunk(
+      folly::Range<const SegmentRowRange*> ranges,
+      folly::FunctionRef<void(const ScopedLoadedRows&, size_t)> visit);
 
   /// Loads the leading rows of 'range' that belong to one physical chunk.
   /// The returned ScopedLoadedRows owns the chunk lease. Its row pointers

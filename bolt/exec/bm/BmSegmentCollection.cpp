@@ -236,30 +236,56 @@ SegmentId BmSegmentCollection::finalizeAndFlush(PartitionId partition) {
   return id;
 }
 
-SegmentId BmSegmentCollection::finalizeAndFlushSegment(SegmentData& segment) {
+SegmentId BmSegmentCollection::finalizeActiveResident(PartitionId partition) {
+  checkPartition(partition);
+  auto active = activeSegments_[partition];
+  BOLT_CHECK_NE(active, kNoSegment);
+  auto& segment = segmentData(active);
+  const auto id = finalizeResidentSegment(segment);
+  partitionSegments_[partition].push_back(id);
+  activeSegments_[partition] = kNoSegment;
+  return id;
+}
+
+SegmentId BmSegmentCollection::finalizeResidentSegment(
+    SegmentData& segment,
+    std::vector<std::shared_ptr<memory::bm::BlockHandle>>* blocks) {
   BOLT_DCHECK(segment.meta.state == SegmentState::kActiveResident);
   segment.meta.state = SegmentState::kFinalizedResident;
+  segment.writeCursor = {};
 
-  std::vector<std::shared_ptr<memory::bm::BlockHandle>> blocks;
-  for (auto& chunkPtr : segment.chunks) {
-    auto& chunk = *chunkPtr;
+  // Queue tail chunks first for FIFO eviction; keep original order when
+  // collecting blocks for an explicit spill.
+  const auto count = segment.chunks.size();
+  for (size_t i = 0; i < count; ++i) {
+    auto& chunk = *segment.chunks[blocks ? i : count - 1 - i];
     if (chunk.consumed) {
       continue;
     }
-    blocks.reserve(blocks.size() + 1 + chunk.heapBlocks.size());
+    if (blocks != nullptr) {
+      blocks->reserve(blocks->size() + 1 + chunk.heapBlocks.size());
+      blocks->push_back(chunk.rowBlock.block);
+    }
     zeroUnusedHeapTail(chunk);
     bufferManager_->SetBlockDescriptor(
         chunk.rowBlock.block,
         layout().makeBlockDescriptor(chunk.meta.rowCount));
     chunk.rowBlock.handle = memory::bm::BufferHandle{};
     chunk.rowBlock.ptr = nullptr;
-    blocks.push_back(chunk.rowBlock.block);
     for (auto& block : chunk.heapBlocks) {
       block.handle = memory::bm::BufferHandle{};
       block.ptr = nullptr;
-      blocks.push_back(block.block);
+      if (blocks != nullptr) {
+        blocks->push_back(block.block);
+      }
     }
   }
+  return segment.meta.id;
+}
+
+SegmentId BmSegmentCollection::finalizeAndFlushSegment(SegmentData& segment) {
+  std::vector<std::shared_ptr<memory::bm::BlockHandle>> blocks;
+  finalizeResidentSegment(segment, &blocks);
   if (!blocks.empty()) {
     bufferManager_->SpillBlocks(
         std::span<const std::shared_ptr<memory::bm::BlockHandle>>(

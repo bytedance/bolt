@@ -261,16 +261,21 @@ std::shared_ptr<Task> runBmStreamingWindow(
 std::shared_ptr<Task> makeDirectWindowTask(
     const core::PlanNodePtr& plan,
     const std::string& spillDirectory,
-    std::shared_ptr<memory::MemoryPool> queryPool = nullptr) {
+    std::shared_ptr<memory::MemoryPool> queryPool = nullptr,
+    std::unordered_map<std::string, std::string> extraConfig = {}) {
   core::PlanFragment fragment;
   fragment.planNode = plan;
   auto queryCtx = core::QueryCtx::create();
-  queryCtx->testingOverrideConfigUnsafe({
+  std::unordered_map<std::string, std::string> config{
       {core::QueryConfig::kBufferManagerEnabled, "true"},
       {core::QueryConfig::kSpillEnabled, "true"},
       {core::QueryConfig::kWindowSpillEnabled, "true"},
       {core::QueryConfig::kBmStreamingWindowBuildEnabled, "true"},
-  });
+  };
+  for (auto& [key, value] : extraConfig) {
+    config[key] = std::move(value);
+  }
+  queryCtx->testingOverrideConfigUnsafe(std::move(config));
   if (queryPool != nullptr) {
     queryCtx->testingOverrideMemoryPool(std::move(queryPool));
   }
@@ -519,6 +524,157 @@ TEST_F(BmStreamingWindowBuildTest, nonBmOutputBatchSizingIgnoresBmConfig) {
       }
     }
   }
+}
+
+TEST_F(BmStreamingWindowBuildTest, firstOutputUsesStoredChunkWidth) {
+  constexpr vector_size_t kRows = 128;
+  constexpr vector_size_t kStringBytes = 128 << 10;
+  auto input = makeRowVector(
+      {"p", "v"},
+      {makeFlatVector<int64_t>(kRows, [](auto) { return 0; }),
+       makeFlatVector<std::string>(kRows, [](auto row) {
+         return std::string(kStringBytes, 'a' + row % 26);
+       })});
+  CursorParameters params;
+  params.planNode =
+      PlanBuilder()
+          .values({input})
+          .streamingWindow({"count(1) over (partition by p rows between "
+                            "unbounded preceding and unbounded following)"})
+          .planNode();
+  params.serialExecution = true;
+  auto spillDirectory = TempDirectoryPath::create();
+  params.spillDirectory = spillDirectory->path;
+  params.queryConfigs = {
+      {core::QueryConfig::kPreferredOutputBatchRows, "128"},
+      {core::QueryConfig::kMaxOutputBatchRows, "128"},
+      {core::QueryConfig::kPreferredOutputBatchBytes, "1048576"},
+      {core::QueryConfig::kBufferManagerEnabled, "true"},
+      {core::QueryConfig::kBmStreamingWindowBuildEnabled, "true"}};
+  TestWindowInjection injection(WindowBuildType::kBmStreamingWindowBuild);
+  auto cursor = TaskCursor::create(params);
+  vector_size_t rows = 0;
+  while (cursor->moveNext()) {
+    const auto& output = cursor->current();
+    if (rows == 0) {
+      ASSERT_GT(output->size(), 0);
+      EXPECT_LE(output->size(), 8);
+    }
+    DecodedVector strings(*output->childAt(1));
+    DecodedVector counts(*output->childAt(2));
+    for (auto i = 0; i < output->size(); ++i) {
+      const auto value = strings.valueAt<StringView>(i);
+      EXPECT_EQ(kStringBytes, value.size());
+      EXPECT_EQ('a' + (rows + i) % 26, value.data()[0]);
+      EXPECT_EQ(kRows, counts.valueAt<int64_t>(i));
+    }
+    rows += output->size();
+    cursor->current().reset();
+  }
+  EXPECT_EQ(kRows, rows);
+}
+
+TEST_F(BmStreamingWindowBuildTest, outputBatchUsesNextChunkWidth) {
+  // 128 x 1 MiB reaches the 128 MiB chunk heap target and seals chunk 0 before
+  // the 32 x 4 MiB rows are written into chunk 1.
+  constexpr vector_size_t kFirstRows = 128;
+  constexpr vector_size_t kRows = kFirstRows + 32;
+  auto input = makeRowVector(
+      {"p", "v"},
+      {makeFlatVector<int64_t>(kRows, [](auto) { return 0; }),
+       makeFlatVector<std::string>(kRows, [](auto row) {
+         return std::string(row < kFirstRows ? 1 << 20 : 4 << 20, 'x');
+       })});
+  CursorParameters params;
+  params.planNode =
+      PlanBuilder()
+          .values({input})
+          .streamingWindow({"count(1) over (partition by p rows between "
+                            "unbounded preceding and unbounded following)"})
+          .planNode();
+  params.serialExecution = true;
+  auto spillDirectory = TempDirectoryPath::create();
+  params.spillDirectory = spillDirectory->path;
+  params.queryConfigs = {
+      {core::QueryConfig::kPreferredOutputBatchRows, "128"},
+      {core::QueryConfig::kMaxOutputBatchRows, "128"},
+      {core::QueryConfig::kPreferredOutputBatchBytes, "9437184"},
+      {core::QueryConfig::kBufferManagerEnabled, "true"},
+      {core::QueryConfig::kBmStreamingWindowBuildEnabled, "true"}};
+  TestWindowInjection injection(WindowBuildType::kBmStreamingWindowBuild);
+  auto cursor = TaskCursor::create(params);
+  vector_size_t rows = 0;
+  bool sawNextChunkStart = false;
+  while (cursor->moveNext()) {
+    const auto& output = cursor->current();
+    if (rows == kFirstRows) {
+      sawNextChunkStart = true;
+    }
+    if (rows >= kFirstRows) {
+      EXPECT_LE(output->size(), 2);
+    }
+    rows += output->size();
+    cursor->current().reset();
+  }
+  EXPECT_TRUE(sawNextChunkStart);
+  EXPECT_EQ(kRows, rows);
+}
+
+TEST_F(
+    BmStreamingWindowBuildTest,
+    variableWidthWindowResultSamplesFirstOutputBatch) {
+  constexpr vector_size_t kRows = 512;
+  constexpr vector_size_t kPayloadBytes = 3'072;
+  auto input = makeRowVector(
+      {"p", "s", "v"},
+      {makeFlatVector<int64_t>(kRows, [](auto) { return 0; }),
+       makeFlatVector<int64_t>(kRows, [](auto row) { return row; }),
+       makeFlatVector<std::string>(kRows, [](auto row) {
+         return std::string(kPayloadBytes, 'a' + (row % 26));
+       })});
+  CursorParameters params;
+  params.planNode =
+      PlanBuilder()
+          .values({input})
+          .streamingWindow({"lag(v, 1) over (partition by p order by s)"})
+          .planNode();
+  params.serialExecution = true;
+  auto spillDirectory = TempDirectoryPath::create();
+  params.spillDirectory = spillDirectory->path;
+  params.queryConfigs = {
+      {core::QueryConfig::kPreferredOutputBatchRows, "512"},
+      {core::QueryConfig::kMaxOutputBatchRows, "512"},
+      {core::QueryConfig::kPreferredOutputBatchBytes,
+       std::to_string(64LL << 20)},
+      {core::QueryConfig::kBufferManagerEnabled, "true"},
+      {core::QueryConfig::kBmStreamingWindowBuildEnabled, "true"}};
+  TestWindowInjection injection(WindowBuildType::kBmStreamingWindowBuild);
+  auto cursor = TaskCursor::create(params);
+  vector_size_t rows = 0;
+  std::vector<vector_size_t> batchSizes;
+  while (cursor->moveNext()) {
+    const auto& output = cursor->current();
+    batchSizes.push_back(output->size());
+    auto* lagValues = output->childAt(3)->asFlatVector<StringView>();
+    ASSERT_NE(nullptr, lagValues);
+    for (vector_size_t i = 0; i < output->size(); ++i) {
+      const auto expectedRow = rows + i;
+      if (expectedRow == 0) {
+        EXPECT_TRUE(lagValues->isNullAt(i));
+      } else {
+        ASSERT_FALSE(lagValues->isNullAt(i));
+        EXPECT_EQ(
+            std::string(kPayloadBytes, 'a' + ((expectedRow - 1) % 26)),
+            lagValues->valueAt(i).str());
+      }
+    }
+    rows += output->size();
+    cursor->current().reset();
+  }
+  EXPECT_EQ(kRows, rows);
+  ASSERT_GE(batchSizes.size(), 2);
+  EXPECT_EQ(64, batchSizes[0]);
+  EXPECT_GT(batchSizes[1], 64);
 }
 
 TEST_F(BmStreamingWindowBuildTest, outputBatchSizeRecoversAfterShortWideSlice) {
@@ -1615,6 +1771,33 @@ TEST_F(BmStreamingWindowBuildDiskIoTest, wideRowsReloadByChunk) {
   EXPECT_TRUE(result->equalValueAt(payload.get(), 0, kRows - 1));
   EXPECT_GT(manager->stats().spillReadBytes, firstRead.spillReadBytes);
   EXPECT_EQ(1, build.windowAccessStats().windowReadPartitions);
+}
+
+TEST_F(BmStreamingWindowBuildDiskIoTest, unkeyedPartitionContinuesAfterSpill) {
+  auto input = makeRowVector({"d"}, {makeFlatVector<int64_t>({1, 2, 3, 4})});
+  auto plan = PlanBuilder(pool())
+                  .values({input})
+                  .streamingWindow({"row_number() over ()"})
+                  .planNode();
+  auto node = std::dynamic_pointer_cast<const core::WindowNode>(plan);
+  auto manager = createWindowTestBufferManager(pool()->root(), "unkeyed");
+  tsan_atomic<bool> nonReclaimable{false};
+  common::SpillConfig spillConfig;
+  window::BmStreamingWindowBuild build(
+      node, pool(), &spillConfig, &nonReclaimable, 0, false, manager);
+  auto batches = split(input, 2);
+  build.addInput(batches[0]);
+  build.spill();
+  ASSERT_GT(manager->stats().spillWriteBytes, 0);
+  build.addInput(batches[1]);
+  build.noMoreInput();
+
+  auto partition = build.nextPartition();
+  ASSERT_EQ(4, partition->numRows());
+  auto result = BaseVector::create(BIGINT(), 4, pool());
+  partition->extractColumn(0, 0, 4, 0, result);
+  bytedance::bolt::test::assertEqualVectors(input->childAt(0), result);
+  EXPECT_FALSE(build.hasNextPartition());
 }
 
 TEST_F(BmStreamingWindowBuildDiskIoTest, inputAggregateSurvivesExplicitSpill) {
@@ -3424,6 +3607,644 @@ TEST_F(BmStreamingWindowBuildTest, manyTinyNullablePartitionsWithLargeBatch) {
       .spillDirectory(spillDirectory->path)
       .assertResults(
           fmt::format("SELECT *, {} FROM tmp", folly::join(", ", functions)));
+}
+
+constexpr vector_size_t kResidentAdmissionPayloadBytes = 3'072;
+constexpr int32_t kResidentAdmissionFixedColumns = 128;
+constexpr vector_size_t kResidentAdmissionRowNumChannel =
+    4 + kResidentAdmissionFixedColumns;
+
+RowVectorPtr makeWideMultiChunkBatch(
+    bytedance::bolt::test::VectorMaker& maker,
+    vector_size_t offset,
+    vector_size_t rows,
+    int16_t partKey,
+    char fillBase,
+    bool nullableD = false) {
+  std::vector<std::string> names{"d", "payload", "p", "s"};
+  auto dVector = nullableD
+      ? maker.flatVector<int64_t>(
+            rows,
+            [offset](auto row) { return offset + row; },
+            [offset](auto row) { return (offset + row) % 4 == 0; })
+      : maker.flatVector<int64_t>(
+            rows, [offset](auto row) { return offset + row; });
+  std::vector<VectorPtr> children{
+      std::move(dVector),
+      maker.flatVector<std::string>(
+          rows,
+          [offset, fillBase](auto row) {
+            return std::string(
+                kResidentAdmissionPayloadBytes,
+                fillBase + ((offset + row) % 26));
+          }),
+      maker.flatVector<int16_t>(rows, [partKey](auto) { return partKey; }),
+      maker.flatVector<int32_t>(
+          rows, [offset](auto row) { return offset + row; }),
+  };
+  for (int32_t col = 0; col < kResidentAdmissionFixedColumns; ++col) {
+    names.push_back(fmt::format("f_{}", col));
+    children.push_back(maker.flatVector<int64_t>(
+        rows, [offset, col](auto row) { return offset + row + col; }));
+  }
+  return maker.rowVector(names, children);
+}
+
+std::vector<RowVectorPtr> makeWideMultiChunkBatches(
+    bytedance::bolt::test::VectorMaker& maker,
+    vector_size_t totalRows,
+    vector_size_t batchRows,
+    int16_t partKey,
+    char fillBase,
+    bool nullableD = false) {
+  std::vector<RowVectorPtr> batches;
+  for (vector_size_t offset = 0; offset < totalRows; offset += batchRows) {
+    batches.push_back(makeWideMultiChunkBatch(
+        maker,
+        offset,
+        std::min(batchRows, totalRows - offset),
+        partKey,
+        fillBase,
+        nullableD));
+  }
+  return batches;
+}
+
+struct ResidentAdmissionRunResult {
+  uint64_t spillWriteBytesAfterInput{0};
+  int64_t fastPathPartitions{0};
+  int64_t windowReadPartitions{0};
+  AutoSpillTestStats autoSpill;
+  memory::bm::BufferManagerStats bufferManager;
+};
+
+ResidentAdmissionRunResult runSinglePartitionResidentAdmissionTest(
+    memory::MemoryPool* pool,
+    const std::string& contextName,
+    int64_t memoryLimitBytes,
+    const std::vector<RowVectorPtr>& batches,
+    vector_size_t totalRows,
+    std::vector<std::string> windowFunctions,
+    std::unordered_map<std::string, std::string> extraConfig,
+    const std::function<void(const RowVectorPtr&, vector_size_t)>&
+        verifyBatch) {
+  auto plan = PlanBuilder(pool)
+                  .values(batches)
+                  .streamingWindow(std::move(windowFunctions))
+                  .planNode();
+  auto windowNode = std::dynamic_pointer_cast<const core::WindowNode>(plan);
+  BOLT_CHECK_NOT_NULL(windowNode);
+
+  AutoSpillTestContext context{contextName, memoryLimitBytes};
+  auto spillDirectory = TempDirectoryPath::create();
+  auto task = makeDirectWindowTask(
+      plan, spillDirectory->path, context.rootPool(), std::move(extraConfig));
+  BOLT_CHECK_NOT_NULL(task->bufferManager());
+
+  auto driverCtx = std::make_unique<DriverCtx>(task, 0, 0, 0, 0);
+  auto* driverCtxRaw = driverCtx.get();
+  auto driver = Driver::testingCreate(std::move(driverCtx));
+  task->testingIncrementThreads();
+  driver->state().setThread();
+  auto leaveDriverGuard =
+      folly::makeGuard([&]() { task->leave(driver->state(), nullptr); });
+  ScopedDriverThreadContext scopedDriverThreadContext{driver->driverCtx()};
+
+  TestWindowInjection windowInjection(WindowBuildType::kBmStreamingWindowBuild);
+  Window window(0, driverCtxRaw, windowNode);
+  window.initialize();
+
+  for (const auto& batch : batches) {
+    EXPECT_TRUE(window.needsInput());
+    window.addInput(batch);
+  }
+  ResidentAdmissionRunResult result;
+  result.spillWriteBytesAfterInput =
+      task->bufferManager()->stats().spillWriteBytes;
+
+  window.noMoreInput();
+  vector_size_t outputRows = 0;
+  for (auto attempts = 0; attempts < 256 && !window.isFinished(); ++attempts) {
+    Operator::NonReclaimableSectionGuard guard(&window);
+    auto output = window.getOutput();
+    if (output == nullptr) {
+      continue;
+    }
+    verifyBatch(output, outputRows);
+    outputRows += output->size();
+  }
+  EXPECT_EQ(totalRows, outputRows);
+  EXPECT_TRUE(window.isFinished());
+
+  window.recordWindowStats();
+  const auto runtimeStats = window.stats(false).runtimeStats;
+  result.fastPathPartitions = runtimeStats.at("bmFastPathPartitions").sum;
+  result.windowReadPartitions = runtimeStats.at("bmWindowReadPartitions").sum;
+  result.autoSpill = context.stats();
+  result.bufferManager = task->bufferManager()->stats();
+  return result;
+}
+
+ResidentAdmissionRunResult runSinglePartitionResidentAdmissionTest(
+    memory::MemoryPool* pool,
+    const std::string& contextName,
+    int64_t memoryLimitBytes,
+    const std::vector<RowVectorPtr>& batches,
+    vector_size_t totalRows,
+    std::unordered_map<std::string, std::string> extraConfig) {
+  return runSinglePartitionResidentAdmissionTest(
+      pool,
+      contextName,
+      memoryLimitBytes,
+      batches,
+      totalRows,
+      {"row_number() over (partition by p order by s)"},
+      std::move(extraConfig),
+      [](const RowVectorPtr& output, vector_size_t outputRows) {
+        auto* ids = output->childAt(0)->asFlatVector<int64_t>();
+        auto* payloads = output->childAt(1)->asFlatVector<StringView>();
+        auto* rowNumbers = output->childAt(kResidentAdmissionRowNumChannel)
+                               ->asFlatVector<int64_t>();
+        for (vector_size_t row = 0; row < output->size(); ++row) {
+          const auto expectedRow = outputRows + row;
+          EXPECT_EQ(expectedRow, ids->valueAt(row));
+          EXPECT_EQ(expectedRow + 1, rowNumbers->valueAt(row));
+          EXPECT_EQ(
+              std::string(
+                  kResidentAdmissionPayloadBytes, 'a' + (expectedRow % 26)),
+              payloads->valueAt(row).str());
+        }
+      });
+}
+
+TEST_F(
+    BmStreamingWindowBuildDiskIoTest,
+    largeResidentStringPartitionFinalizesAndEvictsOnOutputPressure) {
+  // Reproduces production BM Window OOM where a multi-chunk resident partition
+  // fits in memory during addInput() without spilling, then output extraction
+  // allocates large FlatVector<StringView> buffers under Driver's
+  // NonReclaimableSectionGuard. nextPartition() unpins chunks into
+  // kFinalizedResident without upfront disk I/O so BufferManagerReclaimer can
+  // evict unpinned chunks on demand during output.
+  constexpr vector_size_t kSize = 12'288;
+  auto batches = makeWideMultiChunkBatches(vectorMaker_, kSize, 512, 0, 'a');
+  const auto result = runSinglePartitionResidentAdmissionTest(
+      pool(),
+      "bm-window-resident-output-pressure",
+      96LL << 20,
+      batches,
+      kSize,
+      {
+          {core::QueryConfig::kPreferredOutputBatchRows, "12288"},
+          {core::QueryConfig::kMaxOutputBatchRows, "12288"},
+          {core::QueryConfig::kPreferredOutputBatchBytes,
+           std::to_string(64LL << 20)},
+      });
+
+  EXPECT_EQ(0, result.spillWriteBytesAfterInput);
+  EXPECT_EQ(1, result.windowReadPartitions);
+  EXPECT_EQ(0, result.fastPathPartitions);
+  EXPECT_GT(result.autoSpill.reclaimedBytes, 0);
+  EXPECT_GT(result.bufferManager.spillWriteBytes, 0);
+  EXPECT_GT(result.bufferManager.spillReadCount, 0);
+}
+
+TEST_F(BmStreamingWindowBuildDiskIoTest, rangeBoundsReadOneChunkAtATime) {
+  constexpr vector_size_t kSize = 12'288;
+  // The 56 MiB input and its full output cannot both fit. f_0 is the
+  // precomputed bound f_1 - 1, including across chunk boundaries.
+  auto batches = makeWideMultiChunkBatches(vectorMaker_, kSize, 512, 0, 'a');
+  const auto result = runSinglePartitionResidentAdmissionTest(
+      pool(),
+      "bm-window-range-output-pressure",
+      96LL << 20,
+      batches,
+      kSize,
+      {"count(d) over (partition by p order by f_1 "
+       "range between f_0 preceding and current row)"},
+      {
+          {core::QueryConfig::kPreferredOutputBatchRows, std::to_string(kSize)},
+          {core::QueryConfig::kMaxOutputBatchRows, std::to_string(kSize)},
+          {core::QueryConfig::kPreferredOutputBatchBytes,
+           std::to_string(64LL << 20)},
+      },
+      [=](const RowVectorPtr& output, vector_size_t /*start*/) {
+        ASSERT_EQ(kSize, output->size());
+        auto* counts = output->childAt(kResidentAdmissionRowNumChannel)
+                           ->asFlatVector<int64_t>();
+        for (vector_size_t row = 0; row < output->size(); ++row) {
+          EXPECT_EQ(row == 0 ? 1 : 2, counts->valueAt(row));
+        }
+      });
+  EXPECT_EQ(0, result.spillWriteBytesAfterInput);
+  EXPECT_EQ(1, result.windowReadPartitions);
+  EXPECT_GT(result.bufferManager.spillWriteBytes, 0);
+  EXPECT_GT(result.bufferManager.spillReadBytes, 0);
+  EXPECT_EQ(0, result.bufferManager.prefetchingBytes);
+}
+
+TEST_F(
+    BmStreamingWindowBuildDiskIoTest,
+    multiChunkPartitionKeepsFastPathWhenHeadroomSufficient) {
+  constexpr vector_size_t kSize = 12'288;
+  auto batches = makeWideMultiChunkBatches(vectorMaker_, kSize, 512, 0, 'a');
+  const auto fast = runSinglePartitionResidentAdmissionTest(
+      pool(),
+      "bm-window-multi-chunk-fast-path",
+      160LL << 20,
+      batches,
+      kSize,
+      {});
+  EXPECT_EQ(0, fast.spillWriteBytesAfterInput);
+  EXPECT_EQ(1, fast.fastPathPartitions);
+  EXPECT_EQ(0, fast.windowReadPartitions);
+  EXPECT_EQ(0, fast.bufferManager.spillWriteBytes);
+
+  // Under 96 MiB with small output batches, kFinalizedResident + kWindowRead
+  // completes without triggering disk I/O.
+  const auto noSpill = runSinglePartitionResidentAdmissionTest(
+      pool(),
+      "bm-window-finalized-resident-no-spill",
+      96LL << 20,
+      batches,
+      kSize,
+      {
+          {core::QueryConfig::kPreferredOutputBatchRows, "128"},
+          {core::QueryConfig::kMaxOutputBatchRows, "128"},
+          {core::QueryConfig::kPreferredOutputBatchBytes,
+           std::to_string(1LL << 20)},
+      });
+  EXPECT_EQ(0, noSpill.spillWriteBytesAfterInput);
+  EXPECT_EQ(1, noSpill.windowReadPartitions);
+  EXPECT_EQ(0, noSpill.fastPathPartitions);
+  EXPECT_EQ(0, noSpill.bufferManager.spillWriteBytes);
+  EXPECT_EQ(0, noSpill.bufferManager.spillReadCount);
+}
+
+TEST_F(
+    BmStreamingWindowBuildDiskIoTest,
+    windowReadFunctionsExtractChunkByChunkUnderMemoryPressure) {
+  constexpr vector_size_t kSize = 12'288;
+  auto batches =
+      makeWideMultiChunkBatches(vectorMaker_, kSize, 512, 0, 'a', true);
+  const auto result = runSinglePartitionResidentAdmissionTest(
+      pool(),
+      "bm-window-functions-chunk-bounded-read",
+      96LL << 20,
+      batches,
+      kSize,
+      {
+          "lag(d, 1) over (partition by p order by s)",
+          "lag(d, 1 IGNORE NULLS) over (partition by p order by s)",
+          "first_value(d IGNORE NULLS) over (partition by p order by s "
+          "rows between unbounded preceding and current row)",
+          "max(d) over (partition by p order by s "
+          "rows between 2 preceding and 2 following)",
+      },
+      {
+          {core::QueryConfig::kPreferredOutputBatchRows, "12288"},
+          {core::QueryConfig::kMaxOutputBatchRows, "12288"},
+          {core::QueryConfig::kPreferredOutputBatchBytes,
+           std::to_string(64LL << 20)},
+      },
+      [](const RowVectorPtr& output, vector_size_t outputRows) {
+        auto* lag = output->childAt(kResidentAdmissionRowNumChannel)
+                        ->asFlatVector<int64_t>();
+        auto* lagNonNull = output->childAt(kResidentAdmissionRowNumChannel + 1)
+                               ->asFlatVector<int64_t>();
+        auto* firstNonNull =
+            output->childAt(kResidentAdmissionRowNumChannel + 2)
+                ->asFlatVector<int64_t>();
+        auto* slidingMax = output->childAt(kResidentAdmissionRowNumChannel + 3)
+                               ->asFlatVector<int64_t>();
+        for (vector_size_t row = 0; row < output->size(); ++row) {
+          const auto expectedRow = outputRows + row;
+          if (expectedRow == 0 || (expectedRow - 1) % 4 == 0) {
+            EXPECT_TRUE(lag->isNullAt(row));
+          } else {
+            EXPECT_EQ(expectedRow - 1, lag->valueAt(row));
+          }
+          if (expectedRow <= 1) {
+            EXPECT_TRUE(lagNonNull->isNullAt(row));
+          } else {
+            const auto prev = ((expectedRow - 1) % 4 == 0) ? (expectedRow - 2)
+                                                           : (expectedRow - 1);
+            EXPECT_EQ(prev, lagNonNull->valueAt(row));
+          }
+          if (expectedRow == 0) {
+            EXPECT_TRUE(firstNonNull->isNullAt(row));
+          } else {
+            EXPECT_EQ(1, firstNonNull->valueAt(row));
+          }
+          int64_t expectedMax = -1;
+          for (int64_t cand = std::max<int64_t>(0, expectedRow - 2);
+               cand <= std::min<int64_t>(kSize - 1, expectedRow + 2);
+               ++cand) {
+            if (cand % 4 != 0) {
+              expectedMax = std::max(expectedMax, cand);
+            }
+          }
+          EXPECT_EQ(expectedMax, slidingMax->valueAt(row));
+        }
+      });
+
+  EXPECT_EQ(0, result.spillWriteBytesAfterInput);
+  EXPECT_EQ(1, result.windowReadPartitions);
+  EXPECT_EQ(0, result.fastPathPartitions);
+  EXPECT_GT(result.autoSpill.reclaimedBytes, 0);
+  EXPECT_GT(result.bufferManager.spillWriteBytes, 0);
+  EXPECT_GT(result.bufferManager.spillReadCount, 0);
+}
+
+TEST_F(
+    BmStreamingWindowBuildDiskIoTest,
+    openPartitionAcrossFinalizedResidentAndNewActiveSegment) {
+  constexpr vector_size_t kFirstPartRows = 10'240;
+  constexpr vector_size_t kTailRows = 256;
+  auto inputBatches =
+      makeWideMultiChunkBatches(vectorMaker_, kFirstPartRows, 512, 0, 'a');
+  auto boundaryBatch =
+      makeWideMultiChunkBatch(vectorMaker_, 0, kTailRows, 1, 'A');
+  auto continuationBatch =
+      makeWideMultiChunkBatch(vectorMaker_, kTailRows, kTailRows, 1, 'A');
+
+  auto allBatches = inputBatches;
+  allBatches.push_back(boundaryBatch);
+  allBatches.push_back(continuationBatch);
+  auto plan =
+      PlanBuilder(pool())
+          .values(allBatches)
+          .streamingWindow({"row_number() over (partition by p order by s)"})
+          .planNode();
+  auto windowNode = std::dynamic_pointer_cast<const core::WindowNode>(plan);
+  ASSERT_NE(nullptr, windowNode);
+
+  AutoSpillTestContext context{"bm-window-open-partition-resident", 96LL << 20};
+  auto spillDirectory = TempDirectoryPath::create();
+  auto task = makeDirectWindowTask(
+      plan,
+      spillDirectory->path,
+      context.rootPool(),
+      {
+          {core::QueryConfig::kPreferredOutputBatchRows, "1024"},
+          {core::QueryConfig::kMaxOutputBatchRows, "1024"},
+          {core::QueryConfig::kPreferredOutputBatchBytes,
+           std::to_string(8LL << 20)},
+      });
+  auto driverCtx = std::make_unique<DriverCtx>(task, 0, 0, 0, 0);
+  auto* driverCtxRaw = driverCtx.get();
+  auto driver = Driver::testingCreate(std::move(driverCtx));
+  task->testingIncrementThreads();
+  driver->state().setThread();
+  auto leaveGuard =
+      folly::makeGuard([&]() { task->leave(driver->state(), nullptr); });
+  ScopedDriverThreadContext scopedCtx{driver->driverCtx()};
+
+  TestWindowInjection windowInjection(WindowBuildType::kBmStreamingWindowBuild);
+  Window window(0, driverCtxRaw, windowNode);
+  window.initialize();
+
+  for (const auto& batch : inputBatches) {
+    window.addInput(batch);
+  }
+  window.addInput(boundaryBatch);
+  ASSERT_EQ(0, task->bufferManager()->stats().spillWriteBytes);
+  ASSERT_FALSE(window.needsInput());
+
+  auto drainPart = [&](int16_t expectedPart, char fill, auto stopFn) {
+    vector_size_t rows = 0;
+    for (auto attempts = 0; attempts < 64 && !stopFn(); ++attempts) {
+      Operator::NonReclaimableSectionGuard guard(&window);
+      auto output = window.getOutput();
+      if (output == nullptr) {
+        continue;
+      }
+      auto* payloads = output->childAt(1)->asFlatVector<StringView>();
+      auto* parts = output->childAt(2)->asFlatVector<int16_t>();
+      auto* rowNums = output->childAt(kResidentAdmissionRowNumChannel)
+                          ->asFlatVector<int64_t>();
+      for (vector_size_t row = 0; row < output->size(); ++row) {
+        EXPECT_EQ(expectedPart, parts->valueAt(row));
+        EXPECT_EQ(rows + row + 1, rowNums->valueAt(row));
+        EXPECT_EQ(
+            std::string(
+                kResidentAdmissionPayloadBytes, fill + ((rows + row) % 26)),
+            payloads->valueAt(row).str());
+      }
+      rows += output->size();
+    }
+    return rows;
+  };
+
+  ASSERT_EQ(
+      kFirstPartRows, drainPart(0, 'a', [&] { return window.needsInput(); }));
+  window.addInput(continuationBatch);
+  window.noMoreInput();
+  ASSERT_EQ(
+      2 * kTailRows, drainPart(1, 'A', [&] { return window.isFinished(); }));
+
+  window.recordWindowStats();
+  const auto runtimeStats = window.stats(false).runtimeStats;
+  EXPECT_EQ(2, runtimeStats.at("bmWindowReadPartitions").sum);
+  EXPECT_EQ(0, runtimeStats.at("bmFastPathPartitions").sum);
+}
+
+TEST_F(
+    BmStreamingWindowBuildDiskIoTest,
+    heapSealedWideStringsFinalizeResidentAndEvictOnOutputPressure) {
+  constexpr vector_size_t kSize = 256;
+  constexpr vector_size_t kBatchRows = 16;
+  constexpr vector_size_t kPayloadBytes = 1 << 20;
+  std::vector<RowVectorPtr> batches;
+  for (vector_size_t offset = 0; offset < kSize; offset += kBatchRows) {
+    batches.push_back(vectorMaker_.rowVector(
+        {"d", "payload", "p", "s"},
+        {
+            vectorMaker_.flatVector<int64_t>(
+                kBatchRows, [offset](auto row) { return offset + row; }),
+            vectorMaker_.flatVector<std::string>(
+                kBatchRows,
+                [offset](auto row) {
+                  return std::string(
+                      kPayloadBytes, 'a' + ((offset + row) % 26));
+                }),
+            vectorMaker_.flatVector<int16_t>(
+                kBatchRows, [](auto) { return 0; }),
+            vectorMaker_.flatVector<int32_t>(
+                kBatchRows, [offset](auto row) { return offset + row; }),
+        }));
+  }
+
+  vector_size_t maxObservedBatchRows = 0;
+  const auto result = runSinglePartitionResidentAdmissionTest(
+      pool(),
+      "bm-window-heap-sealed-resident-evict",
+      320LL << 20,
+      batches,
+      kSize,
+      {"lag(d, 1) over (partition by p order by s)"},
+      {
+          {core::QueryConfig::kPreferredOutputBatchRows, "256"},
+          {core::QueryConfig::kMaxOutputBatchRows, "256"},
+          {core::QueryConfig::kPreferredOutputBatchBytes,
+           std::to_string(64LL << 20)},
+      },
+      [&](const RowVectorPtr& output, vector_size_t outputRows) {
+        maxObservedBatchRows = std::max(maxObservedBatchRows, output->size());
+        auto* payloads = output->childAt(1)->asFlatVector<StringView>();
+        auto* lagValues = output->childAt(4)->asFlatVector<int64_t>();
+        for (vector_size_t row = 0; row < output->size(); ++row) {
+          const auto expectedRow = outputRows + row;
+          EXPECT_EQ(
+              std::string(kPayloadBytes, 'a' + (expectedRow % 26)),
+              payloads->valueAt(row).str());
+          if (expectedRow == 0) {
+            EXPECT_TRUE(lagValues->isNullAt(row));
+          } else {
+            EXPECT_EQ(expectedRow - 1, lagValues->valueAt(row));
+          }
+        }
+      });
+
+  EXPECT_LE(maxObservedBatchRows, 64);
+  EXPECT_EQ(0, result.spillWriteBytesAfterInput);
+  EXPECT_EQ(1, result.windowReadPartitions);
+  EXPECT_GT(result.bufferManager.spillWriteBytes, 0);
+  EXPECT_GT(result.bufferManager.spillReadCount, 0);
+}
+
+TEST_F(
+    BmStreamingWindowBuildDiskIoTest,
+    doubleLagPayloadWithLargePreferredBatchCompletesWithoutOom) {
+  constexpr vector_size_t kSize = 12'288;
+  auto batches = makeWideMultiChunkBatches(vectorMaker_, kSize, 512, 0, 'a');
+  std::vector<vector_size_t> batchSizes;
+  const auto result = runSinglePartitionResidentAdmissionTest(
+      pool(),
+      "bm-window-double-lag-payload",
+      160LL << 20,
+      batches,
+      kSize,
+      {
+          "lag(payload, 1) over (partition by p order by s)",
+          "lag(payload, 2) over (partition by p order by s)",
+      },
+      {
+          {core::QueryConfig::kPreferredOutputBatchRows, "12288"},
+          {core::QueryConfig::kMaxOutputBatchRows, "12288"},
+          {core::QueryConfig::kPreferredOutputBatchBytes,
+           std::to_string(64LL << 20)},
+      },
+      [&](const RowVectorPtr& output, vector_size_t outputRows) {
+        batchSizes.push_back(output->size());
+        auto* payloads = output->childAt(1)->asFlatVector<StringView>();
+        auto* lag1 = output->childAt(kResidentAdmissionRowNumChannel)
+                         ->asFlatVector<StringView>();
+        auto* lag2 = output->childAt(kResidentAdmissionRowNumChannel + 1)
+                         ->asFlatVector<StringView>();
+        for (vector_size_t row = 0; row < output->size(); ++row) {
+          const auto expectedRow = outputRows + row;
+          EXPECT_EQ(
+              std::string(
+                  kResidentAdmissionPayloadBytes, 'a' + (expectedRow % 26)),
+              payloads->valueAt(row).str());
+          for (auto [lagVec, delta] :
+               {std::pair{lag1, 1}, std::pair{lag2, 2}}) {
+            if (expectedRow < delta) {
+              EXPECT_TRUE(lagVec->isNullAt(row));
+            } else {
+              EXPECT_EQ(
+                  std::string(
+                      kResidentAdmissionPayloadBytes,
+                      'a' + ((expectedRow - delta) % 26)),
+                  lagVec->valueAt(row).str());
+            }
+          }
+        }
+      });
+
+  ASSERT_GE(batchSizes.size(), 2);
+  EXPECT_EQ(64, batchSizes[0]);
+  EXPECT_GT(batchSizes[1], 64);
+  EXPECT_EQ(0, result.spillWriteBytesAfterInput);
+  EXPECT_EQ(0, result.bufferManager.spillWriteBytes);
+  EXPECT_EQ(1, result.fastPathPartitions);
+}
+
+TEST_F(
+    BmStreamingWindowBuildDiskIoTest,
+    windowOutputReclaimDoesNotSpillOtherBmLeaf) {
+  constexpr vector_size_t kRows = 512;
+  auto data = makeRowVector(
+      {"id", "payload"},
+      {makeFlatVector<int64_t>(kRows, [](auto row) { return row; }),
+       makeFlatVector<std::string>(
+           kRows, [](auto row) { return std::string(64, 'a' + row % 26); })});
+  auto node = std::dynamic_pointer_cast<const core::WindowNode>(
+      PlanBuilder(pool())
+          .values({data})
+          .streamingWindow({"row_number() over (order by id) as rank"})
+          .planNode());
+  ASSERT_NE(nullptr, node);
+
+  auto root = memory::memoryManager()->addRootPool(
+      "bm-window-output-reclaim-isolation",
+      memory::kMaxMemory,
+      memory::MemoryReclaimer::create());
+  auto directory = TempDirectoryPath::create();
+  auto task = makeDirectWindowTask(
+      node,
+      directory->path,
+      root,
+      {
+          {core::QueryConfig::kPreferredOutputBatchRows, "16"},
+          {core::QueryConfig::kMaxOutputBatchRows, "16"},
+      });
+  auto otherLeaf = task->bufferManager()->addOperatorPool("bm.other.operator");
+  std::shared_ptr<memory::bm::BlockHandle> otherBlock1;
+  std::shared_ptr<memory::bm::BlockHandle> otherBlock2;
+  {
+    auto h1 = task->bufferManager()->Allocate(
+        4ULL << 20, memory::bm::MemoryTag::kWindow, otherLeaf);
+    auto h2 = task->bufferManager()->Allocate(
+        4ULL << 20, memory::bm::MemoryTag::kWindow, otherLeaf);
+    otherBlock1 = h1.block();
+    otherBlock2 = h2.block();
+  }
+  const auto otherReservedBefore = otherLeaf->reservedBytes();
+  const auto spillWritesBefore = task->bufferManager()->stats().spillWriteCount;
+
+  auto driverCtx = std::make_unique<DriverCtx>(task, 0, 0, 0, 0);
+  auto* driverCtxRaw = driverCtx.get();
+  auto driver = Driver::testingCreate(std::move(driverCtx));
+  TestWindowInjection injection(WindowBuildType::kBmStreamingWindowBuild);
+  Window window(0, driverCtxRaw, node);
+  window.initialize();
+  window.addInput(data);
+  window.noMoreInput();
+  {
+    Operator::NonReclaimableSectionGuard guard(&window);
+    auto firstOutput = window.getOutput();
+    ASSERT_NE(nullptr, firstOutput);
+    EXPECT_EQ(16, firstOutput->size());
+  }
+
+  task->requestPause().wait();
+  auto resumeGuard = folly::makeGuard([&]() { Task::resume(task); });
+  memory::MemoryReclaimer::Stats stats;
+  uint64_t reclaimed = 0;
+  {
+    memory::ScopedMemoryArbitrationContext arbitrationContext{window.pool()};
+    reclaimed = window.pool()->reclaim(1, 10'000, stats);
+  }
+  resumeGuard.dismiss();
+  Task::resume(task);
+
+  EXPECT_EQ(0, reclaimed);
+  EXPECT_EQ(spillWritesBefore, task->bufferManager()->stats().spillWriteCount);
+  EXPECT_FALSE(task->bufferManager()->IsSpilled(otherBlock1));
+  EXPECT_FALSE(task->bufferManager()->IsSpilled(otherBlock2));
+  EXPECT_EQ(otherReservedBefore, otherLeaf->reservedBytes());
 }
 
 } // namespace

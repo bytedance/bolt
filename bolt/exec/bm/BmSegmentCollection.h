@@ -70,6 +70,7 @@ class BmSegmentCollection {
   // Segment lifecycle and partition ownership.
   SegmentId spillActiveSegment();
   SegmentId spillActivePartitionSegment(PartitionId partition);
+  SegmentId finalizeActiveResident(PartitionId partition = kDefaultPartition);
   void releaseSegment(SegmentId segment);
   void releaseSegments(folly::Range<const SegmentId*> segments);
   SegmentState segmentState(SegmentId segment) const;
@@ -146,11 +147,16 @@ class BmSegmentCollection {
   void releaseChunkBlocks(ChunkData& chunk);
   void popFrontRows(uint64_t rowCount);
   uint64_t segmentBytes(const SegmentData& segment) const;
+  std::pair<uint64_t, uint64_t> activeSegmentLiveChunksAndBytes(
+      PartitionId partition = kDefaultPartition) const;
   FOLLY_ALWAYS_INLINE uint32_t rowStride() const {
     return rowStride_;
   }
 
  private:
+  SegmentId finalizeResidentSegment(
+      SegmentData& segment,
+      std::vector<std::shared_ptr<memory::bm::BlockHandle>>* blocks = nullptr);
   BlockRef addBlock(uint32_t blockSize);
   ChunkData& ensureWritableChunk(SegmentData& segment);
   FOLLY_ALWAYS_INLINE size_t
