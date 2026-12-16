@@ -1258,7 +1258,25 @@ TEST_F(BmRowContainerDiskIoTest, CanBulkReadReservesForUnpinnedResidentBlocks) {
   ASSERT_GT(otherReservation, 0);
 
   const auto reservesBefore = bmPool->stats().numReserves;
+  // With ample free root capacity, the probe succeeds on the fast path without
+  // issuing a maybeReserve()/release() round trip.
   EXPECT_TRUE(container.canBulkRead({&segment, 1}));
+  EXPECT_EQ(reservesBefore, bmPool->stats().numReserves);
+  EXPECT_EQ(otherReservation, otherPool->reservedBytes());
+
+  // Under tight root free capacity (< 8 MiB quantum), unpinned resident blocks
+  // must still be counted as unloaded and trigger the reserve probe rather than
+  // succeeding unconditionally.
+  const auto freeBeforePressure = root_->freeBytes();
+  ASSERT_GT(freeBeforePressure, 4ULL << 20);
+  const auto pressureBytes = freeBeforePressure - (4ULL << 20);
+  auto pressurePool = root_->addLeafChild("bulk-read-unpinned-pressure");
+  auto* pressure = pressurePool->allocate(pressureBytes);
+  auto pressureGuard =
+      folly::makeGuard([&]() { pressurePool->free(pressure, pressureBytes); });
+  ASSERT_LT(root_->freeBytes(), 8ULL << 20);
+
+  EXPECT_FALSE(container.canBulkRead({&segment, 1}));
   EXPECT_EQ(reservesBefore + 1, bmPool->stats().numReserves);
   EXPECT_EQ(otherReservation, otherPool->reservedBytes());
 }

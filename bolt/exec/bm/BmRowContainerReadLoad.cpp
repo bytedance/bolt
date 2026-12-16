@@ -16,6 +16,7 @@
 
 #include "bolt/exec/bm/BmRowContainer.h"
 
+#include "bolt/common/base/BitUtil.h"
 #include "bolt/common/base/Exceptions.h"
 #include "bolt/exec/Driver.h"
 #include "bolt/exec/Task.h"
@@ -60,6 +61,37 @@ uint64_t spilledBytesForChunk(
   return bytes;
 }
 
+bool probeAdmissionHeadroom(
+    memory::MemoryPool& allocationPool,
+    uint64_t requestedBytes) {
+  if (requestedBytes == 0) {
+    return true;
+  }
+  // Fast path: when the task root already has enough free capacity (rounded up
+  // to the 8 MiB top-tier reservation quantum), avoid acquiring the
+  // executor-wide ExecutionMemoryPool lock in
+  // maybeScopedDisableMemoryExpansion() and the maybeReserve()/release() round
+  // trip. Unlimited roots (capacity == kMaxMemory) report freeBytes() == 0 and
+  // fall back to the guarded slow path.
+  constexpr uint64_t kProbeGrowthQuantum = 8ULL << 20;
+  if (requestedBytes <=
+          std::numeric_limits<uint64_t>::max() - kProbeGrowthQuantum &&
+      !allocationPool.aborted() &&
+      allocationPool.freeBytes() >=
+          bits::roundUp(requestedBytes, kProbeGrowthQuantum)) {
+    return true;
+  }
+  // Disable new task quota borrowing for this admission probe only.
+  const auto* context = exec::driverThreadContext();
+  const auto* driverCtx = context != nullptr ? context->driverCtx() : nullptr;
+  const auto guard = driverCtx != nullptr
+      ? driverCtx->task->maybeScopedDisableMemoryExpansion()
+      : std::nullopt;
+  const auto reserved = allocationPool.maybeReserve(requestedBytes);
+  allocationPool.release();
+  return reserved;
+}
+
 } // namespace
 
 uint64_t BmRowContainer::unloadedBytes(
@@ -89,16 +121,7 @@ bool BmRowContainer::canBulkRead(
   if (bytes > maxBulkReadBytes) {
     return false;
   }
-  // Disable new task quota borrowing for this admission probe only.
-  const auto* context = exec::driverThreadContext();
-  const auto* driverCtx = context != nullptr ? context->driverCtx() : nullptr;
-  const auto guard = driverCtx != nullptr
-      ? driverCtx->task->maybeScopedDisableMemoryExpansion()
-      : std::nullopt;
-  const auto reserved =
-      allocationPool_->maybeReserve(bytes * admissionMultiplier);
-  allocationPool_->release();
-  return reserved;
+  return probeAdmissionHeadroom(*allocationPool_, bytes * admissionMultiplier);
 }
 
 bool BmRowContainer::canKeepActiveSegmentResident(PartitionId partition) const {
@@ -107,14 +130,7 @@ bool BmRowContainer::canKeepActiveSegmentResident(PartitionId partition) const {
   if (liveChunks <= 1) {
     return true;
   }
-  const auto* context = exec::driverThreadContext();
-  const auto* driverCtx = context != nullptr ? context->driverCtx() : nullptr;
-  const auto guard = driverCtx != nullptr
-      ? driverCtx->task->maybeScopedDisableMemoryExpansion()
-      : std::nullopt;
-  const auto reserved = allocationPool_->maybeReserve(totalBytes);
-  allocationPool_->release();
-  return reserved;
+  return probeAdmissionHeadroom(*allocationPool_, totalBytes);
 }
 
 void BmRowContainer::ensureSegmentsLoaded(
