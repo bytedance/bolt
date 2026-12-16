@@ -214,14 +214,26 @@ TEST_F(OrcWriterTest, base) {
 
 TEST_F(OrcWriterTest, readWithoutFooterStatistics) {
   const auto path = tempPath_->path + "/stats.orc";
-  const auto data = makeRowVector({"id"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  const auto data = makeRowVector(
+      {"payload"},
+      {makeNullableFlatVector<std::string>(
+          {"ab", std::nullopt, "xyz"}, VARBINARY())});
   BoltOrcWriteOption options;
+  options.compression = CompressionKind_NONE;
   auto writer = createLocalWriter(path, asRowType(data->type()), options);
   writer->write(data);
   writer->close();
 
   // Retain the uncompressed stripes and rewrite only the footer and postscript.
   auto original = createLocalReader(path);
+  const auto stats = original->columnStatistics(1);
+  const auto* binary = dynamic_cast<const BinaryColumnStatistics*>(stats.get());
+  ASSERT_NE(binary, nullptr);
+  EXPECT_EQ(binary->hasNull(), true);
+  EXPECT_EQ(binary->getTotalLength(), 5);
+  EXPECT_EQ(binary->getRawSize(), std::nullopt);
+  EXPECT_EQ(binary->getSize(), std::nullopt);
+
   auto footer = *original->getFooter().getOrcPtr();
   auto ps = *original->getPostscript().getOrcPtr();
   const auto prefixSize =

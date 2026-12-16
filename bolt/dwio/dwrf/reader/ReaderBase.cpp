@@ -83,7 +83,8 @@ FooterStatisticsImpl::FooterStatisticsImpl(
     if (!colStats_[i]) {
       colStats_[i] = footer.format() == DwrfFormat::kOrc
           ? buildColumnStatisticsFromProto(
-                footer.getOrcPtr()->statistics(i), statsContext)
+                footer.getOrcPtr()->statistics(i),
+                reader.getPostScript().writerVersion())
           : buildColumnStatisticsFromProto(footer.statistics(i), statsContext);
     }
   }
@@ -259,14 +260,14 @@ std::unique_ptr<ColumnStatistics> ReaderBase::getColumnStatistics(
       static_cast<uint32_t>(footer_->typesSize()),
       "column index out of range");
   // A valid schema node may have no footer statistics.
-  if (index >= footer_->statisticsSize()) {
+  if (index >= static_cast<uint32_t>(footer_->statisticsSize())) {
     return nullptr;
   }
-  StatsContext statsContext(getWriterVersion());
   if (footer_->format() == DwrfFormat::kOrc) {
     return buildColumnStatisticsFromProto(
-        footer_->getOrcPtr()->statistics(index), statsContext);
+        footer_->getOrcPtr()->statistics(index), postScript_->writerVersion());
   }
+  StatsContext statsContext(getWriterVersion());
   if (!handler_->isEncrypted(index)) {
     auto& stats = footer_->statistics(index);
     return buildColumnStatisticsFromProto(stats, statsContext);

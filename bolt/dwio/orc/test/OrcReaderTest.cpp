@@ -68,6 +68,11 @@ TEST_F(OrcReaderTest, testOrcReaderSimple) {
     }
   }
   EXPECT_EQ(rowNumber, 32768);
+  const auto stats = reader->columnStatistics(1);
+  ASSERT_NE(stats, nullptr);
+  EXPECT_EQ(stats->hasNull(), false);
+  EXPECT_EQ(stats->getRawSize(), std::nullopt);
+  EXPECT_EQ(stats->getSize(), std::nullopt);
 }
 TEST_F(OrcReaderTest, testOrcReaderComplexTypes) {
   const std::string icebergOrc(getExamplesFilePath("complextypes_iceberg.orc"));
@@ -130,6 +135,36 @@ TEST_F(OrcReaderTest, testOrcReaderVarchar) {
   EXPECT_EQ(ints->hasNull(), std::nullopt);
   auto all = reader->getStatistics();
   EXPECT_EQ(all->getColumnStatistics(1).getNumberOfValues(), counter);
+
+  // This file uses HIVE-8732 (writer version 1), which records UTF-8 bounds.
+  const auto strings = reader->columnStatistics(2);
+  const auto* str = dynamic_cast<const StringColumnStatistics*>(strings.get());
+  ASSERT_NE(str, nullptr);
+  EXPECT_EQ(str->getMinimum(), "1000");
+  EXPECT_EQ(str->getMaximum(), "9a");
+  EXPECT_EQ(str->getTotalLength(), 23892);
+  const auto* bulk =
+      dynamic_cast<const StringColumnStatistics*>(&all->getColumnStatistics(2));
+  ASSERT_NE(bulk, nullptr);
+  EXPECT_EQ(bulk->getTotalLength(), str->getTotalLength());
+  EXPECT_TRUE(rowReader->estimatedRowSize().has_value());
+}
+
+TEST_F(OrcReaderTest, legacyOrcStringStatistics) {
+  proto::orc::ColumnStatistics column;
+  auto* strings = column.mutable_stringstatistics();
+  strings->set_minimum("a");
+  strings->set_maximum("xyz");
+  strings->set_sum(4);
+
+  // An omitted writer version defaults to the original ORC writer (0).
+  proto::orc::PostScript ps;
+  auto stats = buildColumnStatisticsFromProto(column, ps.writerversion());
+  const auto* str = dynamic_cast<const StringColumnStatistics*>(stats.get());
+  ASSERT_NE(str, nullptr);
+  EXPECT_EQ(str->getMinimum(), std::nullopt);
+  EXPECT_EQ(str->getMaximum(), std::nullopt);
+  EXPECT_EQ(str->getTotalLength(), 4);
 }
 
 TEST_F(OrcReaderTest, testOrcReaderDate) {
