@@ -21,7 +21,6 @@
 #include "bolt/common/memory/bm/MemoryTag.h"
 #include "bolt/exec/bm/BmAggregateWindow.h"
 
-#include <folly/ScopeGuard.h>
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -293,6 +292,9 @@ void BmStreamingWindowBuild::splitRowsIntoPartitions(
 }
 
 void BmStreamingWindowBuild::recordResidentPreviousRow(const char* row) {
+  if (boundaryKeyColumns_.empty()) {
+    return;
+  }
   previousRow_.row = row;
   previousRow_.ownedRow.clear();
   previousRow_.ownedVariableData.clear();
@@ -346,23 +348,6 @@ void BmStreamingWindowBuild::markAllDescriptorsSpilled() {
   }
 }
 
-bool BmStreamingWindowBuild::descriptorContainsActiveSegment(
-    const BmWindowPartitionDescriptor& descriptor) const {
-  if (bmData_ == nullptr) {
-    return false;
-  }
-  const auto activeSegment = bmData_->activeSegmentId();
-  if (activeSegment == exec::bm::kNoSegment) {
-    return false;
-  }
-  for (const auto& range : descriptor.ranges) {
-    if (range.segment == activeSegment) {
-      return true;
-    }
-  }
-  return false;
-}
-
 vector_size_t BmStreamingWindowBuild::activeRowsInDescriptor(
     const BmWindowPartitionDescriptor& descriptor) const {
   if (bmData_ == nullptr) {
@@ -412,6 +397,35 @@ void BmStreamingWindowBuild::spillActiveRows() {
   activeRows_ = 0;
 }
 
+void BmStreamingWindowBuild::prepareActiveSegmentForRead(
+    const BmWindowPartitionDescriptor& descriptor) {
+  if (descriptor.hasSpilledRows) {
+    spillActiveRows();
+    return;
+  }
+
+  // The admission probe must not spill the segment we are deciding to keep.
+  memory::NonReclaimableSectionGuard guard(nonReclaimableSection_);
+  if (!descriptor.residentRows.empty() &&
+      bmData_->canKeepActiveSegmentResident()) {
+    return;
+  }
+
+  // A deferred front pop can free whole chunks. Retry only after a pop.
+  if (releasedRowsPendingPop_ > 0) {
+    flushReleasedRows(true);
+    if (!descriptor.residentRows.empty() &&
+        bmData_->canKeepActiveSegmentResident()) {
+      return;
+    }
+  }
+
+  copyPreviousRowBeforeSpill();
+  clearAllResidentRowPointers();
+  bmData_->finalizeActiveSegmentResident();
+  activeRows_ = 0;
+}
+
 void BmStreamingWindowBuild::flushReleasedRows(bool force) {
   if (releasedRowsPendingPop_ == 0) {
     return;
@@ -453,9 +467,7 @@ void BmStreamingWindowBuild::addInput(RowVectorPtr input) {
   auto reordered = makeReorderedInput(input);
   std::vector<char*> rows;
   prepareMemoryForAppend(reordered);
-  *nonReclaimableSection_ = true;
-  auto reclaimGuard =
-      folly::makeGuard([&] { *nonReclaimableSection_ = false; });
+  memory::NonReclaimableSectionGuard guard(nonReclaimableSection_);
   bmData_->appendBatch(reordered, exec::bm::kDefaultPartition, &rows);
   BOLT_CHECK_EQ(rows.size(), input->size());
 
@@ -515,15 +527,15 @@ bool BmStreamingWindowBuild::hasNextPartition() {
 
 std::shared_ptr<exec::WindowPartition> BmStreamingWindowBuild::nextPartition() {
   BOLT_CHECK(hasNextPartition(), "No window partitions available");
-  if (readyPartitions_.front().hasSpilledRows &&
-      descriptorContainsActiveSegment(readyPartitions_.front())) {
-    spillActiveRows();
+  const auto activeRows = activeRowsInDescriptor(readyPartitions_.front());
+  if (activeRows > 0) {
+    prepareActiveSegmentForRead(readyPartitions_.front());
   }
   auto descriptor = std::move(readyPartitions_.front());
   readyPartitions_.pop_front();
 
   returnedPartitionRows_ = descriptor.numRows;
-  returnedActiveRows_ = activeRowsInDescriptor(descriptor);
+  returnedActiveRows_ = activeRows_ == 0 ? 0 : activeRows;
 
   auto partition = std::make_shared<BmWindowPartition>(
       bmData_.get(),

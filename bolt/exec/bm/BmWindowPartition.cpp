@@ -23,6 +23,7 @@
 #include <folly/Synchronized.h>
 #endif
 
+#include <boost/sort/pdqsort/pdqsort.hpp>
 #include <algorithm>
 #include <unordered_set>
 
@@ -99,6 +100,42 @@ std::vector<exec::bm::SegmentId> collectSegmentIds(
     }
   }
   return segments;
+}
+
+exec::bm::SegmentRowRange singleRowRange(
+    const std::vector<exec::bm::SegmentRowRange>& rowRanges,
+    vector_size_t rowOffset) {
+  for (const auto& range : rowRanges) {
+    if (rowOffset < static_cast<vector_size_t>(range.count)) {
+      return {
+          range.segment,
+          static_cast<exec::bm::RowNumber>(range.begin + rowOffset),
+          1};
+    }
+    rowOffset -= static_cast<vector_size_t>(range.count);
+  }
+  BOLT_UNREACHABLE();
+}
+
+template <typename Fn>
+void forEachWindowReadChunk(
+    folly::Range<const exec::bm::SegmentRowRange*> ranges,
+    exec::bm::ReadOnlyWindowReadSession& session,
+    Fn&& fn) {
+  vector_size_t offset = 0;
+  for (auto range : ranges) {
+    while (range.count > 0) {
+      auto rows = session.loadChunkBoundedRowsScoped(range);
+      const auto count = static_cast<vector_size_t>(rows.size());
+#ifndef NDEBUG
+      recordLoadedRows(count);
+#endif
+      fn(rows.data(), count, offset);
+      offset += count;
+      range.begin += static_cast<exec::bm::RowNumber>(count);
+      range.count -= static_cast<exec::bm::RowNumber>(count);
+    }
+  }
 }
 
 } // namespace
@@ -204,6 +241,14 @@ bool BmWindowPartition::canBulkReadPartition() const {
   if (rowRanges_.empty() || segmentIds_.empty()) {
     return false;
   }
+  for (const auto segmentId : segmentIds_) {
+    // kFinalizedResident segments were unpinned to stream chunk-by-chunk
+    // without re-pinning all chunks or triggering eviction during a probe.
+    if (data_->segmentState(segmentId) ==
+        exec::bm::SegmentState::kFinalizedResident) {
+      return false;
+    }
+  }
   return data_->canBulkRead({segmentIds_.data(), segmentIds_.size()});
 }
 
@@ -248,6 +293,18 @@ void BmWindowPartition::recordAccessMode() const {
 
 vector_size_t BmWindowPartition::numRows() const {
   return numRows_;
+}
+
+std::optional<uint64_t> BmWindowPartition::estimateInputRowSize(
+    vector_size_t partitionOffset) const {
+  for (const auto& range : rowRanges_) {
+    if (partitionOffset < range.count) {
+      return data_->estimateChunkRowSize(
+          range.segment, range.begin + partitionOffset, calibratedOutputChunk_);
+    }
+    partitionOffset -= range.count;
+  }
+  return std::nullopt;
 }
 
 exec::bm::ScopedLoadedRows BmWindowPartition::loadRows(
@@ -455,6 +512,30 @@ void BmWindowPartition::extractColumn(
         exactSize);
     return;
   }
+  if (ensureAccessMode() == RowAccessMode::kWindowRead) {
+    BOLT_CHECK_LE(partitionOffset + numRows, this->numRows());
+    if (numRows == 0) {
+      result->resize(resultOffset);
+      return;
+    }
+    BOLT_CHECK(readSession_.has_value());
+    auto ranges = getSegmentRanges(partitionOffset, numRows);
+    forEachWindowReadChunk(
+        {ranges.data(), ranges.size()},
+        *readSession_,
+        [&](const char* const* rows,
+            vector_size_t count,
+            vector_size_t offset) {
+          extractRowsToVector(
+              rows,
+              count,
+              inputMapping_[columnIndex],
+              resultOffset + offset,
+              result,
+              exactSize);
+        });
+    return;
+  }
 
   auto rows = loadRows(partitionOffset, numRows);
   extractRowsToVector(
@@ -497,7 +578,6 @@ void BmWindowPartition::extractColumn(
   std::vector<vector_size_t> selectedPositions;
   std::vector<exec::bm::SegmentRowRange> selectedRanges;
   selectedPositions.reserve(rowNumbers.size());
-  selectedRanges.reserve(rowNumbers.size());
 
   VectorPtr repeatedValue;
   auto copyRepeatedRow = [&](vector_size_t position,
@@ -513,12 +593,6 @@ void BmWindowPartition::extractColumn(
     for (auto offset = 0; offset < runRows; ++offset) {
       result->copy(repeatedValue.get(), resultOffset + position + offset, 0, 1);
     }
-  };
-
-  auto addFallbackRow = [&](vector_size_t position, vector_size_t rowNumber) {
-    selectedPositions.push_back(position);
-    auto ranges = getSegmentRanges(rowNumber, 1);
-    selectedRanges.insert(selectedRanges.end(), ranges.begin(), ranges.end());
   };
 
   for (auto i = 0; i < rowNumbers.size();) {
@@ -559,36 +633,77 @@ void BmWindowPartition::extractColumn(
       }
     } else {
       for (auto offset = 0; offset < runRows; ++offset) {
-        addFallbackRow(i + offset, rowNumber + offset);
+        selectedPositions.push_back(i + offset);
       }
     }
     i += runRows;
   }
 
-  exec::bm::ScopedLoadedRows selectedLease;
+  if (!selectedPositions.empty()) {
+    const auto bySourceRow = [&](vector_size_t a, vector_size_t b) {
+      return rowNumbers[a] < rowNumbers[b];
+    };
+    if (mode == RowAccessMode::kWindowRead &&
+        !std::is_sorted(
+            selectedPositions.begin(), selectedPositions.end(), bySourceRow)) {
+      boost::sort::pdqsort(
+          selectedPositions.begin(), selectedPositions.end(), bySourceRow);
+    }
+    selectedRanges.reserve(selectedPositions.size());
+    for (const auto pos : selectedPositions) {
+      selectedRanges.push_back(singleRowRange(rowRanges_, rowNumbers[pos]));
+    }
+  }
+
+  if (mode == RowAccessMode::kWindowRead && !selectedRanges.empty()) {
+    BOLT_CHECK(readSession_.has_value());
+    VectorPtr temp;
+    std::vector<BaseVector::CopyRange> copyRanges;
+    readSession_->forEachSelectedChunk(
+        {selectedRanges.data(), selectedRanges.size()},
+        [&](const exec::bm::ScopedLoadedRows& loaded, size_t begin) {
+          const auto count = static_cast<vector_size_t>(loaded.size());
+#ifndef NDEBUG
+          recordLoadedRows(count);
+#endif
+          if (!temp) {
+            temp = BaseVector::create(
+                schema_->logicalTypes[columnIndex], count, result->pool());
+          } else {
+            BaseVector::prepareForReuse(temp, count);
+          }
+          data_->extractColumnResident(
+              loaded.data(),
+              count,
+              inputMapping_[columnIndex],
+              temp,
+              exactSize);
+          copyRanges.resize(count);
+          for (vector_size_t i = 0; i < count; ++i) {
+            copyRanges[i] = {i, resultOffset + selectedPositions[begin + i], 1};
+          }
+          result->copyRanges(temp.get(), copyRanges);
+        });
+    if (result->size() != resultSize) {
+      result->resize(resultSize, false);
+    }
+    return;
+  }
+
   if (mode == RowAccessMode::kBulkRead && !selectedRanges.empty()) {
     BOLT_CHECK(bulkSession_.has_value());
     selectedRows =
         bulkSession_->loadRows({selectedRanges.data(), selectedRanges.size()});
-  } else if (mode == RowAccessMode::kWindowRead && !selectedRanges.empty()) {
-    BOLT_CHECK(readSession_.has_value());
-#ifndef NDEBUG
-    recordLoadedRows(selectedRanges.size());
-#endif
-    selectedLease = readSession_->loadRowsScoped(
-        {selectedRanges.data(), selectedRanges.size()});
   }
 
-  const auto* selectedData =
-      selectedLease.empty() ? selectedRows.data() : selectedLease.data();
-  const auto selectedSize =
-      selectedLease.empty() ? selectedRows.size() : selectedLease.size();
-  if (selectedSize != 0) {
+  if (!selectedRows.empty()) {
     auto temp = BaseVector::create(
-        schema_->logicalTypes[columnIndex], selectedSize, result->pool());
+        schema_->logicalTypes[columnIndex],
+        selectedRows.size(),
+        result->pool());
     data_->extractColumnResident(
-        selectedData,
-        selectedSize,
+        selectedRows.data(),
+        selectedRows.size(),
         inputMapping_[columnIndex],
         temp,
         exactSize);
@@ -706,9 +821,21 @@ void BmWindowPartition::extractNulls(
   BufferPtr batchNulls;
   vector_size_t offset = 0;
   while (offset < numRows) {
-    const auto batchRows =
+    const auto maxBatchRows =
         std::min<vector_size_t>(kExtractNullsBatchRows, numRows - offset);
-    auto rows = loadRows(partitionOffset + offset, batchRows);
+    exec::bm::ScopedLoadedRows rows;
+    if (ensureAccessMode() == RowAccessMode::kWindowRead) {
+      BOLT_CHECK(readSession_.has_value());
+      const auto ranges =
+          getSegmentRanges(partitionOffset + offset, maxBatchRows);
+      rows = readSession_->loadChunkBoundedRowsScoped(ranges.front());
+#ifndef NDEBUG
+      recordLoadedRows(rows.size());
+#endif
+    } else {
+      rows = loadRows(partitionOffset + offset, maxBatchRows);
+    }
+    const auto batchRows = static_cast<vector_size_t>(rows.size());
 #ifndef NDEBUG
     recordExtractNullBatch(batchRows);
 #endif
@@ -833,6 +960,37 @@ void BmWindowPartition::extractColumns(
           results[i],
           exactSize);
     }
+    return;
+  }
+  if (ensureAccessMode() == RowAccessMode::kWindowRead) {
+    BOLT_CHECK_LE(partitionOffset + numRows, this->numRows());
+    if (numRows == 0) {
+      for (const auto& result : results) {
+        result->resize(0);
+      }
+      return;
+    }
+    if (columnIndices.empty()) {
+      return;
+    }
+    BOLT_CHECK(readSession_.has_value());
+    auto ranges = getSegmentRanges(partitionOffset, numRows);
+    forEachWindowReadChunk(
+        {ranges.data(), ranges.size()},
+        *readSession_,
+        [&](const char* const* rows,
+            vector_size_t count,
+            vector_size_t offset) {
+          for (auto i = 0; i < columnIndices.size(); ++i) {
+            extractRowsToVector(
+                rows,
+                count,
+                inputMapping_[columnIndices[i]],
+                offset,
+                results[i],
+                exactSize);
+          }
+        });
     return;
   }
 

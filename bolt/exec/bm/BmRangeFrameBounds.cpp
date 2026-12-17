@@ -113,6 +113,116 @@ vector_size_t BmRangeFrameBounds::searchFrameValue(
   return params.step == 1 ? partition.numRows() + 1 : -1;
 }
 
+void BmRangeFrameBounds::updateWindowReadBounds(
+    const BmWindowPartition& partition,
+    bool isStartBound,
+    bool isPreceding,
+    column_index_t frameColumn,
+    vector_size_t startRow,
+    vector_size_t numRows,
+    const vector_size_t* rawPeerBounds,
+    vector_size_t* rawFrameBounds) {
+  const auto orderByPhysicalColumn = partition.sortKeyInfo()[0].first;
+  const auto& mapping = partition.inputMapping_;
+  const auto orderIt =
+      std::find(mapping.begin(), mapping.end(), orderByPhysicalColumn);
+  BOLT_DCHECK(orderIt != mapping.end());
+  const auto orderColumn =
+      static_cast<column_index_t>(orderIt - mapping.begin());
+
+  const auto& types = partition.schema_->logicalTypes;
+  const auto order = partition.sortKeyInfo()[0].second;
+  const CompareFlags flags{
+      .nullsFirst = order.isNullsFirst(),
+      .ascending = order.isAscending(),
+      .equalsOnly = false};
+
+  // Copy only the sort key and precomputed frame target by chunk. Holding row
+  // pointers for the whole batch would keep unrelated payload columns pinned
+  // until every bound has been resolved.
+  const column_index_t columns[]{orderColumn, frameColumn};
+  VectorPtr extracted[]{
+      BaseVector::create(types[orderColumn], numRows, partition.pool_),
+      BaseVector::create(types[frameColumn], numRows, partition.pool_)};
+  partition.extractColumns({columns, 2}, startRow, numRows, {extracted, 2});
+  auto& orderKeys = extracted[0];
+  const auto& targetKeys = extracted[1];
+
+  // Under `flags`, partition rows are sorted in non-decreasing order:
+  // - Start bound: first row with order >= target (lower_bound: cmp >= 0).
+  // - End bound:   last row with order <= target, i.e. one before the first
+  //                row with order > target (upper_bound - 1: cmp > 0).
+  // Thus `isPastBound(j)` is monotonically [false..., true...] left-to-right
+  // within every block:
+  // - PRECEDING scans blocks right-to-left until the block's left edge reaches
+  //   `false` (`!isPastBound(left)`).
+  // - FOLLOWING scans blocks left-to-right until the block's right edge reaches
+  //   `true` (`isPastBound(right - 1)`).
+  const auto resolveInBlock = [&](const BaseVector& orderBlock,
+                                  vector_size_t blockStartRow,
+                                  vector_size_t row) {
+    const auto currentRow = startRow + row;
+    vector_size_t left =
+        isPreceding ? 0 : std::max(currentRow - blockStartRow, 0);
+    vector_size_t right = isPreceding
+        ? std::min(currentRow - blockStartRow + 1, orderBlock.size())
+        : orderBlock.size();
+
+    const auto isPastBound = [&](vector_size_t j) {
+      const auto cmp =
+          orderBlock.compare(targetKeys.get(), j, row, flags).value();
+      return isStartBound ? (cmp >= 0) : (cmp > 0);
+    };
+
+    const bool crossedInBlock =
+        isPreceding ? !isPastBound(left) : isPastBound(right - 1);
+    if (!crossedInBlock) {
+      return false;
+    }
+
+    while (left < right) {
+      const auto mid = left + (right - left) / 2;
+      if (isPastBound(mid)) {
+        right = mid;
+      } else {
+        left = mid + 1;
+      }
+    }
+    const auto firstPastRow = blockStartRow + left;
+    rawFrameBounds[row] = isStartBound ? firstPastRow : firstPastRow - 1;
+    return true;
+  };
+
+  const vector_size_t outOfPartitionBound =
+      isPreceding ? -1 : partition.numRows() + 1;
+  std::vector<vector_size_t> pendingRows;
+  for (vector_size_t row = 0; row < numRows; ++row) {
+    if (targetKeys->isNullAt(row)) {
+      rawFrameBounds[row] = rawPeerBounds[row];
+    } else if (!resolveInBlock(*orderKeys, startRow, row)) {
+      rawFrameBounds[row] = outOfPartitionBound;
+      pendingRows.push_back(row);
+    }
+  }
+
+  vector_size_t searchEdge = isPreceding ? startRow : startRow + numRows;
+  while (!pendingRows.empty() &&
+         (isPreceding ? searchEdge > 0 : searchEdge < partition.numRows())) {
+    const vector_size_t blockRows = std::min(
+        kWindowReadBatchRows,
+        isPreceding ? searchEdge : partition.numRows() - searchEdge);
+    const vector_size_t blockStartRow =
+        isPreceding ? searchEdge - blockRows : searchEdge;
+    BaseVector::prepareForReuse(orderKeys, blockRows);
+    partition.extractColumn(
+        orderColumn, blockStartRow, blockRows, 0, orderKeys);
+    std::erase_if(pendingRows, [&](vector_size_t row) {
+      return resolveInBlock(*orderKeys, blockStartRow, row);
+    });
+    searchEdge = isPreceding ? blockStartRow : blockStartRow + blockRows;
+  }
+}
+
 template <typename BoundTest>
 void BmRangeFrameBounds::updateKRangeFrameBounds(
     const BmWindowPartition& partition,
@@ -159,6 +269,20 @@ void BmRangeFrameBounds::compute(
     vector_size_t numRows,
     const vector_size_t* rawPeerBounds,
     vector_size_t* rawFrameBounds) {
+  if (partition.ensureAccessMode() ==
+      BmWindowPartition::RowAccessMode::kWindowRead) {
+    updateWindowReadBounds(
+        partition,
+        isStartBound,
+        isPreceding,
+        frameColumn,
+        startRow,
+        numRows,
+        rawPeerBounds,
+        rawFrameBounds);
+    return;
+  }
+
   using BoundTest = bool (*)(int);
   if (isPreceding) {
     updateKRangeFrameBounds(
