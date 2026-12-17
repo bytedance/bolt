@@ -29,12 +29,21 @@
  */
 
 #pragma once
+
+#include "bolt/common/base/Nulls.h"
+
 namespace bytedance::bolt::parquet {
 
 class BooleanDecoder {
  public:
+  static constexpr int32_t kDenseBlockSize = 32;
+
   BooleanDecoder(const char* FOLLY_NONNULL start, const char* FOLLY_NONNULL end)
       : bufferStart_(start), bufferEnd_(end) {}
+
+  /// Decodes consecutive non-null values into one byte per value, preserving
+  /// any unread bits for the next read.
+  void readDense(int32_t numValues, int8_t* FOLLY_NONNULL output);
 
   void skip(uint64_t numValues) {
     skip<false>(numValues, 0, nullptr);
