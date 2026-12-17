@@ -24,7 +24,14 @@
 #include <arrow/status.h>
 #include <arrow/table.h>
 #include <arrow/util/compression.h>
+#include <folly/Conv.h>
+#include <folly/String.h>
+#include <cmath>
+#include <limits>
+#include <numbers>
+#include <utility>
 #include "bolt/dwio/common/DataBuffer.h"
+#include "bolt/dwio/common/TypeWithId.h"
 #include "bolt/exec/MemoryReclaimer.h"
 #include "bolt/vector/arrow/Bridge.h"
 
@@ -190,12 +197,14 @@ std::shared_ptr<ArrowOrcWriteOption> getArrowOrcWriteOptions(
     const BoltOrcWriteOption& options) {
   auto arrowOption = std::make_shared<ArrowOrcWriteOption>();
 
-  if (!options.enableDictionary) {
-    // Use 0 to disable dictionary encoding.
-    arrowOption->dictionary_key_size_threshold = 0;
-  }
   arrowOption->compression = getArrowOrcCompression(options.compression);
   arrowOption->stripe_size = options.dataPageSize;
+  arrowOption->compression_block_size = options.compressionBlockSize;
+  arrowOption->dictionary_key_size_threshold =
+      options.enableDictionary ? options.dictionaryKeySizeThreshold : 0;
+  arrowOption->row_index_stride = options.rowIndexStride;
+  arrowOption->bloom_filter_columns = options.bloomFilterColumns;
+  arrowOption->bloom_filter_fpp = options.bloomFilterFpp;
   return arrowOption;
 }
 
@@ -302,13 +311,16 @@ void ArrowOrcWriter::flush() {
   }
 }
 
+void ArrowOrcWriter::openWriter() {
+  ARROW_ASSIGN_OR_THROW(
+      arrowContext_->writer,
+      ORCFileWriter::Open(stream_.get(), *arrowContext_->arrowWriteOptions));
+}
+
 void ArrowOrcWriter::flush(int64_t rowsInCurrentRowGroup) {
   if (arrowContext_->stagingRows > 0) {
     if (!arrowContext_->writer) {
-      ARROW_ASSIGN_OR_THROW(
-          arrowContext_->writer,
-          ORCFileWriter::Open(
-              this->stream_.get(), *arrowContext_->arrowWriteOptions));
+      openWriter();
     }
 
     auto fields = arrowContext_->schema->fields();
@@ -353,10 +365,7 @@ void ArrowOrcWriter::writeRecordBatch(
   }
   if (!arrowContext_->writer) {
     BOLT_CHECK_NOT_NULL(arrowPool_);
-    ARROW_ASSIGN_OR_THROW(
-        arrowContext_->writer,
-        ORCFileWriter::Open(
-            this->stream_.get(), *arrowContext_->arrowWriteOptions));
+    openWriter();
   }
   ARROW_THROW_NOT_OK(arrowContext_->writer->Write(*recordBatch));
   ARROW_THROW_NOT_OK(stream_->Flush());
@@ -442,12 +451,28 @@ bool ArrowOrcWriter::isCodecAvailable(common::CompressionKind compression) {
 }
 
 void ArrowOrcWriter::close() {
+  if (stream_->closed()) {
+    return;
+  }
   flush();
 
-  if (arrowContext_->writer) {
-    ARROW_THROW_NOT_OK(arrowContext_->writer->Close());
-    arrowContext_->writer.reset();
+  if (!arrowContext_->writer) {
+    // Arrow initializes the ORC schema on the first write, including empty
+    // files.
+    if (!arrowContext_->schema) {
+      ArrowSchema schema;
+      exportToArrow(
+          BaseVector::create(schema_, 0, generalPool_.get()), schema, options_);
+      ARROW_ASSIGN_OR_THROW(
+          arrowContext_->schema, ::arrow::ImportSchema(&schema));
+    }
+    openWriter();
+    ARROW_ASSIGN_OR_THROW(
+        auto empty, ::arrow::Table::MakeEmpty(arrowContext_->schema));
+    ARROW_THROW_NOT_OK(arrowContext_->writer->Write(*empty));
   }
+  ARROW_THROW_NOT_OK(arrowContext_->writer->Close());
+  arrowContext_->writer.reset();
   ARROW_THROW_NOT_OK(stream_->Close());
 
   arrowContext_->stagingChunks.clear();
@@ -456,6 +481,31 @@ void ArrowOrcWriter::close() {
 void ArrowOrcWriter::abort() {
   stream_->abort();
   arrowContext_.reset();
+}
+
+namespace {
+
+// ORC assigns IDs in preorder, including the root and nested fields.
+const dwio::common::TypeWithId* findBloomFilterColumn(
+    const dwio::common::TypeWithId& root,
+    folly::StringPiece path) {
+  auto* node = &root;
+  while (!path.empty()) {
+    if (!node->type()->isRow()) {
+      return nullptr;
+    }
+    const auto field = path.split_step('.');
+    const auto& names = node->type()->asRow().names();
+    const auto it =
+        std::find_if(names.begin(), names.end(), [&](const auto& name) {
+          return field.equals(name, folly::AsciiCaseInsensitive{});
+        });
+    if (it == names.end()) {
+      return nullptr;
+    }
+    node = node->childAt(it - names.begin()).get();
+  }
+  return node;
 }
 
 BoltOrcWriteOption getOrcOptions(const dwio::common::WriterOptions& options) {
@@ -468,8 +518,71 @@ BoltOrcWriteOption getOrcOptions(const dwio::common::WriterOptions& options) {
     orcOptions.orcWriteTimestampUnit =
         static_cast<TimestampUnit>(options.arrowBridgeTimestampUnit.value());
   }
+
+  const auto& params = options.serdeParameters;
+  const auto read = [&]<typename T>(const char* key, T& value, auto valid) {
+    if (auto it = params.find(key); it != params.end()) {
+      auto parsed = folly::tryTo<T>(it->second);
+      BOLT_USER_CHECK(
+          parsed.hasValue() && valid(*parsed),
+          "Invalid {}: {}",
+          key,
+          it->second);
+      value = *parsed;
+    }
+  };
+  read(
+      "orc.stripe.size", orcOptions.dataPageSize, [](auto n) { return n > 0; });
+  // The ORC compression header has 23 bits for the block length.
+  read("orc.compress.size", orcOptions.compressionBlockSize, [](auto n) {
+    return n > 0 && n < (1 << 23);
+  });
+  read(
+      "orc.dictionary.key.threshold",
+      orcOptions.dictionaryKeySizeThreshold,
+      [](auto n) { return n >= 0 && n <= 1; });
+  read("orc.row.index.stride", orcOptions.rowIndexStride, [](auto n) {
+    // Java ORC uses zero to disable indexes and a minimum stride of 1,000.
+    return n == 0 || (n >= 1'000 && std::in_range<uint32_t>(n));
+  });
+  read("orc.bloom.filter.fpp", orcOptions.bloomFilterFpp, [](auto n) {
+    return n > 0 && n < 1;
+  });
+
+  if (auto it = params.find("orc.bloom.filter.columns"); it != params.end()) {
+    const auto root = dwio::common::TypeWithId::create(options.schema);
+    folly::StringPiece columns = it->second;
+    while (!columns.empty()) {
+      const auto name = folly::trimWhitespace(columns.split_step(','));
+      if (name.empty()) {
+        continue;
+      }
+      // Java ORC treats only the entire property "*" as a wildcard.
+      const auto* node =
+          it->second == "*" ? root.get() : findBloomFilterColumn(*root, name);
+      if (node) {
+        for (auto id = node->id(); id <= node->maxId(); ++id) {
+          orcOptions.bloomFilterColumns.push_back(id);
+        }
+      }
+    }
+  }
+  if (!orcOptions.bloomFilterColumns.empty()) {
+    // liborc converts the bit count to int32_t before allocating the filter.
+    constexpr auto kLn2 = std::numbers::ln2;
+    const auto bits = -orcOptions.rowIndexStride *
+        std::log(orcOptions.bloomFilterFpp) / (kLn2 * kLn2);
+    BOLT_USER_CHECK_LE(
+        bits,
+        std::numeric_limits<int32_t>::max(),
+        "ORC Bloom filter too large for orc.row.index.stride={} and orc.bloom.filter.fpp={}",
+        orcOptions.rowIndexStride,
+        orcOptions.bloomFilterFpp);
+  }
   return orcOptions;
 }
+
+} // namespace
 
 void ArrowOrcWriter::setMemoryReclaimers() {
   BOLT_CHECK(
