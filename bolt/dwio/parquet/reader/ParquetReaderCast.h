@@ -26,6 +26,9 @@ class ScanSpec;
 
 namespace bytedance::bolt::parquet {
 
+inline constexpr const char* kParquetTypeMappingErrorPrefix =
+    "ParquetReader::convertType() cannot convert column.";
+
 inline bool isReaderCastFilterMismatch(
     const TypePtr& fileType,
     const TypePtr& requestedType) {

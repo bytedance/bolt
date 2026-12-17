@@ -4705,9 +4705,9 @@ DEBUG_ONLY_TEST_F(TableScanTest, ignoreCorruptFileWhenPrepareAttempt3) {
   }
 }
 
-DEBUG_ONLY_TEST_F(TableScanTest, ignoreCorruptFileWhenPrepareCanIgnore) {
-  // can be ignore
-  std::string errorMsg = "testing throw exception when prepare";
+DEBUG_ONLY_TEST_F(TableScanTest, ignoreCorruptFileWhenPrepareUsesDefaults) {
+  const std::string errorMsg =
+      "ParquetReader::convertType() cannot convert column.";
   SCOPED_TESTVALUE_SET(
       "bytedance::bolt::connector::hive::SplitReader::prepareSplit",
       std::function<void(SplitReader*)>(
@@ -4727,14 +4727,16 @@ DEBUG_ONLY_TEST_F(TableScanTest, ignoreCorruptFileWhenPrepareCanIgnore) {
                    .build();
   auto expected =
       makeRowVector({makeFlatVector<int32_t>(0, [](auto i) { return i % 5; })});
-  AssertQueryBuilder(plan)
-      .splits({split, split})
-      .config(core::QueryConfig::kIgnoreCorruptFiles, "true")
-      .config(
-          core::QueryConfig::kCanBeTreatedAsCorruptedFileExceptions,
-          errorMsg + "|")
-      .taskId("ATTEMPT_9")
-      .assertResults(expected);
+  for (const auto* additionalMessages : {"", "CustomError;"}) {
+    AssertQueryBuilder(plan)
+        .splits({split, split})
+        .config(core::QueryConfig::kIgnoreCorruptFiles, "true")
+        .config(
+            core::QueryConfig::kCanBeTreatedAsCorruptedFileExceptions,
+            additionalMessages)
+        .taskId("ATTEMPT_9")
+        .assertResults(expected);
+  }
 }
 
 DEBUG_ONLY_TEST_F(TableScanTest, ignoreCorruptFileWhenNextDisable) {
@@ -4806,7 +4808,7 @@ DEBUG_ONLY_TEST_F(TableScanTest, ignoreCorruptFileWhenNextAttempt3) {
 }
 
 DEBUG_ONLY_TEST_F(TableScanTest, ignoreCorruptFileWhenNextCanIgnore) {
-  std::string errorMsg = "ignore corrupt file when next";
+  const std::string errorMsg = "ignore corrupt | file when next";
   SCOPED_TESTVALUE_SET(
       "bytedance::bolt::connector::hive::SplitReader::next",
       std::function<void(SplitReader*)>(
@@ -4831,7 +4833,7 @@ DEBUG_ONLY_TEST_F(TableScanTest, ignoreCorruptFileWhenNextCanIgnore) {
       .config(core::QueryConfig::kIgnoreCorruptFiles, "true")
       .config(
           core::QueryConfig::kCanBeTreatedAsCorruptedFileExceptions,
-          errorMsg + "|")
+          errorMsg + ";")
       .taskId("ATTEMPT_9")
       .assertResults(expected);
 }
