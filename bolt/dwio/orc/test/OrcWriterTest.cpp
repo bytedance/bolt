@@ -211,3 +211,55 @@ TEST_F(OrcWriterTest, base) {
       std::static_pointer_cast<RowVector>(data),
       *leafPool_);
 };
+
+TEST_F(OrcWriterTest, readWithoutFooterStatistics) {
+  const auto path = tempPath_->path + "/stats.orc";
+  const auto data = makeRowVector(
+      {"payload"},
+      {makeNullableFlatVector<std::string>(
+          {"ab", std::nullopt, "xyz"}, VARBINARY())});
+  BoltOrcWriteOption options;
+  options.compression = CompressionKind_NONE;
+  auto writer = createLocalWriter(path, asRowType(data->type()), options);
+  writer->write(data);
+  writer->close();
+
+  // Retain the uncompressed stripes and rewrite only the footer and postscript.
+  auto original = createLocalReader(path);
+  const auto stats = original->columnStatistics(1);
+  const auto* binary = dynamic_cast<const BinaryColumnStatistics*>(stats.get());
+  ASSERT_NE(binary, nullptr);
+  EXPECT_EQ(binary->hasNull(), true);
+  EXPECT_EQ(binary->getTotalLength(), 5);
+  EXPECT_EQ(binary->getRawSize(), std::nullopt);
+  EXPECT_EQ(binary->getSize(), std::nullopt);
+
+  auto footer = *original->getFooter().getOrcPtr();
+  auto ps = *original->getPostscript().getOrcPtr();
+  const auto prefixSize =
+      original->getFileLength() - ps.ByteSizeLong() - 1 - ps.footerlength();
+  std::shared_ptr<ReadFile> file = std::make_shared<LocalReadFile>(path);
+  const auto prefix = file->pread(0, prefixSize);
+
+  for (int count : {1, 0}) {
+    SCOPED_TRACE(count);
+    footer.mutable_statistics()->DeleteSubrange(
+        count, footer.statistics_size() - count);
+    ps.set_footerlength(footer.ByteSizeLong());
+    auto bytes = prefix + footer.SerializeAsString() + ps.SerializeAsString() +
+        static_cast<char>(ps.ByteSizeLong());
+    dwio::common::ReaderOptions readerOptions{leafPool_.get()};
+    readerOptions.setFileFormat(FileFormat::ORC);
+    auto reader = DwrfReader::create(
+        std::make_unique<BufferedInput>(
+            std::make_shared<bytedance::bolt::InMemoryReadFile>(
+                std::move(bytes)),
+            *leafPool_),
+        readerOptions);
+    EXPECT_EQ(reader->columnStatistics(1), nullptr);
+    auto rows = reader->createRowReader();
+    EXPECT_EQ(rows->estimatedRowSize(), std::nullopt);
+    assertReadWithReaderAndExpected(
+        asRowType(data->type()), *rows, data, *leafPool_);
+  }
+}
