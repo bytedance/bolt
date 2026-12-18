@@ -31,6 +31,7 @@ add_executable(
   HdfsMiniCluster.cpp
   HdfsUtilTest.cpp
   InsertIntoHdfsTest.cpp
+  HdfsReadFileTest.cpp
 )
 
 add_test(bolt_hdfs_file_test bolt_hdfs_file_test)

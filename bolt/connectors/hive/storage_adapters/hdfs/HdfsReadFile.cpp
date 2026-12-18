@@ -29,6 +29,8 @@
  */
 
 #include "HdfsReadFile.h"
+#include <cstring>
+#include <memory>
 #include "bolt/external/hdfs/ArrowHdfsInternal.h"
 namespace bytedance::bolt {
 
@@ -135,6 +137,52 @@ class HdfsReadFile::Impl {
     return result;
   }
 
+  uint64_t preadv(
+      uint64_t offset,
+      const std::vector<folly::Range<char*>>& buffers) const {
+    // 'buffers' contains Ranges(data, size) with some gaps (data = nullptr) in
+    // between. This call must populate the ranges (except gap ranges)
+    // sequentially starting from 'offset'. HDFS does not expose a
+    // scatter/gather read API, so read the full span in one call and copy the
+    // data ranges into place.
+    uint64_t totalLength = 0;
+    int32_t numDataRanges = 0;
+    const folly::Range<char*>* singleRange = nullptr;
+    uint64_t singleRangeOffset = 0;
+    for (const auto& range : buffers) {
+      if (range.data() != nullptr) {
+        ++numDataRanges;
+        singleRange = &range;
+        singleRangeOffset = offset + totalLength;
+      }
+      totalLength += range.size();
+    }
+    if (totalLength == 0) {
+      return 0;
+    }
+    checkFileReadParameters(offset, totalLength);
+    if (numDataRanges == 0) {
+      return totalLength;
+    }
+    if (numDataRanges == 1) {
+      // Avoid an intermediate buffer when only one output range is present.
+      preadInternal(
+          singleRangeOffset, singleRange->size(), singleRange->data());
+      return totalLength;
+    }
+
+    std::unique_ptr<char[]> result(new char[totalLength]);
+    preadInternal(offset, totalLength, result.get());
+    uint64_t resultOffset = 0;
+    for (const auto& range : buffers) {
+      if (range.data() != nullptr) {
+        memcpy(range.data(), result.get() + resultOffset, range.size());
+      }
+      resultOffset += range.size();
+    }
+    return totalLength;
+  }
+
   uint64_t size() const {
     return fileSize_;
   }
@@ -190,6 +238,12 @@ HdfsReadFile::pread(uint64_t offset, uint64_t length, void* buf) const {
 
 std::string HdfsReadFile::pread(uint64_t offset, uint64_t length) const {
   return pImpl->pread(offset, length);
+}
+
+uint64_t HdfsReadFile::preadv(
+    uint64_t offset,
+    const std::vector<folly::Range<char*>>& buffers) const {
+  return pImpl->preadv(offset, buffers);
 }
 
 uint64_t HdfsReadFile::size() const {
