@@ -533,8 +533,6 @@ class SerializedPageWriter : public PageWriter {
         dict_encoding_stats_,
         data_encoding_stats_,
         meta_encryptor_);
-    // Write metadata at end of column chunk
-    metadata_->WriteTo(sink_.get());
     return total_uncompressed_size_;
   }
 
@@ -646,9 +644,8 @@ class SerializedPageWriter : public PageWriter {
       if (!page.first_row_index().has_value()) {
         throw ParquetException("First row index is not set in data page.");
       }
-      /// start_pos is a relative offset in the buffered mode. It should be
-      /// adjusted via OffsetIndexBuilder::Finish() after BufferedPageWriter
-      /// has flushed all data pages.
+      // Both page writers serialize pages to the final sink, so start_pos is
+      // already an absolute file offset.
       offset_index_builder_->AddPage(
           start_pos,
           static_cast<int32_t>(compressed_size),
@@ -907,7 +904,6 @@ class BufferedPageWriter : public PageWriter {
   }
 
   int64_t Close(bool has_dictionary, bool fallback) override {
-    PARQUET_ASSIGN_OR_THROW(int64_t final_position, final_sink_->Tell());
     int64_t uncompressedBytes = 0;
     if (has_dictionary_pages_) {
       uncompressedBytes +=
@@ -939,11 +935,8 @@ class BufferedPageWriter : public PageWriter {
         pager_->data_encoding_stats_,
         pager_->meta_encryptor_);
 
-    // Write metadata at end of column chunk
-    metadata_->WriteTo(final_sink_.get());
-
-    // Buffered page writer needs to adjust page offsets.
-    pager_->FinishPageIndexes(final_position);
+    // The pager writes directly to the final sink and records absolute offsets.
+    pager_->FinishPageIndexes(/*final_position=*/0);
     return uncompressedBytes;
   }
 
