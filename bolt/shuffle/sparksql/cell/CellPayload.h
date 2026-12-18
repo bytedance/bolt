@@ -407,15 +407,21 @@ void buildNullBody(
 
 /// Appends everything of one partition's payload that precedes its runs,
 /// for the window in memory: fixed header, null body - compressed by
-/// `compressor` when that pays - and encoding tags. Returns the bytes the
-/// null body's compression saved, to count the payload's uncompressed size.
-uint64_t appendPayloadPrefix(
+/// `compressor` when that pays - and encoding tags.
+void appendPayloadPrefix(
     const CellWindowInput& in,
     uint32_t pid,
     uint32_t runCount,
     RunCompressor& compressor,
     BufferPtr& out,
     memory::MemoryPool* pool);
+
+/// Unencoded, uncompressed flat columnar bytes of partition `pid`'s open
+/// payload, aligned with Bolt V1/V2 (`InMemoryPayload::getBufferSize()`):
+/// fixed-width value buffers, bit-packed booleans, 32-bit string/binary length
+/// arrays plus raw variable-length bytes, and per-column validity bitmaps when
+/// a column contains nulls.
+uint64_t logicalPayloadBytes(const CellWindowInput& in, uint32_t pid);
 
 /// Bytes of one partition's resident cells and staged cache tail (when
 /// `in.tail` is present), all streams together.

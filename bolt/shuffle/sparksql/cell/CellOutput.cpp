@@ -82,13 +82,6 @@ void logCompression(const RunCompressor& compressor) {
   LOG(INFO) << "CellShuffleWriter compression: " << stats.toString();
 }
 
-/// Uncompressed wire size of a run holding `payloadBytes` across `numStreams`:
-/// UNCOMPRESSED runs always use kCombinedUncompressed, even above
-/// kMinSeparateRunBytes, so rawPartitionLengths stays codec-independent.
-uint64_t uncompressedRunBytes(uint32_t numStreams, uint64_t payloadBytes) {
-  return combinedRunHeaderBytes(numStreams) + payloadBytes;
-}
-
 /// Writes partition `pid`'s resident cells and optional staged cache tail to
 /// `sink` as one run and returns its uncompressed payload bytes; nothing
 /// written and returns 0 when it has none.
@@ -162,7 +155,6 @@ void LocalCellOutput::spillCells(const CellWindowInput& in) {
   struct WrittenSegment {
     uint32_t pid;
     SpillSegment segment;
-    uint64_t rawBytes;
   };
   std::vector<WrittenSegment> written;
   written.reserve(std::min<size_t>(in.numPartitions, 256));
@@ -173,7 +165,7 @@ void LocalCellOutput::spillCells(const CellWindowInput& in) {
       const uint64_t end = spill_.end();
       if (end > begin) {
         BOLT_DCHECK_GT(rawBytes, 0);
-        written.push_back({pid, {begin, end}, rawBytes});
+        written.push_back({pid, {begin, end}});
       }
     }
   }
@@ -185,14 +177,8 @@ void LocalCellOutput::spillCells(const CellWindowInput& in) {
     if (pendingSegments_.empty()) {
       pendingSegments_.resize(options_.numPartitions);
     }
-    if (rawPartitionLengths_.empty()) {
-      rawPartitionLengths_.assign(options_.numPartitions, 0);
-    }
-    const uint32_t numStreams = layout_->numStreams();
     for (const auto& entry : written) {
       appendSegment(entry.pid, entry.segment);
-      rawPartitionLengths_[entry.pid] += static_cast<int64_t>(
-          uncompressedRunBytes(numStreams, entry.rawBytes));
     }
     ++numRuns_;
   }
@@ -210,6 +196,9 @@ void LocalCellOutput::sealPayloads(const CellWindowInput& in) {
     }
     if (sealed_.empty()) {
       sealed_.resize(options_.numPartitions);
+    }
+    if (rawPartitionLengths_.empty()) {
+      rawPartitionLengths_.assign(options_.numPartitions, 0);
     }
     // The partition's open payload ends here: its spilled segments since the
     // last seal become the sealed payload's.
@@ -234,6 +223,8 @@ void LocalCellOutput::sealPayloads(const CellWindowInput& in) {
     if (payload.nullLength > 0) {
       spill_.append(scratch_->as<char>(), nullBytes);
     }
+    rawPartitionLengths_[pid] +=
+        static_cast<int64_t>(logicalPayloadBytes(in, pid));
     sealed_[pid].push_back(std::move(payload));
   }
   // A seal exists to free memory: hand the workspace capacity back too.
@@ -272,11 +263,6 @@ void LocalCellOutput::writeSealedPayload(
       scratch_->asMutable<char>() + nullAt,
       payload.nullLength);
   appendBytes(scratch_, encodingTags.data(), encodingTags.size(), pool_);
-  // The raw length counts the null body at its decompressed size.
-  rawBytesWritten_ += scratch_->size() +
-      (payload.nullDecodedSize == 0
-           ? 0
-           : payload.nullDecodedSize - payload.nullLength);
   out.write(scratch_->as<char>(), scratch_->size());
 
   // Each spilled segment is a run of its own, oldest first.
@@ -322,15 +308,12 @@ void LocalCellOutput::writeOpenPayload(
 
   resetBuffer(scratch_, 0, pool_);
   appendBlockKind();
-  rawBytesWritten_ +=
-      appendPayloadPrefix(in, pid, runCount, compressor_, scratch_, pool_);
-  rawBytesWritten_ += scratch_->size();
+  appendPayloadPrefix(in, pid, runCount, compressor_, scratch_, pool_);
   out.write(scratch_->as<char>(), scratch_->size());
   // Mid-window spilled runs first (they hold the older blocks), the
   // resident cells last.
   copySegmentChain(out, chain.head, chain.count);
   if (total > 0) {
-    rawBytesWritten_ += uncompressedRunBytes(layout_->numStreams(), total);
     DataRunSink sink(out);
     const uint64_t writtenBytes = writeCells(compressor_, sink, in, pid);
     BOLT_DCHECK_EQ(writtenBytes, total);
@@ -376,7 +359,6 @@ void LocalCellOutput::finalize(
 
 void LocalCellOutput::writePartitionShare(uint32_t pid, DataFileWriter& out) {
   BOLT_CHECK_NOT_NULL(mergeInput_, "Cell payloads merged outside finalize()");
-  const uint64_t rawStart = rawBytesWritten_;
   if (!sealed_.empty()) {
     for (const auto& payload : sealed_[pid]) {
       writeSealedPayload(out, pid, payload, mergeInput_->encodingTags);
@@ -385,12 +367,12 @@ void LocalCellOutput::writePartitionShare(uint32_t pid, DataFileWriter& out) {
   }
   if (mergeInput_->rowCounts[pid] > 0) {
     writeOpenPayload(out, *mergeInput_, pid);
+    rawPartitionLengths_[pid] +=
+        static_cast<int64_t>(logicalPayloadBytes(*mergeInput_, pid));
   }
   if (!pendingSegments_.empty()) {
     pendingSegments_[pid] = {};
   }
-  rawPartitionLengths_[pid] +=
-      static_cast<int64_t>(rawBytesWritten_ - rawStart);
 }
 
 RssCellOutput::RssCellOutput(
@@ -432,20 +414,17 @@ void RssCellOutput::buildPayload(
     const CellWindowInput& in,
     uint32_t pid,
     BufferPtr& payload) {
-  const uint32_t numStreams = layout_->numStreams();
   const uint64_t total = residentBytes(in, pid);
   resetBuffer(payload, 0, pool_);
   const auto kind = static_cast<uint8_t>(ShuffleBlockKind::kCellPayload);
   appendBytes(payload, &kind, 1, pool_);
-  uint64_t raw = appendPayloadPrefix(
-      in, pid, total > 0 ? 1 : 0, compressor_, payload, pool_);
-  raw += payload->size();
+  appendPayloadPrefix(in, pid, total > 0 ? 1 : 0, compressor_, payload, pool_);
   if (total > 0) {
     BufferRunSink sink(payload, pool_);
     writeCells(compressor_, sink, in, pid);
-    raw += uncompressedRunBytes(numStreams, total);
   }
-  rawPartitionLengths_[pid] += static_cast<int64_t>(raw);
+  rawPartitionLengths_[pid] +=
+      static_cast<int64_t>(logicalPayloadBytes(in, pid));
 }
 
 void RssCellOutput::finalize(

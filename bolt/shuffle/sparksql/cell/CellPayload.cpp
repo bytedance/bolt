@@ -23,6 +23,7 @@
 
 #include "bolt/common/base/MemoryCopy.h"
 #include "bolt/core/Metaprogramming.h"
+#include "bolt/shuffle/sparksql/Utils.h"
 #include "bolt/shuffle/sparksql/cell/CellEncoding.h"
 #include "bolt/shuffle/sparksql/cell/CellOutput.h"
 #include "bolt/shuffle/sparksql/cell/RunCompressor.h"
@@ -1829,7 +1830,7 @@ void buildNullBody(
   in.nulls->emitRecords(pid, rawColumns, out->asMutable<uint8_t>() + at);
 }
 
-uint64_t appendPayloadPrefix(
+void appendPayloadPrefix(
     const CellWindowInput& in,
     uint32_t pid,
     uint32_t runCount,
@@ -1856,7 +1857,62 @@ uint64_t appendPayloadPrefix(
   memory::storeUnaligned<uint32_t>(
       out->asMutable<char>() + nullSizesAt + 4, nullDecodedSize);
   appendBytes(out, in.encodingTags.data(), in.encodingTags.size(), pool);
-  return nullDecodedSize == 0 ? 0 : nullDecodedSize - nullStoredSize;
+}
+
+uint64_t logicalPayloadBytes(const CellWindowInput& in, uint32_t pid) {
+  const uint32_t rows = in.rowCounts[pid];
+  if (rows == 0) {
+    return 0;
+  }
+  const auto& rowType = *in.layout->rowType();
+  const uint32_t numColumns = in.layout->numColumns();
+  uint64_t bytes = in.variableBytes[pid];
+  for (uint32_t col = 0; col < numColumns; ++col) {
+    const uint32_t positions =
+        in.columnPositions != nullptr && in.columnPositions[col] != nullptr
+        ? in.columnPositions[col][pid]
+        : rows;
+    if (positions == 0) {
+      continue;
+    }
+    const uint64_t n = positions;
+    switch (rowType.childAt(col)->kind()) {
+      case TypeKind::BOOLEAN:
+        bytes += (n + 7) / 8;
+        break;
+      case TypeKind::TINYINT:
+        bytes += n;
+        break;
+      case TypeKind::SMALLINT:
+        bytes += n * sizeof(int16_t);
+        break;
+      case TypeKind::INTEGER:
+      case TypeKind::REAL:
+        bytes += n * sizeof(int32_t);
+        break;
+      case TypeKind::BIGINT:
+      case TypeKind::DOUBLE:
+        bytes += n * sizeof(int64_t);
+        break;
+      case TypeKind::HUGEINT:
+      case TypeKind::TIMESTAMP:
+        bytes += n * 16;
+        break;
+      case TypeKind::VARCHAR:
+      case TypeKind::VARBINARY:
+        // Raw variable-length bytes are already summed across all string and
+        // binary columns in in.variableBytes[pid]; add the 32-bit length array
+        // per position to align with Bolt V1/V2.
+        bytes += n * kSizeOfBinaryArrayLengthBuffer;
+        break;
+      default:
+        BOLT_UNREACHABLE();
+    }
+    if (in.nulls->summarize(pid, col, positions).tag != NullTag::kNoNull) {
+      bytes += (n + 7) / 8;
+    }
+  }
+  return bytes;
 }
 
 uint64_t residentBytes(const CellWindowInput& in, uint32_t pid) {
