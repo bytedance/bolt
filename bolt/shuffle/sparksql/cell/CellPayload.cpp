@@ -1902,15 +1902,15 @@ uint64_t logicalPayloadBytes(const CellWindowInput& in, uint32_t pid) {
       case TypeKind::VARBINARY:
         // Raw variable-length bytes are already summed across all string and
         // binary columns in in.variableBytes[pid]; add the 32-bit length array
-        // per position to align with Bolt V1/V2.
+        // per position.
         bytes += n * kSizeOfBinaryArrayLengthBuffer;
         break;
       default:
         BOLT_UNREACHABLE();
     }
-    if (in.nulls->summarize(pid, col, positions).tag != NullTag::kNoNull) {
-      bytes += (n + 7) / 8;
-    }
+    // Always include one validity bitmap bit per position for each non-empty
+    // physical column so logical size is independent of null distribution.
+    bytes += (n + 7) / 8;
   }
   return bytes;
 }

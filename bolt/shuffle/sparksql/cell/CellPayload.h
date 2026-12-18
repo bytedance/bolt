@@ -416,11 +416,19 @@ void appendPayloadPrefix(
     BufferPtr& out,
     memory::MemoryPool* pool);
 
-/// Unencoded, uncompressed flat columnar bytes of partition `pid`'s open
-/// payload, aligned with Bolt V1/V2 (`InMemoryPayload::getBufferSize()`):
-/// fixed-width value buffers, bit-packed booleans, 32-bit string/binary length
-/// arrays plus raw variable-length bytes, and per-column validity bitmaps when
-/// a column contains nulls.
+/// Unencoded, uncompressed columnar data bytes of partition `pid`'s open
+/// payload in `CellWindowInput`, excluding wire/framing headers:
+/// - fixed-width value buffers,
+/// - bit-packed booleans `ceil(n / 8)`,
+/// - 32-bit string/binary length arrays plus raw variable-length bytes, and
+/// - an unconditional `ceil(n / 8)` validity bitmap per non-empty physical
+///   column (independent of per-partition null distribution).
+///
+/// Nested columns follow the physical columns fed into `CellWindowInput`
+/// (flattened length/marker and child streams for native nested types; the
+/// uncompressed DenseRow-packed `VARBINARY` column for adapter mode).
+/// Accumulated per sealed/finalized payload, so bit-packed booleans and
+/// validity bitmaps round up per payload.
 uint64_t logicalPayloadBytes(const CellWindowInput& in, uint32_t pid);
 
 /// Bytes of one partition's resident cells and staged cache tail (when
