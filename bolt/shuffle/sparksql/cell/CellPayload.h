@@ -407,15 +407,29 @@ void buildNullBody(
 
 /// Appends everything of one partition's payload that precedes its runs,
 /// for the window in memory: fixed header, null body - compressed by
-/// `compressor` when that pays - and encoding tags. Returns the bytes the
-/// null body's compression saved, to count the payload's uncompressed size.
-uint64_t appendPayloadPrefix(
+/// `compressor` when that pays - and encoding tags.
+void appendPayloadPrefix(
     const CellWindowInput& in,
     uint32_t pid,
     uint32_t runCount,
     RunCompressor& compressor,
     BufferPtr& out,
     memory::MemoryPool* pool);
+
+/// Unencoded, uncompressed columnar data bytes of partition `pid`'s open
+/// payload in `CellWindowInput`, excluding wire/framing headers:
+/// - fixed-width value buffers,
+/// - bit-packed booleans `ceil(n / 8)`,
+/// - 32-bit string/binary length arrays plus raw variable-length bytes, and
+/// - an unconditional `ceil(n / 8)` validity bitmap per non-empty physical
+///   column (independent of per-partition null distribution).
+///
+/// Nested columns follow the physical columns fed into `CellWindowInput`
+/// (flattened length/marker and child streams for native nested types; the
+/// uncompressed DenseRow-packed `VARBINARY` column for adapter mode).
+/// Accumulated per sealed/finalized payload, so bit-packed booleans and
+/// validity bitmaps round up per payload.
+uint64_t logicalPayloadBytes(const CellWindowInput& in, uint32_t pid);
 
 /// Bytes of one partition's resident cells and staged cache tail (when
 /// `in.tail` is present), all streams together.

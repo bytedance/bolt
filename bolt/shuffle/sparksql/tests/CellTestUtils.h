@@ -734,9 +734,9 @@ inline const std::vector<ShuffleOutput> kShuffleOutputs{
 /// input's rows in order. Also expects a schema that takes a nested layout
 /// to report flattenTime for nested preparation and expansion, any other
 /// complex schema to report convertTime, every field null below a null struct,
-/// and an uncompressed output's raw lengths to be its lengths. `tune` adjusts
-/// each writer, `check` sees what it wrote. Returns what each output
-/// wrote.
+/// and rawPartitionLengths to sum to dataSize with zero lengths for empty
+/// partitions. `tune` adjusts each writer, `check` sees what it wrote. Returns
+/// what each output wrote.
 inline std::vector<WrittenShuffle> roundTrip(
     const ShuffleInput& input,
     int32_t numPartitions,
@@ -770,9 +770,17 @@ inline std::vector<WrittenShuffle> roundTrip(
       EXPECT_GT(metrics.convertTime, 0);
       EXPECT_EQ(metrics.flattenTime, 0);
     }
-    if (output.compression == arrow::Compression::UNCOMPRESSED) {
-      EXPECT_EQ(metrics.rawPartitionLengths, metrics.partitionLengths);
+    EXPECT_EQ(
+        metrics.rawPartitionLengths.size(), static_cast<size_t>(numPartitions));
+    int64_t rawSum = 0;
+    for (int32_t pid = 0; pid < numPartitions; ++pid) {
+      EXPECT_GE(metrics.rawPartitionLengths[pid], 0);
+      if (metrics.partitionLengths[pid] == 0) {
+        EXPECT_EQ(metrics.rawPartitionLengths[pid], 0);
+      }
+      rawSum += metrics.rawPartitionLengths[pid];
     }
+    EXPECT_EQ(metrics.dataSize, rawSum);
     if (check) {
       check(written.back(), output.rss);
     }
