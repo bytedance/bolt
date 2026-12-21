@@ -299,6 +299,7 @@ CompositeShuffleWriter::~CompositeShuffleWriter() {
 }
 
 arrow::Status CompositeShuffleWriter::split(RowVectorPtr rv, int64_t memLimit) {
+  ownerThread_.store(std::this_thread::get_id(), std::memory_order_release);
   BOLT_CHECK(
       lifecycle_ == LifecycleState::kIdle,
       "{}",
@@ -345,6 +346,12 @@ arrow::Status CompositeShuffleWriter::split(RowVectorPtr rv, int64_t memLimit) {
 arrow::Status CompositeShuffleWriter::reclaimFixedSize(
     int64_t size,
     int64_t* actual) {
+  BOLT_CHECK_NOT_NULL(actual);
+  if (ownerThread_.load(std::memory_order_acquire) !=
+      std::this_thread::get_id()) {
+    *actual = 0;
+    return arrow::Status::OK();
+  }
   if (!compositeActive_) {
     BOLT_CHECK(
         composite_ == nullptr ||
@@ -378,6 +385,7 @@ arrow::Status CompositeShuffleWriter::reclaimFixedSize(
 }
 
 arrow::Status CompositeShuffleWriter::stop() {
+  ownerThread_.store(std::this_thread::get_id(), std::memory_order_release);
   BOLT_CHECK(
       lifecycle_ == LifecycleState::kIdle,
       "{}",

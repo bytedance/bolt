@@ -18,12 +18,14 @@
 
 #include <unistd.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <limits>
 #include <optional>
 #include <random>
+#include <thread>
 #include <type_traits>
 
 #include <fmt/format.h>
@@ -4268,6 +4270,130 @@ TEST_F(CellWriterTest, cellStreamTailAndDataCellsTryAppend) {
           }
         });
   }
+}
+
+TEST_F(CellWriterTest, reclaimFromOtherThreadIsIgnored) {
+  constexpr int32_t kPartitions = 8;
+  std::mt19937 rng(131);
+  const auto input = spreadInput(kPartitions, 14, 4096, rng);
+  auto root = memory::memoryManager()->addRootPool("cellReclaimOtherThread");
+  auto leaf = root->addLeafChild("writer");
+  auto options =
+      writerOptions(kPartitions, false, arrow::Compression::UNCOMPRESSED);
+  options.cellOptions.reclaimRunFloorBytes = 0;
+  CellShuffleWriter writer(options, leaf.get(), arrow::default_memory_pool());
+  const auto written = test::writeShuffle(
+      writer, options, input, pool(), nullptr, [&](size_t batch) {
+        if (batch != 11) {
+          return;
+        }
+        const int64_t usedBefore = leaf->usedBytes();
+        ASSERT_GT(usedBefore, 8 << 20);
+        ASSERT_EQ(writer.metrics().totalBytesEvicted, 0);
+
+        int64_t freedSized = -1;
+        int64_t freedAll = -1;
+        arrow::Status sizedStatus;
+        arrow::Status allStatus;
+        std::thread other([&] {
+          sizedStatus = writer.reclaimFixedSize(1LL << 30, &freedSized);
+          allStatus = writer.reclaimFixedSize(0, &freedAll);
+        });
+        other.join();
+
+        ASSERT_TRUE(sizedStatus.ok());
+        ASSERT_TRUE(allStatus.ok());
+        EXPECT_EQ(freedSized, 0);
+        EXPECT_EQ(freedAll, 0);
+        EXPECT_EQ(writer.metrics().totalBytesEvicted, 0);
+        EXPECT_EQ(leaf->usedBytes(), usedBefore);
+
+        int64_t freedOwner = 0;
+        ASSERT_TRUE(writer.reclaimFixedSize(usedBefore / 2, &freedOwner).ok());
+        EXPECT_GT(freedOwner, 0);
+        EXPECT_GT(writer.metrics().totalBytesEvicted, 0);
+      });
+  test::expectReadsBack(
+      input, written, arrow::Compression::UNCOMPRESSED, pool());
+}
+
+TEST_F(CellWriterTest, concurrentOtherThreadReclaimDuringSplitIsSafe) {
+  constexpr int32_t kPartitions = 8;
+  std::mt19937 rng(137);
+  const auto input = spreadInput(kPartitions, 14, 4096, rng);
+  auto root =
+      memory::memoryManager()->addRootPool("cellConcurrentOtherThreadReclaim");
+  auto leaf = root->addLeafChild("writer");
+  auto options =
+      writerOptions(kPartitions, false, arrow::Compression::UNCOMPRESSED);
+  options.cellOptions.reclaimRunFloorBytes = 0;
+  CellShuffleWriter writer(options, leaf.get(), arrow::default_memory_pool());
+
+  std::atomic<bool> done{false};
+  std::atomic<uint64_t> attempts{0};
+  std::atomic<bool> unexpectedFailure{false};
+  std::atomic<bool> unexpectedFreed{false};
+  std::thread other([&] {
+    while (!done.load(std::memory_order_acquire)) {
+      int64_t freed = -1;
+      if (!writer.reclaimFixedSize(4 << 20, &freed).ok()) {
+        unexpectedFailure.store(true, std::memory_order_relaxed);
+        break;
+      }
+      if (freed != 0) {
+        unexpectedFreed.store(true, std::memory_order_relaxed);
+        break;
+      }
+      freed = -1;
+      if (!writer.reclaimFixedSize(0, &freed).ok()) {
+        unexpectedFailure.store(true, std::memory_order_relaxed);
+        break;
+      }
+      if (freed != 0) {
+        unexpectedFreed.store(true, std::memory_order_relaxed);
+        break;
+      }
+      attempts.fetch_add(1, std::memory_order_relaxed);
+    }
+  });
+  auto joinOther = folly::makeGuard([&] {
+    done.store(true, std::memory_order_release);
+    if (other.joinable()) {
+      other.join();
+    }
+  });
+
+  while (attempts.load(std::memory_order_relaxed) == 0 &&
+         !unexpectedFailure.load(std::memory_order_relaxed) &&
+         !unexpectedFreed.load(std::memory_order_relaxed)) {
+    std::this_thread::yield();
+  }
+
+  for (size_t batch = 0; batch < input.data.size(); ++batch) {
+    const auto rv = test::withPid(input.pids[batch], input.data[batch], pool());
+    ASSERT_TRUE(writer.split(rv, 0).ok());
+    if (batch == 11) {
+      int64_t freed = 0;
+      ASSERT_TRUE(writer.reclaimFixedSize(leaf->usedBytes() / 2, &freed).ok());
+      EXPECT_GT(freed, 0);
+    }
+  }
+
+  done.store(true, std::memory_order_release);
+  other.join();
+  joinOther.dismiss();
+
+  EXPECT_FALSE(unexpectedFailure.load());
+  EXPECT_FALSE(unexpectedFreed.load());
+  EXPECT_GT(attempts.load(), 0);
+
+  ASSERT_TRUE(writer.stop().ok());
+  test::WrittenShuffle written;
+  written.metrics = writer.metrics();
+  written.partitions =
+      test::partitionBytes(options, written.metrics.partitionLengths);
+  test::expectReadsBack(
+      input, written, arrow::Compression::UNCOMPRESSED, pool());
 }
 
 } // namespace
