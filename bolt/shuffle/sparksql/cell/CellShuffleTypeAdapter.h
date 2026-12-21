@@ -22,7 +22,7 @@ namespace bytedance::bolt::shuffle::sparksql::cell {
 
 /// Adapts a logical row type to a Cell physical row type: strips UNKNOWN
 /// columns (restored as null constants on unpack) and packs ARRAY, MAP and
-/// ROW columns into one trailing VARBINARY column of CompactRows.
+/// ROW columns into one trailing VARBINARY column of DenseRows.
 class CellShuffleTypeAdapter {
  public:
   /// Whether every leaf of `type`, at any depth of ARRAY, MAP and ROW, is a
@@ -50,7 +50,7 @@ class CellShuffleTypeAdapter {
   /// The physical batch of `input`, row for row: the simple columns,
   /// sharing their storage, with UNKNOWN columns omitted and (when
   /// hasComplexColumns()) one trailing binary column holding each row's
-  /// complex fields as a CompactRow. When !needsAdaptation(), returns `input`.
+  /// complex fields as a DenseRow. When !needsAdaptation(), returns `input`.
   RowVectorPtr pack(const RowVectorPtr& input, memory::MemoryPool* pool) const;
 
   /// The logical batch of a physical batch pack() made, row for row: the

@@ -884,5 +884,170 @@ TEST_F(BmRowContainerTest, InlineStringExtractPreservesSharedValues) {
   }
 }
 
+TEST_F(BmRowContainerTest, ExtractBooleanWithAndWithoutNulls) {
+  constexpr vector_size_t kNumRows = 135;
+  constexpr vector_size_t kResultOffset = 5;
+  std::vector<bool> nonNullValues;
+  std::vector<std::optional<bool>> nullableValues;
+  nonNullValues.reserve(kNumRows);
+  nullableValues.reserve(kNumRows);
+  for (vector_size_t i = 0; i < kNumRows; ++i) {
+    nonNullValues.push_back((i % 3) != 0);
+    if (i % 5 == 0) {
+      nullableValues.push_back(std::nullopt);
+    } else {
+      nullableValues.push_back((i % 2) == 0);
+    }
+  }
+  auto input = makeRowVector({
+      makeFlatVector<bool>(nonNullValues),
+      makeNullableFlatVector<bool>(nullableValues),
+  });
+  BmRowContainer container(
+      {BOOLEAN(), BOOLEAN()},
+      {false, true},
+      0,
+      bufferManager_,
+      MemoryTag::kTesting);
+  const auto rows = storeAll(container, input);
+
+  std::vector<vector_size_t> selected;
+  selected.reserve(kNumRows);
+  for (vector_size_t i = 0; i < kNumRows; ++i) {
+    selected.push_back(i % 7 == 0 ? -1 : (kNumRows - 1 - i));
+  }
+
+  for (column_index_t col = 0; col < 2; ++col) {
+    auto seqResult =
+        BaseVector::create(BOOLEAN(), kResultOffset + kNumRows, pool());
+    for (vector_size_t i = 0; i < kResultOffset; ++i) {
+      seqResult->setNull(i, true);
+    }
+    container.extractColumnResident(
+        rows.data(), rows.size(), col, kResultOffset, seqResult);
+    auto expectedSeq =
+        BaseVector::create(BOOLEAN(), kResultOffset + kNumRows, pool());
+    for (vector_size_t i = 0; i < kResultOffset; ++i) {
+      expectedSeq->setNull(i, true);
+    }
+    expectedSeq->copy(input->childAt(col).get(), kResultOffset, 0, kNumRows);
+    test::assertEqualVectors(expectedSeq, seqResult);
+
+    auto idxResult =
+        BaseVector::create(BOOLEAN(), kResultOffset + kNumRows, pool());
+    for (vector_size_t i = 0; i < kResultOffset; ++i) {
+      idxResult->setNull(i, true);
+    }
+    container.extractColumnResident(
+        rows.data(),
+        {selected.data(), selected.size()},
+        col,
+        kResultOffset,
+        idxResult);
+    auto expectedIdx =
+        BaseVector::create(BOOLEAN(), kResultOffset + kNumRows, pool());
+    for (vector_size_t i = 0; i < kResultOffset; ++i) {
+      expectedIdx->setNull(i, true);
+    }
+    for (vector_size_t i = 0; i < selected.size(); ++i) {
+      if (selected[i] < 0) {
+        expectedIdx->setNull(kResultOffset + i, true);
+      } else {
+        expectedIdx->copy(
+            input->childAt(col).get(), kResultOffset + i, selected[i], 1);
+      }
+    }
+    test::assertEqualVectors(expectedIdx, idxResult);
+  }
+}
+
+TEST_F(BmRowContainerTest, ExtractStringViewWithNullsAfterPrepareForReuse) {
+  auto input = makeRowVector({
+      makeNullableFlatVector<std::string>(
+          {"short",
+           std::nullopt,
+           "a_non_inline_string_value_0123456789",
+           std::nullopt,
+           "ok"}),
+  });
+  BmRowContainer container(
+      {VARCHAR()}, {true}, 0, bufferManager_, MemoryTag::kTesting);
+  const auto rows = storeAll(container, input);
+  const std::vector<vector_size_t> selected{2, -1, 0, 1, 4};
+
+  auto checkReuseExtract = [&](bool indexed) {
+    VectorPtr result = makeFlatVector<std::string>({"a", "b", "c", "d", "e"});
+    // Hold a reference to values_ so prepareForReuse() drops result->values().
+    auto pinnedValues = result->values();
+    BaseVector::prepareForReuse(result, rows.size());
+    ASSERT_EQ(result->values(), nullptr);
+
+    if (indexed) {
+      container.extractColumnResident(
+          rows.data(), {selected.data(), selected.size()}, 0, 0, result);
+    } else {
+      container.extractColumnResident(rows.data(), rows.size(), 0, 0, result);
+    }
+
+    auto* flatResult = result->asFlatVector<StringView>();
+    ASSERT_NE(flatResult, nullptr);
+    const auto* rawValues = flatResult->rawValues();
+    vector_size_t nullCount = 0;
+    for (vector_size_t i = 0; i < result->size(); ++i) {
+      if (result->isNullAt(i)) {
+        ++nullCount;
+        EXPECT_EQ(rawValues[i].size(), 0);
+      }
+    }
+    EXPECT_GT(nullCount, 0);
+
+    auto copied = BaseVector::create(VARCHAR(), result->size(), pool());
+    copied->copy(result.get(), 0, 0, result->size());
+    test::assertEqualVectors(result, copied);
+    for (vector_size_t i = 0; i < result->size(); ++i) {
+      (void)result->hashValueAt(i);
+    }
+    (void)pinnedValues;
+  };
+
+  checkReuseExtract(false);
+  checkReuseExtract(true);
+}
+
+TEST_F(BmRowContainerTest, ExtractRejectsNonFlatOrWrongType) {
+  auto input = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});
+  BmRowContainer container(
+      {BIGINT()}, {false}, 0, bufferManager_, MemoryTag::kTesting);
+  const auto rows = storeAll(container, input);
+  const std::vector<vector_size_t> selected{0, 1, 2};
+
+  auto constantResult =
+      BaseVector::createConstant(BIGINT(), int64_t{0}, 3, pool());
+  EXPECT_THROW(
+      container.extractColumnResident(rows.data(), 3, 0, 0, constantResult),
+      BoltRuntimeError);
+  EXPECT_THROW(
+      container.extractColumnResident(
+          rows.data(),
+          {selected.data(), selected.size()},
+          0,
+          0,
+          constantResult),
+      BoltRuntimeError);
+
+  auto wrongTypeResult = BaseVector::create(INTEGER(), 3, pool());
+  EXPECT_THROW(
+      container.extractColumnResident(rows.data(), 3, 0, 0, wrongTypeResult),
+      BoltRuntimeError);
+  EXPECT_THROW(
+      container.extractColumnResident(
+          rows.data(),
+          {selected.data(), selected.size()},
+          0,
+          0,
+          wrongTypeResult),
+      BoltRuntimeError);
+}
+
 } // namespace
 } // namespace bytedance::bolt::exec::bm

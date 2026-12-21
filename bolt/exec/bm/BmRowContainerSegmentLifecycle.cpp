@@ -75,6 +75,10 @@ SegmentId BmRowContainer::spillActivePartitionSegment(PartitionId partition) {
   return segments_.spillActivePartitionSegment(partition);
 }
 
+SegmentId BmRowContainer::finalizeActiveSegmentResident(PartitionId partition) {
+  return segments_.finalizeActiveResident(partition);
+}
+
 void BmRowContainer::releaseSegment(SegmentId segment) {
   segments_.releaseSegment(segment);
 }
@@ -220,6 +224,26 @@ void BmRowContainer::copyRowWithDeepColumns(
 
 int64_t BmRowContainer::numRows() const {
   return segments_.numRows();
+}
+
+std::optional<uint64_t> BmRowContainer::estimateChunkRowSize(
+    SegmentId segmentId,
+    RowNumber rowNumber,
+    std::optional<std::pair<BlockId, uint32_t>>& lastChunk) const {
+  const auto& segment = segments_.segmentData(segmentId);
+  const auto& chunk = segments_.chunkForRow(segment, rowNumber);
+  BOLT_DCHECK_GT(chunk.meta.rowCount, 0);
+  const auto current = std::make_pair(chunk.rowBlock.id, chunk.meta.rowCount);
+  if (lastChunk == current) {
+    return std::nullopt;
+  }
+  lastChunk = current;
+  uint64_t heapBytes = 0;
+  for (const auto& block : chunk.heapBlocks) {
+    heapBytes += block.used;
+  }
+  return rowSize() +
+      (heapBytes + chunk.meta.rowCount - 1) / chunk.meta.rowCount;
 }
 
 } // namespace bytedance::bolt::exec::bm

@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <array>
 #include <limits>
+#include <typeinfo>
 
 namespace bytedance::bolt::exec::window {
 
@@ -284,9 +285,11 @@ class BmAggregateWindowFunction : public exec::WindowFunction {
   }
 
   void resetPartition(const exec::WindowPartition* partition) override {
-    partition_ = dynamic_cast<const BmWindowPartition*>(partition);
-    BOLT_CHECK_NOT_NULL(
-        partition_, "BmAggregateWindowFunction requires BmWindowPartition");
+    BOLT_CHECK_NOT_NULL(partition);
+    BOLT_CHECK(
+        typeid(*partition) == typeid(BmWindowPartition),
+        "BmAggregateWindowFunction requires BmWindowPartition");
+    partition_ = static_cast<const BmWindowPartition*>(partition);
     previousFrameMetadata_.reset();
     frameReader_->resetPartition(partition_);
     invalidateAggregateResultCache();
@@ -510,11 +513,15 @@ class BmAggregateWindowFunction : public exec::WindowFunction {
       return false;
     } else {
       using T = typename TypeTraits<Kind>::NativeType;
-      auto* source = aggregateResultVector_->asFlatVector<T>();
-      auto* flatResult = result->asFlatVector<T>();
-      if (source == nullptr || flatResult == nullptr) {
+      if (FOLLY_UNLIKELY(
+              !aggregateResultVector_->isFlatEncoding() ||
+              !result->isFlatEncoding() ||
+              aggregateResultVector_->typeKind() != Kind ||
+              result->typeKind() != Kind)) {
         return false;
       }
+      auto* source = aggregateResultVector_->asUnchecked<FlatVector<T>>();
+      auto* flatResult = result->asUnchecked<FlatVector<T>>();
 
       const vector_size_t end = resultOffset + count;
       if (source->isNullAt(0)) {
@@ -547,7 +554,10 @@ class BmAggregateWindowFunction : public exec::WindowFunction {
           memcpy(target, value.data(), value.size());
           writeValue = StringView(target, value.size());
         }
-        auto* rawValues = flatResult->mutableRawValues();
+        auto* rawValues = FOLLY_UNLIKELY(flatResult->values() == nullptr)
+            ? flatResult->mutableValues(flatResult->size())
+                  ->template asMutable<StringView>()
+            : flatResult->mutableRawValues();
         std::fill(rawValues + resultOffset, rawValues + end, writeValue);
       } else {
         auto* rawValues = flatResult->mutableRawValues();

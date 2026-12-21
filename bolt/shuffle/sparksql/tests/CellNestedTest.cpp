@@ -28,10 +28,12 @@
 #include <fmt/format.h>
 
 #include "bolt/common/base/tests/GTestUtils.h"
+#include "bolt/row/dense/DenseRow.h"
 #include "bolt/shuffle/sparksql/BoltShuffleReader.h"
 #include "bolt/shuffle/sparksql/BoltShuffleWriter.h"
 #include "bolt/shuffle/sparksql/Utils.h"
 #include "bolt/shuffle/sparksql/cell/CellNestedLayout.h"
+#include "bolt/shuffle/sparksql/cell/CellShuffleTypeAdapter.h"
 #include "bolt/shuffle/sparksql/compression/Codec.h"
 #include "bolt/shuffle/sparksql/tests/CellNestedTestUtils.h"
 #include "bolt/shuffle/sparksql/tests/CellTestUtils.h"
@@ -2222,6 +2224,180 @@ TEST_F(CellNestedTest, oversizedStructPrefixWithShortField) {
       4,
       std::vector<VectorPtr>{largeStruct, outer});
   roundTrip(test::roundRobin({batch}, 2), 2);
+}
+
+TEST_F(CellNestedTest, adapterUsesDenseRowEncoding) {
+  const auto arrType = ARRAY(
+      ROW({"u", "d", "ts", "dec"},
+          {UNKNOWN(), DATE(), TIMESTAMP(), DECIMAL(38, 18)}));
+  const auto mapType = MAP(VARCHAR(), ARRAY(BIGINT()));
+  const auto structType =
+      ROW({"id", "h", "u"}, {BIGINT(), HUGEINT(), UNKNOWN()});
+  const auto logicalType =
+      ROW({"simple", "unk", "arr", "mp", "st"},
+          {INTEGER(), UNKNOWN(), arrType, mapType, structType});
+
+  // Row 0: non-null complex values (> 12B DenseRow blob, non-inline
+  // StringView). Row 1: all complex values null (3B DenseRow blob, inline
+  // StringView). Row 2: empty containers + non-null struct with null HUGEINT
+  // and UNKNOWN
+  //        (<= 12B DenseRow blob, inline StringView).
+  // Row 3: array with null struct element & null fields, map with empty/null
+  //        value arrays, struct with extreme HUGEINT (> 12B DenseRow blob).
+  constexpr vector_size_t kRows = 4;
+  auto simple = makeNullableFlatVector<int32_t>({10, std::nullopt, -5, 42});
+  auto unk = BaseVector::createNullConstant(UNKNOWN(), kRows, pool());
+
+  auto arrOffsets = allocateOffsets(kRows, pool());
+  auto arrSizes = allocateSizes(kRows, pool());
+  auto* rawArrOff = arrOffsets->asMutable<vector_size_t>();
+  auto* rawArrSz = arrSizes->asMutable<vector_size_t>();
+  rawArrOff[0] = 0;
+  rawArrSz[0] = 2;
+  rawArrOff[1] = 2;
+  rawArrSz[1] = 0;
+  rawArrOff[2] = 2;
+  rawArrSz[2] = 0;
+  rawArrOff[3] = 2;
+  rawArrSz[3] = 2;
+  auto arrNulls = makeNulls(kRows, [](auto row) { return row == 1; });
+  auto arrElemNulls = makeNulls(4, [](auto idx) { return idx == 2; });
+  auto arrElems = std::make_shared<RowVector>(
+      pool(),
+      arrType->childAt(0),
+      arrElemNulls,
+      4,
+      std::vector<VectorPtr>{
+          BaseVector::createNullConstant(UNKNOWN(), 4, pool()),
+          makeNullableFlatVector<int32_t>(
+              {19000, std::nullopt, 0, -100}, DATE()),
+          makeNullableFlatVector<Timestamp>(
+              {Timestamp(1'700'000'000, 123'000),
+               Timestamp(-1, 999'000),
+               Timestamp(0, 0),
+               std::nullopt}),
+          makeNullableFlatVector<int128_t>(
+              {HugeInt::build(1, 2),
+               HugeInt::build(-1, 5),
+               HugeInt::build(0, 0),
+               std::nullopt},
+              DECIMAL(38, 18))});
+  auto arr = std::make_shared<ArrayVector>(
+      pool(),
+      arrType,
+      arrNulls,
+      kRows,
+      arrOffsets,
+      arrSizes,
+      std::move(arrElems));
+
+  auto mapKeyVec =
+      makeFlatVector<StringView>({"k1", "k2", "k3", "long-key-value"});
+  auto mapValVec = makeNullableArrayVector<int64_t>(
+      {std::vector<std::optional<int64_t>>{1, 2, std::nullopt},
+       std::vector<std::optional<int64_t>>{},
+       std::nullopt,
+       std::vector<std::optional<int64_t>>{100, 200, 300, 400}});
+  auto mapOffsets = allocateOffsets(kRows, pool());
+  auto mapSizes = allocateSizes(kRows, pool());
+  auto* rawMapOff = mapOffsets->asMutable<vector_size_t>();
+  auto* rawMapSz = mapSizes->asMutable<vector_size_t>();
+  rawMapOff[0] = 0;
+  rawMapSz[0] = 2;
+  rawMapOff[1] = 2;
+  rawMapSz[1] = 0;
+  rawMapOff[2] = 2;
+  rawMapSz[2] = 0;
+  rawMapOff[3] = 2;
+  rawMapSz[3] = 2;
+  auto mapNulls = makeNulls(kRows, [](auto row) { return row == 1; });
+  auto mp = std::make_shared<MapVector>(
+      pool(),
+      mapType,
+      mapNulls,
+      kRows,
+      mapOffsets,
+      mapSizes,
+      std::move(mapKeyVec),
+      std::move(mapValVec));
+
+  auto stNulls = makeNulls(kRows, [](auto row) { return row == 1; });
+  auto st = std::make_shared<RowVector>(
+      pool(),
+      structType,
+      stNulls,
+      kRows,
+      std::vector<VectorPtr>{
+          makeNullableFlatVector<int64_t>({1, 999, -7, std::nullopt}),
+          makeNullableFlatVector<int128_t>(
+              {HugeInt::build(0x123456789abcdef0LL, 0xfedcba9876543210ULL),
+               0,
+               std::nullopt,
+               std::numeric_limits<int128_t>::min()}),
+          BaseVector::createNullConstant(UNKNOWN(), kRows, pool())});
+
+  auto input = std::make_shared<RowVector>(
+      pool(),
+      logicalType,
+      nullptr,
+      kRows,
+      std::vector<VectorPtr>{simple, unk, arr, mp, st});
+
+  CellShuffleTypeAdapter adapter(logicalType);
+  ASSERT_TRUE(adapter.hasComplexColumns());
+  ASSERT_TRUE(adapter.hasUnknownColumns());
+  ASSERT_TRUE(adapter.needsAdaptation());
+
+  auto physical = adapter.pack(input, pool());
+  ASSERT_EQ(physical->size(), kRows);
+  EXPECT_TRUE(physical->type()->equivalent(*adapter.physicalType()));
+  const auto& physicalType = physical->type()->asRow();
+  ASSERT_EQ(physicalType.size(), 2);
+  EXPECT_EQ(physicalType.nameOf(0), "simple");
+  EXPECT_EQ(physicalType.nameOf(1), "__cell_packed_complex");
+  EXPECT_TRUE(physicalType.childAt(1)->isVarbinary());
+
+  auto* binary = physical->childAt(1)->asFlatVector<StringView>();
+  ASSERT_NE(binary, nullptr);
+  const auto* rawBinary = binary->rawValues();
+  std::vector<std::string_view> denseBlobs;
+  denseBlobs.reserve(kRows);
+  bool sawInline = false;
+  bool sawNonInline = false;
+  for (vector_size_t i = 0; i < kRows; ++i) {
+    ASSERT_FALSE(binary->isNullAt(i));
+    const auto& sv = rawBinary[i];
+    if (sv.isInline()) {
+      sawInline = true;
+    } else {
+      sawNonInline = true;
+    }
+    denseBlobs.emplace_back(sv.data(), sv.size());
+  }
+  EXPECT_TRUE(sawInline);
+  EXPECT_TRUE(sawNonInline);
+
+  const auto packedType =
+      ROW({"arr", "mp", "st"}, {arrType, mapType, structType});
+  auto expectedComplex = std::make_shared<RowVector>(
+      pool(), packedType, nullptr, kRows, std::vector<VectorPtr>{arr, mp, st});
+  auto decodedDense =
+      row::DenseRow::deserialize(denseBlobs, packedType, pool());
+  bolt::test::assertEqualVectors(expectedComplex, decodedDense);
+
+  auto unpacked = adapter.unpack(physical, pool());
+  bolt::test::assertEqualVectors(input, unpacked);
+  for (vector_size_t i = 0; i < kRows; ++i) {
+    EXPECT_TRUE(test::sameValue(*input, i, *unpacked, i)) << "row " << i;
+  }
+
+  auto empty = BaseVector::create<RowVector>(logicalType, 0, pool());
+  auto packedEmpty = adapter.pack(empty, pool());
+  EXPECT_EQ(packedEmpty->size(), 0);
+  EXPECT_TRUE(packedEmpty->type()->equivalent(*adapter.physicalType()));
+  auto unpackedEmpty = adapter.unpack(packedEmpty, pool());
+  EXPECT_EQ(unpackedEmpty->size(), 0);
+  EXPECT_TRUE(unpackedEmpty->type()->equivalent(*logicalType));
 }
 
 } // namespace

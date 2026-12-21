@@ -697,6 +697,10 @@ uint32_t HiveDataSink::appendWriter(const HiveWriterId& id) {
 
   options.memoryPool = writerInfo_.back()->writerPool.get();
   options.compressionKind = insertTableHandle_->compressionKind();
+  if (insertTableHandle_->storageFormat() == dwio::common::FileFormat::ORC) {
+    const auto& parameters = insertTableHandle_->serdeParameters();
+    options.serdeParameters.insert(parameters.begin(), parameters.end());
+  }
   if (canReclaim()) {
     options.spillConfig = spillConfig_;
   }
