@@ -49,6 +49,8 @@ void ExecutionMemoryPool::init(
     const DynamicMemoryQuotaManagerOption& option,
     int64_t minMemoryMaxWaitMs) {
   BOLT_CHECK(!inited(), "ExecutionMemoryPool is already initialized");
+  BOLT_USER_CHECK_GT(
+      minMemoryMaxWaitMs, 0, "minMemoryMaxWaitMs must be positive");
   instance_ = std::make_shared<ExecutionMemoryPool>(maxTaskNumber, option);
   instance_->setPoolSize(poolSize);
   enable_ = enable;
@@ -225,10 +227,6 @@ int64_t ExecutionMemoryPool::acquireMemory(
         LOG(ERROR) << "TID " << taskAttemptId
                    << " waiting for minimum memory failed after "
                    << minMemoryMaxWaitMs_ << "ms";
-        BOLT_CHECK(
-            minMemoryMaxWaitMs_ > 0,
-            "Expect minMemoryMaxWaitMs is greater than 0, but got {}",
-            minMemoryMaxWaitMs_);
         return 0;
       }
     } else {

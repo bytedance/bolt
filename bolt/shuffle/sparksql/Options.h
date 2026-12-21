@@ -178,7 +178,7 @@ struct CellShuffleOptions {
   // partition counts, whose per-stream
   // state the adapter's single column avoids. The reader must be set alike
   // (ShuffleReaderOptions::cellNativeNestedTypes). Note that the adapter uses
-  // CompactRow, which encodes nested TIMESTAMP values at microsecond precision
+  // DenseRow, which encodes nested TIMESTAMP values at microsecond precision
   // and rejects timestamps outside the int64 microsecond range; native nested
   // layouts preserve full nanosecond precision.
   bool nativeNestedTypes = true;

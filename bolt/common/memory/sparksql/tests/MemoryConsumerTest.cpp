@@ -105,6 +105,15 @@ TEST_F(MemoryConsumerTest, debugStringDoesNotRequireGlobalInitialization) {
   });
 }
 
+TEST_F(MemoryConsumerTest, rejectsNonPositiveWaitBeforeInitialization) {
+  for (const auto waitMs : {0, -1}) {
+    BOLT_ASSERT_USER_THROW(
+        ExecutionMemoryPool::init(true, 1024, 2, {}, waitMs),
+        "minMemoryMaxWaitMs");
+    EXPECT_FALSE(ExecutionMemoryPool::inited());
+  }
+}
+
 TEST_F(MemoryConsumerTest, multiTask) {
   const int runs = 10;
   for (int run = 0; run < runs; ++run) {

@@ -16,9 +16,9 @@
 
 #include "bolt/shuffle/sparksql/cell/CellShuffleTypeAdapter.h"
 
-#include <cstring>
+#include <limits>
 
-#include "bolt/row/CompactRow.h"
+#include "bolt/row/dense/DenseRow.h"
 #include "bolt/shuffle/sparksql/cell/CellFormat.h"
 #include "bolt/vector/FlatVector.h"
 
@@ -106,33 +106,38 @@ RowVectorPtr CellShuffleTypeAdapter::pack(
         pool, physicalType_, nullptr, numRows, std::move(children));
   }
   std::vector<VectorPtr> complex;
+  complex.reserve(complexColumns_.size());
   for (const auto col : complexColumns_) {
     complex.push_back(BaseVector::loadedVectorShared(input->childAt(col)));
   }
   auto grouped = std::make_shared<RowVector>(
       pool, packedType_, nullptr, numRows, std::move(complex));
-  row::CompactRow serde(grouped);
-  const auto fixedSize = row::CompactRow::fixedRowSize(packedType_);
-  std::vector<int32_t> sizes(numRows);
-  uint64_t bytes = 0;
+  row::DenseRow serde(grouped);
+  const auto& sizes = serde.rowSizes();
+  std::vector<size_t> offsets(numRows);
+  size_t at = 0;
   for (vector_size_t i = 0; i < numRows; ++i) {
-    sizes[i] = fixedSize ? *fixedSize : serde.rowSize(i);
-    BOLT_CHECK_GE(sizes[i], 0);
-    bytes += sizes[i];
+    BOLT_USER_CHECK_LE(
+        sizes[i],
+        static_cast<size_t>(std::numeric_limits<int32_t>::max()),
+        "Cell adapter serialized row exceeds maximum StringView size: {}",
+        sizes[i]);
+    offsets[i] = at;
+    at += sizes[i];
   }
+  const size_t bytes = serde.totalSize();
+  BOLT_DCHECK_EQ(at, bytes);
   auto binary =
       BaseVector::create<FlatVector<StringView>>(VARBINARY(), numRows, pool);
   // One pool-owned buffer, retained by the binary vector until split completes.
   auto buffer = AlignedBuffer::allocate<char>(bytes, pool);
   auto* data = buffer->asMutable<char>();
-  size_t at = 0;
+  serde.serialize(
+      reinterpret_cast<uint8_t*>(data),
+      folly::Range<const size_t*>(offsets.data(), offsets.size()));
   for (vector_size_t i = 0; i < numRows; ++i) {
-    // CompactRow only sets null bits and skips null values: each row starts
-    // zeroed, just before it is written, while it is in cache.
-    ::memset(data + at, 0, sizes[i]);
-    BOLT_CHECK_EQ(serde.serialize(i, data + at), sizes[i]);
-    binary->setNoCopy(i, StringView(data + at, sizes[i]));
-    at += sizes[i];
+    binary->setNoCopy(
+        i, StringView(data + offsets[i], static_cast<int32_t>(sizes[i])));
   }
   binary->setStringBuffers({buffer});
   std::vector<VectorPtr> children;
@@ -175,7 +180,7 @@ RowVectorPtr CellShuffleTypeAdapter::unpack(
       const auto& value = binary.data<StringView>()[binary.index(i)];
       rows.emplace_back(value.data(), value.size());
     }
-    auto complex = row::CompactRow::deserialize(rows, packedType_, pool);
+    auto complex = row::DenseRow::deserialize(rows, packedType_, pool);
     for (uint32_t i = 0; i < complexColumns_.size(); ++i) {
       children[complexColumns_[i]] = complex->childAt(i);
     }

@@ -64,11 +64,13 @@ class BmSegmentCollection {
       const BmRowLayout* layout,
       uint32_t rowBlockSize,
       uint32_t heapBlockSize,
-      std::shared_ptr<memory::MemoryPool> allocationPool = nullptr);
+      std::shared_ptr<memory::MemoryPool> allocationPool = nullptr,
+      uint64_t chunkHeapTargetBytes = 0);
 
   // Segment lifecycle and partition ownership.
   SegmentId spillActiveSegment();
   SegmentId spillActivePartitionSegment(PartitionId partition);
+  SegmentId finalizeActiveResident(PartitionId partition = kDefaultPartition);
   void releaseSegment(SegmentId segment);
   void releaseSegments(folly::Range<const SegmentId*> segments);
   SegmentState segmentState(SegmentId segment) const;
@@ -107,6 +109,18 @@ class BmSegmentCollection {
       vector_size_t count,
       std::vector<BatchAppendRange>& ranges,
       std::vector<char*>* rows);
+  // Reserves at most count rows in the current writable chunk and returns one
+  // actual contiguous range. It never crosses a chunk boundary; choosing the
+  // requested append segment belongs to BmRowContainer::appendBatch().
+  BatchAppendRange reserveRowsInCurrentChunk(
+      SegmentData& segment,
+      vector_size_t sourceBegin,
+      vector_size_t count,
+      std::vector<char*>* rows);
+  void sealChunkAtBatchBoundary(SegmentData& segment);
+  uint64_t heapTargetSealedChunks() const {
+    return heapTargetSealedChunks_;
+  }
   void recordHeapForChunk(
       ChunkData& chunk,
       const BlockRef& heap,
@@ -133,13 +147,26 @@ class BmSegmentCollection {
   void releaseChunkBlocks(ChunkData& chunk);
   void popFrontRows(uint64_t rowCount);
   uint64_t segmentBytes(const SegmentData& segment) const;
+  std::pair<uint64_t, uint64_t> activeSegmentLiveChunksAndBytes(
+      PartitionId partition = kDefaultPartition) const;
   FOLLY_ALWAYS_INLINE uint32_t rowStride() const {
     return rowStride_;
   }
 
  private:
+  SegmentId finalizeResidentSegment(
+      SegmentData& segment,
+      std::vector<std::shared_ptr<memory::bm::BlockHandle>>* blocks = nullptr);
   BlockRef addBlock(uint32_t blockSize);
   ChunkData& ensureWritableChunk(SegmentData& segment);
+  FOLLY_ALWAYS_INLINE size_t
+  chunkIndexForRow(const SegmentData& segment, RowNumber rowNumber) const {
+    if (FOLLY_LIKELY(segment.chunkRowDirectory.empty())) {
+      return rowNumber / rowsPerChunk_;
+    }
+    return segment.chunkRowDirectory.chunkIndex(
+        rowNumber, segment.currentChunk);
+  }
   FOLLY_ALWAYS_INLINE ChunkData& chunkForRowUnchecked(
       SegmentData& segment,
       RowNumber rowNumber) const {
@@ -149,12 +176,13 @@ class BmSegmentCollection {
   FOLLY_ALWAYS_INLINE const ChunkData& chunkForRowUnchecked(
       const SegmentData& segment,
       RowNumber rowNumber) const {
-    const auto chunkIndex = rowNumber / rowsPerChunk_;
+    const auto chunkIndex = chunkIndexForRow(segment, rowNumber);
     BOLT_DCHECK_LT(chunkIndex, segment.chunks.size());
     const auto& chunk = *segment.chunks[chunkIndex];
-    BOLT_DCHECK(
-        rowNumber >= chunk.meta.firstRowNumber &&
-        rowNumber < chunk.meta.firstRowNumber + chunk.meta.rowCount);
+    const auto chunkBegin = static_cast<uint64_t>(chunk.meta.firstRowNumber);
+    const auto chunkEnd = chunkBegin + chunk.meta.rowCount;
+    const auto row = static_cast<uint64_t>(rowNumber);
+    BOLT_DCHECK(row >= chunkBegin && row < chunkEnd);
     return chunk;
   }
   BlockRef& ensureHeapBlockSlow(ChunkData& chunk, uint32_t minBytes);
@@ -172,6 +200,8 @@ class BmSegmentCollection {
   uint32_t heapBlockSize_;
   uint32_t rowStride_{0};
   uint32_t rowsPerChunk_{0};
+  uint64_t chunkHeapTargetBytes_{0};
+  uint64_t heapTargetSealedChunks_{0};
   SegmentId nextSegmentId_{1};
   BlockId nextBlockId_{1};
   uint64_t nextGlobalRow_{0};

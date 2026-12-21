@@ -81,8 +81,11 @@ FooterStatisticsImpl::FooterStatisticsImpl(
   // fill in unencrypted stats if not found in encryption groups
   for (int32_t i = 0; i < footer.statisticsSize(); i++) {
     if (!colStats_[i]) {
-      colStats_[i] =
-          buildColumnStatisticsFromProto(footer.statistics(i), statsContext);
+      colStats_[i] = footer.format() == DwrfFormat::kOrc
+          ? buildColumnStatisticsFromProto(
+                footer.getOrcPtr()->statistics(i),
+                reader.getPostScript().writerVersion())
+          : buildColumnStatisticsFromProto(footer.statistics(i), statsContext);
     }
   }
 }
@@ -254,8 +257,16 @@ std::unique_ptr<ColumnStatistics> ReaderBase::getColumnStatistics(
     uint32_t index) const {
   DWIO_ENSURE_LT(
       index,
-      static_cast<uint32_t>(footer_->statisticsSize()),
+      static_cast<uint32_t>(footer_->typesSize()),
       "column index out of range");
+  // A valid schema node may have no footer statistics.
+  if (index >= static_cast<uint32_t>(footer_->statisticsSize())) {
+    return nullptr;
+  }
+  if (footer_->format() == DwrfFormat::kOrc) {
+    return buildColumnStatisticsFromProto(
+        footer_->getOrcPtr()->statistics(index), postScript_->writerVersion());
+  }
   StatsContext statsContext(getWriterVersion());
   if (!handler_->isEncrypted(index)) {
     auto& stats = footer_->statistics(index);

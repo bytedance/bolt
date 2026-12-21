@@ -32,6 +32,7 @@ void BmSegmentCollection::releaseChunkBlocks(ChunkData& chunk) {
   }
   chunk.heapBlocks.clear();
   chunk.heapBases.clear();
+  chunk.heapAllocatedBytes = 0;
   chunk.consumed = true;
 }
 
@@ -90,6 +91,29 @@ uint64_t BmSegmentCollection::segmentBytes(const SegmentData& segment) const {
     }
   }
   return bytes;
+}
+
+std::pair<uint64_t, uint64_t>
+BmSegmentCollection::activeSegmentLiveChunksAndBytes(
+    PartitionId partition) const {
+  const auto active = activeSegmentId(partition);
+  if (active == kNoSegment) {
+    return {0, 0};
+  }
+  const auto& segment = segmentData(active);
+  uint64_t liveChunks = 0;
+  uint64_t totalBytes = 0;
+  // Active segments release consumed chunks strictly FIFO from the front via
+  // popFrontRows(), so live chunks form a contiguous suffix at the back.
+  for (auto it = segment.chunks.rbegin(); it != segment.chunks.rend(); ++it) {
+    const auto& chunk = **it;
+    if (chunk.consumed) {
+      break;
+    }
+    ++liveChunks;
+    totalBytes += chunk.rowBlock.size + chunk.heapAllocatedBytes;
+  }
+  return {liveChunks, totalBytes};
 }
 
 } // namespace bytedance::bolt::exec::bm

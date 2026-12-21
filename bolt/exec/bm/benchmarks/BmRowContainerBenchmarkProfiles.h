@@ -31,6 +31,7 @@ enum class DatasetKind {
   kDouble,
   kVarcharSmall,
   kVarcharLarge,
+  kVarcharDictionary,
   kArray,
   kMap,
   kRow,

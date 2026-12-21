@@ -16,7 +16,7 @@ name: Merge Queue Gate
 
 on:
   workflow_run:
-    workflows: [Build and Test, pre-commit checks]
+    workflows: [Build and Test, Build and Test (ARM64), pre-commit checks]
     types: [completed]
 
 concurrency:
@@ -31,7 +31,7 @@ permissions:
   statuses: read
 
 env:
-  # Keep this in sync with the two source CI workflows.
+  # Keep this in sync with the source CI workflows.
   CI_REUSE_SALT: >-
     bolt-ci:20260921|conan-server:latest|build-test-v2
 
@@ -41,6 +41,9 @@ env:
 
 jobs:
   reconcile:
+    if: >-
+      ${{ github.event.workflow_run.event == 'pull_request' ||
+          github.event.workflow_run.event == 'merge_group' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
