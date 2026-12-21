@@ -40,6 +40,7 @@
 #include "bolt/common/memory/sparksql/Spiller.h"
 #include "bolt/common/memory/sparksql/TaskMemoryManager.h"
 #include "bolt/shuffle/sparksql/BoltShuffleWriter.h"
+#include "bolt/shuffle/sparksql/base/ShuffleBlockFormat.h"
 #include "bolt/shuffle/sparksql/cell/CellShuffleWriter.h"
 #include "bolt/shuffle/sparksql/cell/CellSplitter.h"
 #include "bolt/shuffle/sparksql/tests/CellTestUtils.h"
@@ -930,7 +931,9 @@ TEST_F(CellWriterTest, everyCodecShrinksSpillsAndOutput) {
             metrics.totalBytesWritten * 2,
             uncompressed.metrics.totalBytesWritten);
         EXPECT_EQ(
-            metrics.rawPartitionLengths, uncompressed.metrics.partitionLengths);
+            metrics.rawPartitionLengths,
+            uncompressed.metrics.rawPartitionLengths);
+        EXPECT_EQ(metrics.dataSize, uncompressed.metrics.dataSize);
       }
     }
   }
@@ -2475,6 +2478,7 @@ TEST_F(CellWriterTest, compositeAndOrdinaryBatchesShareTheShuffle) {
     return test::withPid(input.pids[batch], input.data[batch], pool());
   };
   for (const bool rss : {false, true}) {
+    std::vector<int64_t> expectedRawLengths;
     for (const auto compression :
          {arrow::Compression::LZ4_FRAME, arrow::Compression::UNCOMPRESSED}) {
       SCOPED_TRACE((test::ShuffleOutput{rss, compression}.toString()));
@@ -2488,8 +2492,10 @@ TEST_F(CellWriterTest, compositeAndOrdinaryBatchesShareTheShuffle) {
       EXPECT_EQ(metrics.totalInputRowNumber, base);
       EXPECT_EQ(
           metrics.totalInputBatches, static_cast<int64_t>(composite.size()));
-      if (compression == arrow::Compression::UNCOMPRESSED) {
-        EXPECT_EQ(metrics.rawPartitionLengths, metrics.partitionLengths);
+      if (expectedRawLengths.empty()) {
+        expectedRawLengths = metrics.rawPartitionLengths;
+      } else {
+        EXPECT_EQ(metrics.rawPartitionLengths, expectedRawLengths);
       }
       const auto codec = test::codecOf(compression);
       for (int32_t pid = 0; pid < kPartitions; ++pid) {
@@ -4267,6 +4273,422 @@ TEST_F(CellWriterTest, cellStreamTailAndDataCellsTryAppend) {
             EXPECT_EQ(actual, expectedDoubles[pid]);
           }
         });
+  }
+}
+
+TEST_F(CellWriterTest, rawPartitionLengthsReportLogicalColumnarBytes) {
+  auto bitmapBytes = [](int64_t n) -> int64_t {
+    return n == 0 ? 0 : (n + 7) / 8;
+  };
+
+  // 1. Tightly encoded integers (constant, bit-packed, and FOR-packed) must
+  // report Cell's unencoded columnar size (values + unconditional validity
+  // bitmaps), independent of compression codec and local vs RSS output.
+  {
+    constexpr int32_t kPartitions = 4;
+    constexpr int32_t kBatchRows = 1024;
+    constexpr int32_t kBatches = 4;
+    ShuffleInput input;
+    std::vector<int64_t> expectedRows(kPartitions, 0);
+    for (int32_t b = 0; b < kBatches; ++b) {
+      std::vector<int32_t> pids(kBatchRows);
+      for (int32_t i = 0; i < kBatchRows; ++i) {
+        // Leave partition 3 empty to verify empty partitions report 0.
+        pids[i] = i % (kPartitions - 1);
+        ++expectedRows[pids[i]];
+      }
+      input.pids.push_back(std::move(pids));
+      input.data.push_back(makeRowVector(
+          {"date_sk", "item_sk", "warehouse_sk", "qty"},
+          {makeFlatVector<int32_t>(
+               kBatchRows, [](auto row) { return 2451545 + (row % 7); }),
+           makeFlatVector<int32_t>(
+               kBatchRows, [](auto row) { return 100000 + (row % 256); }),
+           makeFlatVector<int32_t>(kBatchRows, [](auto) { return 3; }),
+           makeFlatVector<int32_t>(
+               kBatchRows, [](auto row) { return row % 500; })}));
+    }
+
+    std::vector<int64_t> singlePayloadExpected(kPartitions, 0);
+    int64_t expectedDataSize = 0;
+    for (int32_t pid = 0; pid < kPartitions; ++pid) {
+      const int64_t rows = expectedRows[pid];
+      singlePayloadExpected[pid] =
+          rows * 4 * static_cast<int64_t>(sizeof(int32_t)) +
+          4 * bitmapBytes(rows);
+      expectedDataSize += singlePayloadExpected[pid];
+    }
+
+    // Without mid-window seals, every partition is one payload with exact size.
+    for (const bool rss : {false, true}) {
+      for (const auto codec :
+           {arrow::Compression::UNCOMPRESSED,
+            arrow::Compression::LZ4_FRAME,
+            arrow::Compression::ZSTD}) {
+        SCOPED_TRACE((test::ShuffleOutput{rss, codec}.toString()));
+        const auto written = test::writeShuffle(
+            writerOptions(kPartitions, rss, codec), input, pool());
+        EXPECT_EQ(written.metrics.rawPartitionLengths, singlePayloadExpected);
+        EXPECT_EQ(written.metrics.dataSize, expectedDataSize);
+        // Cell bit-packing/FOR/const shrinks the wire representation well below
+        // the unencoded logical size even without a block compression codec.
+        EXPECT_LT(written.metrics.totalBytesWritten, expectedDataSize / 2);
+      }
+    }
+
+    // With forced mid-window spills and partial partition seals, sizes remain
+    // codec-independent and bounded by per-payload bitmap rounding.
+    for (const bool rss : {false, true}) {
+      std::vector<int64_t> sealedRaw;
+      for (const auto codec :
+           {arrow::Compression::UNCOMPRESSED,
+            arrow::Compression::LZ4_FRAME,
+            arrow::Compression::ZSTD}) {
+        SCOPED_TRACE((test::ShuffleOutput{rss, codec}.toString()));
+        auto options = writerOptions(kPartitions, rss, codec);
+        options.cellOptions.cellSpillMinBytes = 4096;
+        options.cellOptions.cellSpillBytesPerStream = 256;
+        options.cellOptions.partitionSealBytes = 4096;
+        const auto written = test::writeShuffle(options, input, pool());
+        if (sealedRaw.empty()) {
+          sealedRaw = written.metrics.rawPartitionLengths;
+        } else {
+          EXPECT_EQ(written.metrics.rawPartitionLengths, sealedRaw);
+        }
+        EXPECT_EQ(written.metrics.rawPartitionLengths[3], 0);
+        for (int32_t pid = 0; pid < kPartitions - 1; ++pid) {
+          EXPECT_GE(
+              written.metrics.rawPartitionLengths[pid],
+              singlePayloadExpected[pid]);
+          EXPECT_LE(
+              written.metrics.rawPartitionLengths[pid],
+              singlePayloadExpected[pid] + 4 * written.metrics.spillCount);
+        }
+        EXPECT_LT(written.metrics.totalBytesWritten, expectedDataSize / 2);
+      }
+    }
+  }
+
+  // 2. Wide 20-column non-null INT schema (1 row): reports pure columnar data
+  // + validity bitmaps (20 * (4 + 1) = 100 B), excluding any framing header.
+  {
+    constexpr int32_t kCols = 20;
+    std::vector<std::string> names;
+    std::vector<VectorPtr> children;
+    names.reserve(kCols);
+    children.reserve(kCols);
+    for (int32_t c = 0; c < kCols; ++c) {
+      names.push_back(fmt::format("c{}", c));
+      children.push_back(makeFlatVector<int32_t>({c}));
+    }
+    ShuffleInput input;
+    input.pids.push_back({0});
+    input.data.push_back(makeRowVector(std::move(names), std::move(children)));
+    const auto written = test::writeShuffle(
+        writerOptions(
+            /*numPartitions=*/2, /*rss=*/false, arrow::Compression::LZ4_FRAME),
+        input,
+        pool());
+    EXPECT_EQ(
+        written.metrics.rawPartitionLengths, (std::vector<int64_t>{100, 0}));
+    EXPECT_EQ(written.metrics.dataSize, 100);
+  }
+
+  // 3. Dictionary-encoded vs plain strings must report identical logical sizes
+  // (rows * 4 + raw string bytes + ceil(rows / 8)).
+  {
+    constexpr int32_t kPartitions = 3;
+    constexpr int32_t kRows = 1024;
+    // 4 * (1 + 12) = 52B <= kDictSerializedBudget (63B).
+    static constexpr const char* kDictValues[] = {
+        "region_na_01", "region_eu_02", "region_ap_03", "region_la_04"};
+    ShuffleInput input;
+    std::vector<int32_t> pids(kRows);
+    std::vector<int64_t> rowCounts(kPartitions, 0);
+    std::vector<int64_t> expectedRaw(kPartitions, 0);
+    std::vector<std::string> strings(kRows);
+    for (int32_t i = 0; i < kRows; ++i) {
+      const int32_t pid = i % kPartitions;
+      pids[i] = pid;
+      strings[i] = kDictValues[i % 4];
+      ++rowCounts[pid];
+      expectedRaw[pid] += static_cast<int64_t>(sizeof(uint32_t)) +
+          static_cast<int64_t>(strings[i].size());
+    }
+    for (int32_t pid = 0; pid < kPartitions; ++pid) {
+      expectedRaw[pid] += bitmapBytes(rowCounts[pid]);
+    }
+    input.pids.push_back(std::move(pids));
+    input.data.push_back(
+        makeRowVector({"region"}, {makeFlatVector<std::string>(strings)}));
+
+    for (const bool dictEnabled : {true, false}) {
+      SCOPED_TRACE(fmt::format("dictEnabled={}", dictEnabled));
+      auto options = writerOptions(
+          kPartitions, /*rss=*/false, arrow::Compression::UNCOMPRESSED);
+      options.cellOptions.enableStringDictionary = dictEnabled;
+      const auto written = test::writeShuffle(options, input, pool());
+      EXPECT_EQ(written.metrics.rawPartitionLengths, expectedRaw);
+      if (dictEnabled) {
+        EXPECT_GT(written.metrics.dictionaryMatchedRows, 0);
+        EXPECT_LT(
+            written.metrics.totalBytesWritten, written.metrics.dataSize / 2);
+      }
+    }
+  }
+
+  // 4. Null-distribution independence & all primitive types + empty partition.
+  {
+    // 4a. [true, null] routed to [0, 1]: both partitions count 1B value +
+    // 1B unconditional validity bitmap = [2, 2].
+    ShuffleInput splitNullInput;
+    splitNullInput.pids.push_back({0, 1});
+    splitNullInput.data.push_back(makeRowVector(
+        {"flag"}, {makeNullableFlatVector<bool>({true, std::nullopt})}));
+    for (const bool rss : {false, true}) {
+      SCOPED_TRACE(rss ? "rss-split-null" : "local-split-null");
+      const auto written = test::writeShuffle(
+          writerOptions(
+              /*numPartitions=*/2, rss, arrow::Compression::LZ4_FRAME),
+          splitNullInput,
+          pool());
+      EXPECT_EQ(
+          written.metrics.rawPartitionLengths, (std::vector<int64_t>{2, 2}));
+      EXPECT_EQ(written.metrics.dataSize, 4);
+    }
+
+    // 4b. All 11 primitive types (including mixed nulls, all-null, and empty
+    // partition 3) verified against the exact formula.
+    constexpr int32_t kPartitions = 4;
+    constexpr int32_t kRows = 512;
+    ShuffleInput input;
+    std::vector<int32_t> pids(kRows);
+    std::vector<int64_t> rowCounts(kPartitions, 0);
+    std::vector<int64_t> varBytes(kPartitions, 0);
+    auto isSomeNull = [](vector_size_t row) { return row % 7 == 0; };
+    for (int32_t i = 0; i < kRows; ++i) {
+      // Partition 3 stays empty.
+      const int32_t pid = i % 3;
+      pids[i] = pid;
+      ++rowCounts[pid];
+      if (!isSomeNull(i)) {
+        varBytes[pid] += (i % 2 == 0) ? 5 : 10;
+      }
+    }
+    std::vector<int64_t> expectedRaw(kPartitions, 0);
+    int64_t expectedDataSize = 0;
+    for (int32_t pid = 0; pid < kPartitions; ++pid) {
+      const int64_t n = rowCounts[pid];
+      // Fixed + length bytes per row: i8(1) + i16(2) + i32(4) + i64(8) +
+      // f32(4) + f64(8) + dec128(16) + ts(16) + str_len(4) + all_null_i32(4)
+      // = 67; plus 1 bool value bitmap + 11 validity bitmaps = 12 bitmaps.
+      expectedRaw[pid] = 67 * n + 12 * bitmapBytes(n) + varBytes[pid];
+      expectedDataSize += expectedRaw[pid];
+    }
+    input.pids.push_back(std::move(pids));
+    input.data.push_back(makeRowVector(
+        {"b",
+         "i8",
+         "i16",
+         "i32",
+         "i64",
+         "f32",
+         "f64",
+         "dec128",
+         "ts",
+         "str",
+         "all_null"},
+        {makeFlatVector<bool>(
+             kRows, [](auto r) { return (r & 1) != 0; }, isSomeNull),
+         makeFlatVector<int8_t>(
+             kRows, [](auto r) { return static_cast<int8_t>(r); }),
+         makeFlatVector<int16_t>(
+             kRows, [](auto r) { return static_cast<int16_t>(r); }, isSomeNull),
+         makeFlatVector<int32_t>(kRows, [](auto r) { return r; }),
+         makeFlatVector<int64_t>(kRows, [](auto r) { return r * 100LL; }),
+         makeFlatVector<float>(
+             kRows, [](auto r) { return static_cast<float>(r); }),
+         makeFlatVector<double>(
+             kRows, [](auto r) { return static_cast<double>(r); }),
+         makeFlatVector<int128_t>(
+             kRows,
+             [](auto r) { return static_cast<int128_t>(r); },
+             nullptr,
+             DECIMAL(38, 2)),
+         makeFlatVector<Timestamp>(
+             kRows, [](auto r) { return Timestamp(1700000000 + r, r * 1000); }),
+         makeFlatVector<StringView>(
+             kRows,
+             [](auto r) {
+               return (r % 2 == 0) ? StringView("alpha")
+                                   : StringView("beta_gamma");
+             },
+             isSomeNull),
+         makeAllNullFlatVector<int32_t>(kRows)}));
+
+    for (const bool rss : {false, true}) {
+      SCOPED_TRACE(rss ? "rss-primitives" : "local-primitives");
+      const auto written = test::writeShuffle(
+          writerOptions(kPartitions, rss, arrow::Compression::LZ4_FRAME),
+          input,
+          pool());
+      EXPECT_EQ(written.metrics.rawPartitionLengths, expectedRaw);
+      EXPECT_EQ(written.metrics.dataSize, expectedDataSize);
+      EXPECT_EQ(written.metrics.rawPartitionLengths[3], 0);
+    }
+  }
+
+  // 5. Cross-seal BOOLEAN rounding: bit-packed values and validity bitmaps
+  // round up per sealed/finalized payload across both local and RSS outputs.
+  // 67 + 5 = 72 rows: single payload = 2 * ceil(72 / 8) = 18 B; sealing after
+  // 67 rows (flushes >= 1 cell so partitionSealBytes = 1 seals) gives
+  // 2 * ceil(67 / 8) + 2 * ceil(5 / 8) = 18 + 2 = 20 B.
+  {
+    ShuffleInput input;
+    input.pids.push_back(std::vector<int32_t>(67, 0));
+    input.data.push_back(makeRowVector(
+        {"b"},
+        {makeFlatVector<bool>(67, [](auto r) { return (r & 1) != 0; })}));
+    input.pids.push_back(std::vector<int32_t>(5, 0));
+    input.data.push_back(makeRowVector(
+        {"b"}, {makeFlatVector<bool>(5, [](auto r) { return (r & 1) == 0; })}));
+
+    for (const bool rss : {false, true}) {
+      SCOPED_TRACE(rss ? "rss-bool-seal" : "local-bool-seal");
+      auto singleOpts = writerOptions(
+          /*numPartitions=*/1, rss, arrow::Compression::UNCOMPRESSED);
+      singleOpts.cellOptions.partitionSealBytes = 1LL << 30;
+      const auto single = test::writeShuffle(singleOpts, input, pool());
+      EXPECT_EQ(single.metrics.spillCount, 0);
+      EXPECT_EQ(single.metrics.rawPartitionLengths, (std::vector<int64_t>{18}));
+
+      auto sealedOpts = writerOptions(
+          /*numPartitions=*/1, rss, arrow::Compression::UNCOMPRESSED);
+      sealedOpts.cellOptions.partitionSealBytes = 1;
+      const auto sealed = test::writeShuffle(sealedOpts, input, pool());
+      EXPECT_GE(sealed.metrics.spillCount, 1);
+      EXPECT_EQ(sealed.metrics.rawPartitionLengths, (std::vector<int64_t>{20}));
+    }
+  }
+
+  // 6. Nested columns: native nested counts flattened length + child columns,
+  // while adapter mode counts the DenseRow-packed VARBINARY column.
+  {
+    // 6a. Non-empty native ARRAY<VARCHAR>.
+    constexpr int32_t kPartitions = 2;
+    constexpr int32_t kRows = 64;
+    ShuffleInput input;
+    std::vector<int32_t> pids(kRows);
+    std::vector<std::vector<std::string>> arrays(kRows);
+    std::vector<int64_t> rowCounts(kPartitions, 0);
+    for (int32_t i = 0; i < kRows; ++i) {
+      const int32_t pid = i % kPartitions;
+      pids[i] = pid;
+      ++rowCounts[pid];
+      arrays[i] = {"tag_0", "tag_1", "tag_2"};
+    }
+    std::vector<int64_t> expectedRaw(kPartitions, 0);
+    for (int32_t pid = 0; pid < kPartitions; ++pid) {
+      const int64_t rows = rowCounts[pid];
+      const int64_t elems = rows * 3;
+      // Physical columns: id (INT), tags length (INT), tags elements (VARCHAR).
+      expectedRaw[pid] = rows * 4 + bitmapBytes(rows) + rows * 4 +
+          bitmapBytes(rows) + elems * (4 + 5) + bitmapBytes(elems);
+    }
+    input.pids.push_back(std::move(pids));
+    input.data.push_back(makeRowVector(
+        {"id", "tags"},
+        {makeFlatVector<int32_t>(kRows, [](auto r) { return r; }),
+         makeArrayVector<std::string>(arrays)}));
+
+    for (const bool rss : {false, true}) {
+      for (const auto codec :
+           {arrow::Compression::UNCOMPRESSED, arrow::Compression::LZ4_FRAME}) {
+        SCOPED_TRACE((test::ShuffleOutput{rss, codec}.toString()));
+        auto options = writerOptions(kPartitions, rss, codec);
+        options.cellOptions.nativeNestedTypes = true;
+        const auto written = test::writeShuffle(options, input, pool());
+        EXPECT_EQ(written.metrics.rawPartitionLengths, expectedRaw);
+        EXPECT_EQ(written.metrics.dataSize, expectedRaw[0] + expectedRaw[1]);
+      }
+    }
+
+    // 6b. 1-row empty ARRAY<INT>: native counts only the non-empty length
+    // column (4 B + 1 B validity = 5 B); adapter counts the DenseRow-packed
+    // VARBINARY column (4 B length + DenseRow bytes + 1 B validity), both
+    // codec-independent.
+    ShuffleInput emptyArrayInput;
+    emptyArrayInput.pids.push_back({0});
+    emptyArrayInput.data.push_back(
+        makeRowVector({"arr"}, {makeArrayVector<int32_t>({{}})}));
+    int64_t adapterBytes = 0;
+    for (const auto codec :
+         {arrow::Compression::UNCOMPRESSED, arrow::Compression::LZ4_FRAME}) {
+      auto nativeOpts =
+          writerOptions(/*numPartitions=*/1, /*rss=*/false, codec);
+      nativeOpts.cellOptions.nativeNestedTypes = true;
+      const auto nativeWritten =
+          test::writeShuffle(nativeOpts, emptyArrayInput, pool());
+      EXPECT_EQ(
+          nativeWritten.metrics.rawPartitionLengths, (std::vector<int64_t>{5}));
+
+      auto adapterOpts =
+          writerOptions(/*numPartitions=*/1, /*rss=*/false, codec);
+      adapterOpts.cellOptions.nativeNestedTypes = false;
+      const auto adapterWritten =
+          test::writeShuffle(adapterOpts, emptyArrayInput, pool());
+      ASSERT_EQ(adapterWritten.metrics.rawPartitionLengths.size(), 1);
+      if (adapterBytes == 0) {
+        adapterBytes = adapterWritten.metrics.rawPartitionLengths[0];
+        EXPECT_GT(adapterBytes, 5);
+      } else {
+        EXPECT_EQ(adapterWritten.metrics.rawPartitionLengths[0], adapterBytes);
+      }
+    }
+  }
+
+  // 7. Composite row batches exclude the 22-byte kRowBlockHeaderBytes wire
+  // block header and report identical rawPartitionLengths across codecs.
+  {
+    constexpr int32_t kPartitions = 2;
+    constexpr int32_t kRows = 16;
+    ShuffleInput input;
+    std::vector<int32_t> pids(kRows);
+    for (int32_t i = 0; i < kRows; ++i) {
+      pids[i] = i % kPartitions;
+    }
+    input.pids.push_back(std::move(pids));
+    input.data.push_back(makeRowVector(
+        {"k", "s"},
+        {makeFlatVector<int64_t>(kRows, [](auto r) { return r; }),
+         makeFlatVector<std::string>(
+             kRows, [](auto r) { return fmt::format("row_{}", r); })}));
+    const auto compositeBatch = [&](size_t batch) -> RowVectorPtr {
+      return test::makeComposite(input.pids[batch], input.data[batch], pool());
+    };
+    for (const bool rss : {false, true}) {
+      const auto uncompressed = test::writeShuffle(
+          writerOptions(kPartitions, rss, arrow::Compression::UNCOMPRESSED),
+          input,
+          pool(),
+          compositeBatch);
+      const auto compressed = test::writeShuffle(
+          writerOptions(kPartitions, rss, arrow::Compression::LZ4_FRAME),
+          input,
+          pool(),
+          compositeBatch);
+      EXPECT_EQ(
+          compressed.metrics.rawPartitionLengths,
+          uncompressed.metrics.rawPartitionLengths);
+      for (int32_t pid = 0; pid < kPartitions; ++pid) {
+        // Each partition holds one uncompressed composite block, so wire bytes
+        // exceed raw framed-row bytes by exactly kRowBlockHeaderBytes.
+        EXPECT_EQ(
+            uncompressed.metrics.rawPartitionLengths[pid],
+            uncompressed.metrics.partitionLengths[pid] -
+                static_cast<int64_t>(kRowBlockHeaderBytes));
+      }
+    }
   }
 }
 

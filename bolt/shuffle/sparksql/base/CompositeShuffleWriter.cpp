@@ -208,8 +208,7 @@ class CompositeShuffleWriter::CompositeRowWriter {
           compressedBuffer,
           owner_.boltPool_,
           compressTimeNs_);
-      rawPartitionBytes_[pid] +=
-          static_cast<int64_t>(kRowBlockHeaderBytes + raw);
+      rawPartitionBytes_[pid] += static_cast<int64_t>(raw);
       emit(block->asMutable<char>(), block->size());
     }
     rows.clear();

@@ -868,7 +868,8 @@ arrow::Status CellShuffleWriter::stopOrdinary() {
     blocks_->finish(metrics_);
     metrics_.rawPartitionLengths.assign(numPartitions_, 0);
   }
-  // Report uncompressed payload volume separately from bytes written.
+  // Report unencoded, uncompressed logical payload volume separately from
+  // compressed wire bytes written.
   metrics_.dataSize = std::accumulate(
       metrics_.rawPartitionLengths.begin(),
       metrics_.rawPartitionLengths.end(),

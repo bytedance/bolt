@@ -344,10 +344,9 @@ class LocalCellOutput final : public CellOutput, public PartialSpiller {
   /// Borrowed finalize() input for writePartitionShare().
   const CellWindowInput* mergeInput_{nullptr};
 
-  /// Pre-compression bytes merged so far.
-  uint64_t rawBytesWritten_{0};
-  /// Pre-compression bytes per partition: spilled runs accumulated in
-  /// spillCells(), sealed/open headers and resident tails added at merge.
+  /// Unencoded, uncompressed logical columnar bytes per partition: sealed
+  /// payloads accumulated in sealPayloads(), residual open payloads added at
+  /// merge.
   std::vector<int64_t> rawPartitionLengths_;
   BufferPtr scratch_;
 };
