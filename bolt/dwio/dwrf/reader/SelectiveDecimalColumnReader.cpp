@@ -244,6 +244,11 @@ void SelectiveDecimalColumnReader<DataT>::read(
     const uint64_t* incomingNulls) {
   BOLT_CHECK(!scanSpec_->valueHook());
   prepareRead<int64_t>(offset, rows, incomingNulls);
+  // Scale and value streams are decoded before IS NOT NULL is applied.
+  // Keep a bitmap for intermediate nulls even when the output has none.
+  if (scanSpec_->keepValues() && nullsInReadRange_ && !resultNulls_) {
+    prepareNulls(rows, true);
+  }
   if (!scanSpec_->keepValues() && scanSpec_->filter() &&
       (!resultNulls_ || !resultNulls_->unique() ||
        resultNulls_->capacity() * 8 < rows.size())) {
