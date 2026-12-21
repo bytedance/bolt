@@ -603,9 +603,11 @@ bool MergeJoin::addToOutput() {
       }
     }
 
-    if (!leftMatch_ && !rightJoinForFullFinished_) {
-      leftMatch_ = leftForRightJoinMatch_;
-      rightMatch_ = rightForRightJoinMatch_;
+    if (!rightJoinForFullFinished_) {
+      if (!leftMatch_) {
+        leftMatch_ = leftForRightJoinMatch_;
+        rightMatch_ = rightForRightJoinMatch_;
+      }
       rightJoinForFullFinished_ = true;
     }
 
@@ -775,8 +777,9 @@ bool MergeJoin::addToOutputForRightJoin() {
   rightMatch_.reset();
 
   // If the current key match finished, but there are still records to be
-  // processed in the left, we need to load lazy vectors (see comment above).
-  if (rightInput_ && rightIndex_ != rightInput_->size()) {
+  // processed, we need to load lazy vectors (see comment above).
+  if ((input_ && index_ != input_->size()) ||
+      (rightInput_ && rightIndex_ != rightInput_->size())) {
     loadColumns(currentLeft_, *operatorCtx_->execCtx());
   }
   return outputSize_ == outputBatchSize_;
@@ -804,6 +807,21 @@ vector_size_t firstNonNull(
 }
 } // namespace
 
+bool MergeJoin::continuesCurrentMatch() const {
+  if (!joinTracker_) {
+    return false;
+  }
+  const bool isRightMatchPhase = isRightJoin(joinType_) ||
+      isRightSemiFilterJoin(joinType_) ||
+      (isFullJoin(joinType_) && rightJoinForFullFinished_);
+  const auto& match = isRightMatchPhase ? rightMatch_ : leftMatch_;
+  return match && match->cursor &&
+      joinTracker_->isLastMatch(
+          match->inputs[match->cursor->batchIndex],
+          match->cursor->index,
+          isFullJoin(joinType_) && rightJoinForFullFinished_);
+}
+
 RowVectorPtr MergeJoin::filterOutputForSemiJoin(const RowVectorPtr& output) {
   const auto numRows = output->size();
   const auto& matchedRows = joinTracker_->matchingRows(numRows);
@@ -814,11 +832,11 @@ RowVectorPtr MergeJoin::filterOutputForSemiJoin(const RowVectorPtr& output) {
 
   BufferPtr indices = allocateIndices(numPassed, pool());
   auto* rawIndices = indices->asMutable<vector_size_t>();
-  size_t index{0};
+  vector_size_t index{0};
 
   // If all matches for a given left-side row fail the filter, add a row to
   // the output with nulls for the right-side columns.
-  auto onMiss = [&](auto row, bool flag) {};
+  auto onMiss = [&](auto /*row*/, bool /*flag*/) {};
 
   auto onMatch = [&](auto row) {
     if (isLeftSemiFilterJoin(joinType_) || isRightSemiFilterJoin(joinType_)) {
@@ -829,6 +847,18 @@ RowVectorPtr MergeJoin::filterOutputForSemiJoin(const RowVectorPtr& output) {
     if (matchedRows.isValid(i)) {
       joinTracker_->processFilterResult(i, true, onMiss, onMatch);
     }
+  }
+
+  if (!continuesCurrentMatch()) {
+    joinTracker_->noMoreFilterResults(onMiss);
+  }
+
+  if (index == 0) {
+    return nullptr;
+  }
+
+  if (index == numRows) {
+    return output;
   }
 
   // Some, but not all rows passed.
@@ -849,7 +879,7 @@ RowVectorPtr MergeJoin::filterOutputForAntiJoin(const RowVectorPtr& output) {
 
   BufferPtr indices = allocateIndices(numPassed, pool());
   auto* rawIndices = indices->asMutable<vector_size_t>();
-  size_t index{0};
+  vector_size_t index{0};
   for (auto i = 0; i < numRows; ++i) {
     if (!filterRows.isValid(i)) {
       rawIndices[index++] = i;
@@ -923,29 +953,16 @@ RowVectorPtr MergeJoin::getOutput() {
 
         if (rightInput_) {
           rightIndex_ = 0;
-          auto firstNonNullIndex = firstNonNull(rightInput_, rightKeys_);
-          if ((isRightJoin(joinType_) || isFullJoin(joinType_)) &&
-              firstNonNullIndex > 0) {
-            if (prepareOutput(nullptr, rightInput_)) {
-              output_->resize(outputSize_);
-              return std::move(output_);
+          const auto firstNonNullIndex = firstNonNull(rightInput_, rightKeys_);
+          if (isRightJoin(joinType_) || isFullJoin(joinType_)) {
+            rightLeadingNullEnd_ = firstNonNullIndex;
+          } else {
+            rightLeadingNullEnd_ = 0;
+            rightIndex_ = firstNonNullIndex;
+            if (finishedRightBatch()) {
+              // Ran out of rows on the right side.
+              rightInput_ = nullptr;
             }
-            auto remainBatchSize = outputBatchSize_ - outputSize_;
-            BOLT_CHECK(remainBatchSize > 0);
-            auto batchSize =
-                std::min<vector_size_t>(firstNonNullIndex, remainBatchSize);
-            for (auto i = 0; i < batchSize; ++i) {
-              addOutputRowForRightJoin(rightInput_, i);
-            }
-            if (firstNonNullIndex > remainBatchSize) {
-              rightIndex_ = remainBatchSize;
-              return std::move(output_);
-            }
-          }
-          rightIndex_ = firstNonNullIndex;
-          if (finishedRightBatch()) {
-            // Ran out of rows on the right side.
-            rightInput_ = nullptr;
           }
         } else {
           noMoreRightInput_ = true;
@@ -967,58 +984,59 @@ RowVectorPtr MergeJoin::doGetOutput() {
     // Not all rows from the last match fit in the output. Continue producing
     // results from the current match.
     if (addToOutput()) {
-      previousLeftMatch_ = leftMatch_;
       return std::move(output_);
-    } else {
-      previousLeftMatch_ = leftMatch_;
     }
   }
 
   // There is no output-in-progress match, but there could be incomplete
   // match.
-  if (leftMatch_) {
+  if (leftMatch_ && (!leftMatch_->complete || !rightMatch_->complete)) {
     BOLT_CHECK(rightMatch_);
 
-    if (input_) {
-      // Look for continuation of a match on the left and/or right sides.
-      if (!findEndOfMatch(leftMatch_.value(), input_, leftKeys_)) {
-        // Continue looking for the end of the match.
-        input_ = nullptr;
+    if (!leftMatch_->complete) {
+      if (input_) {
+        // Look for continuation of a match on the left side.
+        if (!findEndOfMatch(leftMatch_.value(), input_, leftKeys_)) {
+          // Continue looking for the end of the match.
+          input_ = nullptr;
+          return nullptr;
+        }
+
+        if (leftMatch_->inputs.back() == input_) {
+          index_ = leftMatch_->endIndex;
+        }
+      } else if (noMoreInput_) {
+        leftMatch_->complete = true;
+      } else {
+        // Need more input.
         return nullptr;
       }
-
-      if (leftMatch_->inputs.back() == input_) {
-        index_ = leftMatch_->endIndex;
-      }
-    } else if (noMoreInput_) {
-      leftMatch_->complete = true;
-    } else {
-      // Need more input.
-      return nullptr;
     }
 
-    if (rightInput_) {
-      if (!findEndOfMatch(rightMatch_.value(), rightInput_, rightKeys_)) {
-        // Continue looking for the end of the match.
-        rightInput_ = nullptr;
-        return nullptr;
-      }
-      if (rightMatch_->inputs.back() == rightInput_) {
-        if (isFullJoin(joinType_) || isRightJoin(joinType_)) {
-          rightIndex_ = rightMatch_->endIndex;
-        } else {
-          rightIndex_ =
-              firstNonNull(rightInput_, rightKeys_, rightMatch_->endIndex);
-          if (rightIndex_ == rightInput_->size()) {
-            rightInput_ = nullptr;
+    if (!rightMatch_->complete) {
+      if (rightInput_) {
+        if (!findEndOfMatch(rightMatch_.value(), rightInput_, rightKeys_)) {
+          // Continue looking for the end of the match.
+          rightInput_ = nullptr;
+          return nullptr;
+        }
+        if (rightMatch_->inputs.back() == rightInput_) {
+          if (isFullJoin(joinType_) || isRightJoin(joinType_)) {
+            rightIndex_ = rightMatch_->endIndex;
+          } else {
+            rightIndex_ =
+                firstNonNull(rightInput_, rightKeys_, rightMatch_->endIndex);
+            if (rightIndex_ == rightInput_->size()) {
+              rightInput_ = nullptr;
+            }
           }
         }
+      } else if (noMoreRightInput_) {
+        rightMatch_->complete = true;
+      } else {
+        // Need more input.
+        return nullptr;
       }
-    } else if (noMoreRightInput_) {
-      rightMatch_->complete = true;
-    } else {
-      // Need more input.
-      return nullptr;
     }
   }
 
@@ -1029,10 +1047,30 @@ RowVectorPtr MergeJoin::doGetOutput() {
     BOLT_CHECK(rightMatch_ && rightMatch_->complete);
 
     if (addToOutput()) {
-      previousLeftMatch_ = leftMatch_;
       return std::move(output_);
-    } else {
-      previousLeftMatch_ = leftMatch_;
+    }
+  }
+
+  if (rightInput_ && rightIndex_ < rightLeadingNullEnd_) {
+    if (prepareOutput(nullptr, rightInput_)) {
+      output_->resize(outputSize_);
+      return std::move(output_);
+    }
+    while (rightIndex_ < rightLeadingNullEnd_) {
+      if (outputSize_ == outputBatchSize_) {
+        return std::move(output_);
+      }
+      addOutputRowForRightJoin(rightInput_, rightIndex_);
+      ++rightIndex_;
+    }
+    rightLeadingNullEnd_ = 0;
+    if (finishedRightBatch()) {
+      // Ran out of rows on the right side.
+      rightInput_ = nullptr;
+      return produceOutput();
+    }
+    if (outputSize_ == outputBatchSize_) {
+      return std::move(output_);
     }
   }
 
@@ -1251,11 +1289,23 @@ RowVectorPtr MergeJoin::doGetOutput() {
         if (!leftMatch_->complete) {
           // Need to continue looking for the end of match.
           input_ = nullptr;
+        } else {
+          index_ = endIndex;
         }
 
         if (!rightMatch_->complete) {
           // Need to continue looking for the end of match.
           rightInput_ = nullptr;
+        } else {
+          if (isFullJoin(joinType_) || isRightJoin(joinType_)) {
+            rightIndex_ = endRightIndex;
+          } else {
+            rightIndex_ = firstNonNull(rightInput_, rightKeys_, endRightIndex);
+          }
+          if (finishedRightBatch()) {
+            // Ran out of rows on the right side.
+            rightInput_ = nullptr;
+          }
         }
         return nullptr;
       }
@@ -1272,16 +1322,8 @@ RowVectorPtr MergeJoin::doGetOutput() {
         // Ran out of rows on the right side.
         rightInput_ = nullptr;
       }
-      auto oldNum = outputSize_;
       if (addToOutput()) {
-        if (oldNum == output_->size()) {
-          previousLeftMatch_.reset();
-        } else {
-          previousLeftMatch_ = leftMatch_;
-        }
         return std::move(output_);
-      } else {
-        previousLeftMatch_ = leftMatch_;
       }
 
       if (!rightInput_) {
@@ -1380,33 +1422,15 @@ RowVectorPtr MergeJoin::applyFilter(const RowVectorPtr& output) {
       }
     }
 
-    // Every time we start a new left key match, `processFilterResult()` will
-    // check if at least one row from the previous match passed the filter. If
-    // none did, it calls onMiss to add a record with null right projections
+    // Every time we start a new outer key match, `processFilterResult()` will
+    // check if at least one row from the previous outer row passed the filter.
+    // If none did, it calls onMiss to add a record with null inner projections
     // to the output.
     //
-    // Before we leave the current buffer, since we may not have seen the next
-    // left key match yet, the last key match may still be pending to produce
-    // a row (because `processFilterResult()` was not called yet).
-    //
-    // To handle this, we need to call `noMoreFilterResults()` unless the
-    // same current left key match may continue in the next buffer. So there
-    // are two cases to check:
-    //
-    // 1. If leftMatch_ is nullopt, there for sure the next buffer will
-    // contain a different key match.
-    //
-    // 2. leftMatch_ may not be nullopt, but may be related to a different
-    // (subsequent) left key. So we check if the last row in the batch has the
-    // same left row number as the last key match.
-    //
-    // 3. previousLeftMatch_ may be nullopt, leave an output
-
-    if (!leftMatch_ || !joinTracker_->isCurrentLeftMatch(numRows - 1)) {
-      joinTracker_->noMoreFilterResults(onMiss);
-    }
-
-    if (leftMatch_ && !previousLeftMatch_) {
+    // Before we leave the current buffer, we must call `noMoreFilterResults()`
+    // unless the exact same outer row continues as the first row of the next
+    // output buffer.
+    if (!continuesCurrentMatch()) {
       joinTracker_->noMoreFilterResults(onMiss);
     }
 
