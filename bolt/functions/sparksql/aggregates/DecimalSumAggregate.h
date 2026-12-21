@@ -50,8 +50,9 @@ struct DecimalSum {
 template <typename TInputType, typename TResultType>
 class DecimalSumAggregate : public exec::Aggregate {
  public:
-  explicit DecimalSumAggregate(TypePtr resultType, TypePtr sumType)
-      : exec::Aggregate(resultType), sumType_(sumType) {}
+  explicit DecimalSumAggregate(TypePtr resultType, const TypePtr& sumType)
+      : exec::Aggregate(resultType),
+        resultPrecision_(getDecimalPrecisionScale(*sumType).first) {}
 
   int32_t accumulatorFixedWidthSize() const override {
     return sizeof(DecimalSum);
@@ -84,9 +85,7 @@ class DecimalSumAggregate : public exec::Aggregate {
       }
     }
 
-    auto [resultPrecision, resultScale] =
-        getDecimalPrecisionScale(*sumType_.get());
-    overflow = !DecimalUtil::valueInPrecisionRange(sum, resultPrecision);
+    overflow = !DecimalUtil::valueInPrecisionRange(sum, resultPrecision_);
     return sum;
   }
 
@@ -434,7 +433,7 @@ class DecimalSumAggregate : public exec::Aggregate {
 
   DecodedVector decodedRaw_;
   DecodedVector decodedPartial_;
-  TypePtr sumType_;
+  const uint8_t resultPrecision_;
 };
 
 } // namespace bytedance::bolt::functions::aggregate::sparksql
