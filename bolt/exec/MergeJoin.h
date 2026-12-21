@@ -284,6 +284,10 @@ class MergeJoin : public Operator {
 
   RowVectorPtr filterOutputForSemiJoin(const RowVectorPtr& output);
 
+  /// Returns true when the current outer row of the active match continues
+  /// into the next output batch starting at the match cursor.
+  bool continuesCurrentMatch() const;
+
   /// As we populate the results of the join, we track whether a given
   /// output row is a result of a match between left and right sides or a miss.
   /// We use JoinTracker::addMatch and addMiss methods for that.
@@ -331,16 +335,18 @@ class MergeJoin : public Operator {
         bool rightJoinForFullOuter = false) {
       matchingRows_.setValid(outputIndex, true);
 
-      if (lastVector_ != left || lastIndex_ != leftIndex) {
+      if (lastVector_ != left || lastIndex_ != leftIndex ||
+          lastRightJoinForFullOuter_ != rightJoinForFullOuter) {
         // New left-side row.
         ++lastLeftRowNumber_;
         lastVector_ = left;
         lastIndex_ = leftIndex;
+        lastRightJoinForFullOuter_ = rightJoinForFullOuter;
       }
 
-      // 0 is reserved for "no match"
-      if (UNLIKELY(lastLeftRowNumber_ == 0)) {
-        ++lastLeftRowNumber_;
+      // 0 and negative values (e.g. -1) are reserved.
+      if (UNLIKELY(lastLeftRowNumber_ <= 0)) {
+        lastLeftRowNumber_ = 1;
       }
 
       rawLeftRowNumbers_[outputIndex] = lastLeftRowNumber_;
@@ -371,6 +377,7 @@ class MergeJoin : public Operator {
     void resetLastVector() {
       lastVector_.reset();
       lastIndex_ = -1;
+      lastRightJoinForFullOuter_ = false;
     }
 
     /// Called for each row that the filter was evaluated on, in order, starting
@@ -407,10 +414,13 @@ class MergeJoin : public Operator {
       }
     }
 
-    /// Returns whether `row` corresponds to the same left key as the last
-    /// left match evaluated.
-    bool isCurrentLeftMatch(vector_size_t row) {
-      return currentLeftRowNumber_ == rawLeftRowNumbers_[row];
+    /// Tests whether the resume cursor continues the last tracked outer row.
+    bool isLastMatch(
+        const VectorPtr& vector,
+        vector_size_t index,
+        bool rightJoinForFullOuter = false) const {
+      return lastVector_ == vector && lastIndex_ == index &&
+          lastRightJoinForFullOuter_ == rightJoinForFullOuter;
     }
 
     /// Called when all rows from the current output batch are processed and the
@@ -424,6 +434,7 @@ class MergeJoin : public Operator {
       }
 
       currentRow_ = -1;
+      currentLeftRowNumber_ = -1;
       currentRowPassed_ = false;
       firstMatched_ = false;
     }
@@ -442,6 +453,7 @@ class MergeJoin : public Operator {
     // row.
     VectorPtr lastVector_{nullptr};
     vector_size_t lastIndex_{-1};
+    bool lastRightJoinForFullOuter_{false};
 
     // Synthetic numbers used to uniquely identify a left-side row. We cannot
     // use row number from the left-side vector because a given batch of output
@@ -546,12 +558,12 @@ class MergeJoin : public Operator {
   // Row number on the right side (rightInput_) to process next.
   vector_size_t rightIndex_{0};
 
+  // End index of leading rows with NULL join keys in the current rightInput_
+  // for right and full outer joins.
+  vector_size_t rightLeadingNullEnd_{0};
+
   // A set of rows with matching keys on the left side.
   std::optional<Match> leftMatch_;
-
-  std::optional<Match> previousLeftMatch_ =
-      Match{{}, -1, -1, false, std::nullopt};
-  ;
 
   // A set of rows with matching keys on the right side.
   std::optional<Match> rightMatch_;
@@ -559,7 +571,7 @@ class MergeJoin : public Operator {
   RowVectorPtr output_;
 
   // Number of rows accumulated in the output_.
-  vector_size_t outputSize_;
+  vector_size_t outputSize_{0};
 
   // A future that will be completed when right side input becomes available.
   ContinueFuture futureRightSideInput_{ContinueFuture::makeEmpty()};
