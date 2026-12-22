@@ -205,6 +205,7 @@ const Unnest::UnnestChannelEncoding Unnest::generateEncodingForChannel(
 
   // Make dictionary index for elements column since they may be out of order.
   vector_size_t index = 0;
+  vector_size_t firstOffset = 0;
   bool identityMapping = true;
   for (auto row = start; row < start + size; ++row) {
     auto maxSize = rawMaxSizes_[row];
@@ -213,8 +214,15 @@ const Unnest::UnnestChannelEncoding Unnest::generateEncodingForChannel(
       auto offset = currentOffsets[currentIndices[row]];
       auto unnestSize = currentSizes[currentIndices[row]];
 
-      if (index != offset || unnestSize < maxSize) {
+      if (unnestSize < maxSize) {
         identityMapping = false;
+      }
+      if (identityMapping && unnestSize > 0) {
+        if (index == 0) {
+          firstOffset = offset;
+        } else if (offset != firstOffset + index) {
+          identityMapping = false;
+        }
       }
 
       for (auto i = 0; i < unnestSize; i++) {
@@ -269,35 +277,34 @@ RowVectorPtr Unnest::generateOutput(
     auto unnestChannelEncoding =
         generateEncodingForChannel(channel, start, size, numElements);
 
+    auto wrapUnnestColumn = [&](const VectorPtr& base) -> VectorPtr {
+      if (unnestChannelEncoding.identityMapping) {
+        if (numElements == base->size()) {
+          return base;
+        }
+        const auto* rawIndices =
+            unnestChannelEncoding.indices->as<vector_size_t>();
+        return base->slice(rawIndices[0], numElements);
+      }
+
+      const auto result = BaseVector::wrapInDictionary(
+          unnestChannelEncoding.nulls,
+          unnestChannelEncoding.indices,
+          numElements,
+          base);
+      // Avoid returning dictionaries with a large alphabet. Downstream
+      // expression evaluation may peel the dictionary and process the whole
+      // base vector, which is much larger than the output batch.
+      return BaseVector::copy(*result);
+    };
+
     if (currentDecoded.base()->typeKind() == TypeKind::ARRAY) {
-      // Construct unnest column using Array elements wrapped using above
-      // created dictionary.
       auto unnestBaseArray = currentDecoded.base()->as<ArrayVector>();
-      outputs[outputsIndex++] = unnestChannelEncoding.identityMapping
-          ? unnestBaseArray->elements()
-          : wrapChild(
-                numElements,
-                unnestChannelEncoding.indices,
-                unnestBaseArray->elements(),
-                unnestChannelEncoding.nulls);
+      outputs[outputsIndex++] = wrapUnnestColumn(unnestBaseArray->elements());
     } else {
-      // Construct two unnest columns for Map keys and values vectors wrapped
-      // using above created dictionary.
       auto unnestBaseMap = currentDecoded.base()->as<MapVector>();
-      outputs[outputsIndex++] = unnestChannelEncoding.identityMapping
-          ? unnestBaseMap->mapKeys()
-          : wrapChild(
-                numElements,
-                unnestChannelEncoding.indices,
-                unnestBaseMap->mapKeys(),
-                unnestChannelEncoding.nulls);
-      outputs[outputsIndex++] = unnestChannelEncoding.identityMapping
-          ? unnestBaseMap->mapValues()
-          : wrapChild(
-                numElements,
-                unnestChannelEncoding.indices,
-                unnestBaseMap->mapValues(),
-                unnestChannelEncoding.nulls);
+      outputs[outputsIndex++] = wrapUnnestColumn(unnestBaseMap->mapKeys());
+      outputs[outputsIndex++] = wrapUnnestColumn(unnestBaseMap->mapValues());
     }
   }
 

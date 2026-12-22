@@ -28,8 +28,10 @@
  * --------------------------------------------------------------------------
  */
 
+#include "bolt/core/QueryConfig.h"
 #include "bolt/exec/PlanNodeStats.h"
 #include "bolt/exec/tests/utils/AssertQueryBuilder.h"
+#include "bolt/exec/tests/utils/Cursor.h"
 #include "bolt/exec/tests/utils/OperatorTestBase.h"
 #include "bolt/exec/tests/utils/PlanBuilder.h"
 using namespace bytedance::bolt;
@@ -473,4 +475,73 @@ TEST_F(UnnestTest, batchSize) {
     ASSERT_EQ(30'000, stats.at(unnestId).outputRows);
     ASSERT_EQ(1, stats.at(unnestId).outputVectors);
   }
+}
+
+TEST_F(UnnestTest, arrayOfStructBatchSize) {
+  const auto structType = ROW({"a", "b"}, {BIGINT(), VARCHAR()});
+  const auto arrayType = ARRAY(structType);
+  const auto inputType = ROW({"id", "arr"}, {BIGINT(), arrayType});
+  const int numRows = 8;
+  const int arrayLen = 4;
+  const vector_size_t numElements = numRows * arrayLen;
+
+  auto a =
+      BaseVector::create<FlatVector<int64_t>>(BIGINT(), numElements, pool());
+  auto b = BaseVector::create<FlatVector<StringView>>(
+      VARCHAR(), numElements, pool());
+  for (vector_size_t i = 0; i < numElements; ++i) {
+    a->set(i, i);
+    std::string value = "v" + std::to_string(i);
+    b->set(i, StringView(value));
+  }
+  auto elements = std::make_shared<RowVector>(
+      pool(), structType, nullptr, numElements, std::vector<VectorPtr>{a, b});
+  auto offsets = AlignedBuffer::allocate<vector_size_t>(numRows, pool());
+  auto lengths = AlignedBuffer::allocate<vector_size_t>(numRows, pool());
+  auto* rawOffsets = offsets->asMutable<vector_size_t>();
+  auto* rawLengths = lengths->asMutable<vector_size_t>();
+  for (int i = 0; i < numRows; ++i) {
+    rawOffsets[i] = i * arrayLen;
+    rawLengths[i] = arrayLen;
+  }
+  auto arr = std::make_shared<ArrayVector>(
+      pool(), arrayType, nullptr, numRows, offsets, lengths, elements);
+  auto id = BaseVector::create<FlatVector<int64_t>>(BIGINT(), numRows, pool());
+  for (int i = 0; i < numRows; ++i) {
+    id->set(i, i);
+  }
+  auto input = std::make_shared<RowVector>(
+      pool(), inputType, nullptr, numRows, std::vector<VectorPtr>{id, arr});
+
+  auto plan = PlanBuilder().values({input}).unnest({"id"}, {"arr"}).planNode();
+  CursorParameters params;
+  params.planNode = plan;
+  params.serialExecution = true;
+  params.copyResult = false;
+  params.queryConfigs[core::QueryConfig::kPreferredOutputBatchRows] = "8";
+  params.queryConfigs[core::QueryConfig::kMaxOutputBatchRows] = "8";
+  auto cursor = TaskCursor::create(params);
+  cursor->start();
+  cursor->setNoMoreSplits();
+
+  vector_size_t totalRows = 0;
+  while (cursor->moveNext()) {
+    auto batch = cursor->current();
+    ASSERT_NE(batch, nullptr);
+    for (const auto& child : batch->children()) {
+      EXPECT_EQ(child->size(), batch->size());
+    }
+    auto* ids = batch->childAt(0)->as<SimpleVector<int64_t>>();
+    auto* exploded = batch->childAt(1)->as<RowVector>();
+    auto* aCol = exploded->childAt(0)->as<SimpleVector<int64_t>>();
+    auto* bCol = exploded->childAt(1)->as<SimpleVector<StringView>>();
+    for (vector_size_t i = 0; i < batch->size(); ++i) {
+      const auto global = totalRows + i;
+      EXPECT_EQ(ids->valueAt(i), global / arrayLen);
+      EXPECT_EQ(aCol->valueAt(i), global);
+      EXPECT_EQ(bCol->valueAt(i).str(), "v" + std::to_string(global));
+    }
+    totalRows += batch->size();
+  }
+  EXPECT_EQ(totalRows, numElements);
 }
