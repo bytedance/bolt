@@ -694,6 +694,17 @@ TEST_F(JsonFucntionTest, duplicateKeyAfterNull) {
   testGetJsonObjectAcrossParsers(R"({"a":null,"a":"second"})", "$.a", "second");
 }
 
+TEST_F(JsonFucntionTest, surrogatePairEscapeCase) {
+  // Spark serializes supplementary characters with uppercase surrogate escapes.
+  const std::optional<std::string> expected = R"({"text":"\uD842\uDFBF"})";
+  for (const char* json :
+       {R"({"params":{"text":"\uD842\uDFBF"}})",
+        R"({"params":{"text":"\ud842\udfbf"}})",
+        R"({"params":{"text":"\uD842\udfbf"}})"}) {
+    testGetJsonObjectAcrossParsers(json, "$.params", expected);
+  }
+}
+
 TEST_F(JsonFucntionTest, jsonTupleParityEscape) {
   {
     queryCtx_->testingOverrideConfigUnsafe(
