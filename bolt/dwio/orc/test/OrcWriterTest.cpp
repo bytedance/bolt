@@ -414,3 +414,124 @@ TEST_F(OrcWriterTest, readWithoutFooterStatistics) {
         asRowType(data->type()), *rows, data, *leafPool_);
   }
 }
+
+TEST_F(OrcWriterTest, multipleBatchesReuseArrowSchema) {
+  const auto schema = ROW(
+      {"id", "tag", "arr", "mp", "st"},
+      {BIGINT(),
+       VARCHAR(),
+       ARRAY(BIGINT()),
+       MAP(VARCHAR(), BIGINT()),
+       ROW({"a", "b"}, {BIGINT(), VARCHAR()})});
+  using Arr = std::vector<std::optional<int64_t>>;
+  using OptionalArr = std::optional<Arr>;
+  using MapEntries =
+      std::vector<std::pair<std::string, std::optional<int64_t>>>;
+  using OptionalMap = std::optional<MapEntries>;
+
+  // Batch 0: constant, dictionary (with null), all-null nested array, and a
+  // nullable map.
+  auto tagValues = makeFlatVector<std::string>({"x", "y"});
+  auto tagNulls = makeNulls(std::vector<bool>{false, true, false, false});
+  auto tagIndices = makeIndices(std::vector<vector_size_t>{0, 1, 0, 1});
+  auto tag0 =
+      BaseVector::wrapInDictionary(tagNulls, tagIndices, 4, tagValues);
+  auto batch0 = makeRowVector(
+      {"id", "tag", "arr", "mp", "st"},
+      {makeConstant<int64_t>(7, 4),
+       tag0,
+       makeAllNullArrayVector(4, BIGINT()),
+       makeNullableMapVector<std::string, int64_t>(
+           std::vector<OptionalMap>{
+               std::nullopt,
+               MapEntries{{"a", 1}},
+               MapEntries{},
+               MapEntries{{"b", 2}}}),
+       makeRowVector(
+           {"a", "b"},
+           {makeFlatVector<int64_t>({10, 20, 30, 40}),
+            makeFlatVector<std::string>({"p", "q", "r", "s"})})});
+
+  // Batch 1: flat, non-null values to exercise schema reuse with a different
+  // encoding and null distribution.
+  auto batch1 = makeRowVector(
+      {"id", "tag", "arr", "mp", "st"},
+      {makeFlatVector<int64_t>({100, 200, 300}),
+       makeFlatVector<std::string>({"m", "n", "o"}),
+       makeNullableArrayVector<int64_t>(
+           std::vector<OptionalArr>{Arr{7}, Arr{8, 9}, Arr{}}),
+       makeMapVector<std::string, int64_t>(
+           std::vector<MapEntries>{
+               MapEntries{{"c", 3}},
+               MapEntries{{"d", 4}, {"e", 5}},
+               MapEntries{}}),
+       makeRowVector(
+           {"a", "b"},
+           {makeFlatVector<int64_t>({50, 60, 70}),
+            makeFlatVector<std::string>({"u", "v", "w"})})});
+
+  const auto path = tempPath_->path + "/multi-batch.orc";
+  BoltOrcWriteOption options;
+  auto writer = createLocalWriter(path, schema, options);
+  writer->write(batch0);
+  writer->write(batch1);
+  writer->close();
+
+  auto expected = makeRowVector(
+      {"id", "tag", "arr", "mp", "st"},
+      {makeFlatVector<int64_t>({7, 7, 7, 7, 100, 200, 300}),
+       makeNullableFlatVector<std::string>(
+           std::vector<std::optional<std::string>>{
+               "x", std::nullopt, "x", "y", "m", "n", "o"}),
+       makeNullableArrayVector<int64_t>(
+           std::vector<OptionalArr>{
+               std::nullopt,
+               std::nullopt,
+               std::nullopt,
+               std::nullopt,
+               Arr{7},
+               Arr{8, 9},
+               Arr{}}),
+       makeNullableMapVector<std::string, int64_t>(
+           std::vector<OptionalMap>{
+               std::nullopt,
+               MapEntries{{"a", 1}},
+               MapEntries{},
+               MapEntries{{"b", 2}},
+               MapEntries{{"c", 3}},
+               MapEntries{{"d", 4}, {"e", 5}},
+               MapEntries{}}),
+       makeRowVector(
+           {"a", "b"},
+           {makeFlatVector<int64_t>({10, 20, 30, 40, 50, 60, 70}),
+            makeFlatVector<std::string>({"p", "q", "r", "s", "u", "v", "w"})})});
+
+  auto reader = createLocalReader(path);
+  ASSERT_EQ(reader->numberOfRows(), 7);
+  ASSERT_EQ(*reader->rowType(), *schema);
+  auto rowReader = reader->createRowReader(RowReaderOptions{});
+  assertReadWithReaderAndExpected(schema, *rowReader, expected, *leafPool_);
+}
+
+TEST_F(OrcWriterTest, emptyFileWithNestedSchema) {
+  const auto schema = ROW(
+      {"id", "info", "arr", "mp"},
+      {BIGINT(),
+       ROW({"code"}, {BIGINT()}),
+       ARRAY(VARCHAR()),
+       MAP(VARCHAR(), BIGINT())});
+  for (bool writeEmptyBatch : {false, true}) {
+    const auto path = tempPath_->path +
+        (writeEmptyBatch ? "/empty-nested-batch.orc"
+                         : "/empty-nested-no-input.orc");
+    BoltOrcWriteOption options;
+    auto writer = createLocalWriter(path, schema, options);
+    if (writeEmptyBatch) {
+      writer->write(BaseVector::create(schema, 0, pool()));
+    }
+    writer->close();
+    auto reader = createLocalReader(path);
+    EXPECT_EQ(reader->numberOfRows(), 0);
+    EXPECT_EQ(*reader->rowType(), *schema);
+  }
+}
