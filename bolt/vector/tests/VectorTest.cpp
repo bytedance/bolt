@@ -3916,5 +3916,85 @@ TEST_F(VectorTest, sliceUnknownVector) {
   EXPECT_NE(v->slice(0, 512), nullptr);
 }
 
+TEST_F(VectorTest, rowSliceOverShortChild) {
+  // Rows 2 to 5 are null, so the child only covers rows 0 and 1. Its offsets
+  // and sizes buffers have room for 6 rows, and the entries past row 1 point
+  // past its elements, as in a buffer kept after the vector shrank.
+  auto offsets = allocateOffsets(6, pool());
+  auto sizes = allocateSizes(6, pool());
+  auto* rawOffsets = offsets->asMutable<vector_size_t>();
+  auto* rawSizes = sizes->asMutable<vector_size_t>();
+  rawOffsets[1] = 2;
+  rawSizes[0] = 2;
+  rawSizes[1] = 1;
+  std::fill(rawOffsets + 2, rawOffsets + 6, 3);
+  std::fill(rawSizes + 2, rawSizes + 6, 2);
+  auto child = std::make_shared<ArrayVector>(
+      pool(),
+      ARRAY(BIGINT()),
+      nullptr,
+      2,
+      offsets,
+      sizes,
+      makeFlatVector<int64_t>({1, 2, 3}));
+  auto row = std::make_shared<RowVector>(
+      pool(),
+      ROW({"a"}, {ARRAY(BIGINT())}),
+      makeNulls({false, false, true, true, true, true}),
+      6,
+      std::vector<VectorPtr>{child});
+  row->validate({});
+
+  {
+    SCOPED_TRACE("Slice that ends past the child");
+    auto slice = row->slice(1, 4);
+    slice->validate({});
+    auto expected = makeRowVector(
+        {"a"}, {makeArrayVector<int64_t>({{3}, {}, {}, {}})}, [](auto index) {
+          return index > 0;
+        });
+    test::assertEqualVectors(expected, slice);
+  }
+
+  {
+    SCOPED_TRACE("Slice that starts past the child");
+    auto slice = row->slice(3, 3);
+    slice->validate({});
+    auto expected = makeRowVector(
+        {"a"}, {makeArrayVector<int64_t>({{}, {}, {}})}, [](auto /*row*/) {
+          return true;
+        });
+    test::assertEqualVectors(expected, slice);
+  }
+
+  {
+    SCOPED_TRACE("Exact-sized short flat child");
+    auto flatChild = makeFlatVector<int64_t>({7});
+    auto exactRow = std::make_shared<RowVector>(
+        pool(),
+        ROW({"a"}, {BIGINT()}),
+        makeNulls({false, true, true, true}),
+        4,
+        std::vector<VectorPtr>{flatChild});
+    exactRow->validate({});
+
+    auto firstHalf = exactRow->slice(0, 2);
+    firstHalf->validate({});
+    auto expectedFirst =
+        makeRowVector({"a"}, {makeFlatVector<int64_t>({7, 0})}, [](auto index) {
+          return index > 0;
+        });
+    test::assertEqualVectors(expectedFirst, firstHalf);
+
+    auto secondHalf = exactRow->slice(2, 2);
+    secondHalf->validate({});
+    auto expectedSecond = makeRowVector(
+        {"a"}, {makeFlatVector<int64_t>({0, 0})}, [](auto /*index*/) {
+          return true;
+        });
+    test::assertEqualVectors(expectedSecond, secondHalf);
+  }
+}
+
 } // namespace
 } // namespace bytedance::bolt
