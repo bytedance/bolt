@@ -378,6 +378,24 @@ dwio::common::StripeProgress getStripeProgress(
       .stripeRowCount = stagingRows, .stripeSizeEstimate = stagingBytes};
 }
 
+void ArrowOrcWriter::initializeArrowSchema() {
+  BOLT_CHECK_NULL(arrowContext_->schema);
+
+  ArrowSchema schema;
+  exportToArrow(
+      BaseVector::create(schema_, 0, generalPool_.get()), schema, options_);
+  ARROW_ASSIGN_OR_THROW(auto arrowSchema, ::arrow::ImportSchema(&schema));
+
+  // Update the column names based on schema_.
+  std::vector<std::shared_ptr<::arrow::Field>> fields;
+  fields.reserve(schema_->size());
+  for (auto i = 0; i < schema_->size(); ++i) {
+    fields.push_back(updateFieldNameRecursive(
+        arrowSchema->fields()[i], *schema_->childAt(i), schema_->nameOf(i)));
+  }
+  arrowContext_->schema = ::arrow::schema(std::move(fields));
+}
+
 /**
  * This method would cache input `ColumnarBatch` to make the size of row group
  * big. It would flush when:
@@ -391,32 +409,20 @@ void ArrowOrcWriter::write(const VectorPtr& data) {
       data->type()->equivalent(*schema_),
       "The file schema type should be equal with the input rowvector type.");
 
-  ArrowArray array;
-  ArrowSchema schema;
-  exportToArrow(data, array, generalPool_.get(), options_);
-  exportToArrow(data, schema, options_);
-
-  // Convert the arrow schema to Schema and then update the column names based
-  // on schema_.
-  auto arrowSchema = ::arrow::ImportSchema(&schema).ValueOrDie();
-  std::vector<std::shared_ptr<::arrow::Field>> newFields;
-  auto childSize = schema_->size();
-  for (auto i = 0; i < childSize; i++) {
-    newFields.push_back(updateFieldNameRecursive(
-        arrowSchema->fields()[i], *schema_->childAt(i), schema_->nameOf(i)));
-  }
-
-  ARROW_ASSIGN_OR_THROW(
-      auto recordBatch,
-      ::arrow::ImportRecordBatch(&array, ::arrow::schema(newFields)));
   if (!arrowContext_->schema) {
-    arrowContext_->schema = recordBatch->schema();
+    initializeArrowSchema();
     for (int colIdx = 0; colIdx < arrowContext_->schema->num_fields();
          colIdx++) {
       arrowContext_->stagingChunks.push_back(
           std::vector<std::shared_ptr<::arrow::Array>>());
     }
   }
+
+  ArrowArray array;
+  exportToArrow(data, array, generalPool_.get(), options_);
+  ARROW_ASSIGN_OR_THROW(
+      auto recordBatch,
+      ::arrow::ImportRecordBatch(&array, arrowContext_->schema));
 
   auto bytes = data->estimateFlatSize();
   auto numRows = data->size();
@@ -460,11 +466,7 @@ void ArrowOrcWriter::close() {
     // Arrow initializes the ORC schema on the first write, including empty
     // files.
     if (!arrowContext_->schema) {
-      ArrowSchema schema;
-      exportToArrow(
-          BaseVector::create(schema_, 0, generalPool_.get()), schema, options_);
-      ARROW_ASSIGN_OR_THROW(
-          arrowContext_->schema, ::arrow::ImportSchema(&schema));
+      initializeArrowSchema();
     }
     openWriter();
     ARROW_ASSIGN_OR_THROW(

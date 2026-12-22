@@ -204,6 +204,8 @@ class ArrowOrcWriter : public dwio::common::Writer {
 
   void openWriter();
 
+  void initializeArrowSchema();
+
   void writeRecordBatch(std::shared_ptr<::arrow::RecordBatch>& recordBatch);
 
   // Pool for 'stream_'.
