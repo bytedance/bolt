@@ -151,6 +151,8 @@ add_executable(bolt_exec_scan_test TableScanTest.cpp)
 
 add_executable(bolt_exec_unested_test UnnestTest.cpp)
 
+add_executable(bolt_exec_generator_test GeneratorTest.cpp)
+
 add_executable(bolt_exec_table_writer_test TableWriteTest.cpp)
 
 add_executable(
@@ -262,6 +264,13 @@ add_test(
 )
 
 add_test(
+  NAME bolt_exec_generator_test
+  COMMAND
+    bolt_exec_generator_test
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+add_test(
   NAME bolt_exec_table_writer_test
   COMMAND
     bolt_exec_table_writer_test
@@ -297,6 +306,8 @@ target_link_libraries(bolt_exec_scan_test ${BOLT_EXEC_TEST_DEPENDENCIES})
 target_link_libraries(bolt_exec_merge_join_test ${BOLT_EXEC_TEST_DEPENDENCIES})
 
 target_link_libraries(bolt_exec_unested_test ${BOLT_EXEC_TEST_DEPENDENCIES})
+
+target_link_libraries(bolt_exec_generator_test ${BOLT_EXEC_TEST_DEPENDENCIES})
 
 target_link_libraries(bolt_exec_table_writer_test ${BOLT_EXEC_TEST_DEPENDENCIES})
 

@@ -128,18 +128,24 @@ class GeneratorExplode : public Generator {
       bool& isIdentityMapping,
       std::shared_ptr<FlatVector<int32_t>>& ordinalityVector) {
     vector_size_t index = 0;
+    vector_size_t firstOffset = 0;
     for (auto row = iterator_.rowStart_; row < iterator_.rowOffset_; ++row) {
       if constexpr (isOuter) {
         if (!currentDecode.isNullAt(row) && currentSizes[currentIndices[row]]) {
           auto offset = currentOffsets[currentIndices[row]];
           auto genSize = currentSizes[currentIndices[row]];
-          if (isIdentityMapping && offset != index) {
-            isIdentityMapping = false;
+          if (isIdentityMapping) {
+            if (index == 0) {
+              firstOffset = offset;
+            } else if (offset != firstOffset + index) {
+              isIdentityMapping = false;
+            }
           }
           for (auto i = 0; i < genSize; ++i) {
             rawElementIndices[index++] = offset + i;
           }
         } else { // null or empty
+          isIdentityMapping = false;
           if (ordinalityVector) {
             ordinalityVector->setNull(index, true);
           }
@@ -149,8 +155,12 @@ class GeneratorExplode : public Generator {
         if (!currentDecode.isNullAt(row)) {
           auto offset = currentOffsets[currentIndices[row]];
           auto genSize = currentSizes[currentIndices[row]];
-          if (isIdentityMapping && offset != index) {
-            isIdentityMapping = false;
+          if (genSize > 0 && isIdentityMapping) {
+            if (index == 0) {
+              firstOffset = offset;
+            } else if (offset != firstOffset + index) {
+              isIdentityMapping = false;
+            }
           }
           for (auto i = 0; i < genSize; ++i) {
             rawElementIndices[index++] = offset + i;

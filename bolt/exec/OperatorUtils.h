@@ -93,6 +93,20 @@ std::vector<VectorPtr> wrapChildren(
     const std::vector<VectorPtr>& children,
     BufferPtr nulls = nullptr);
 
+/// Wraps rows of 'base' selected by 'indices' (and 'nulls') into an output of
+/// 'size' rows without exposing a dictionary whose alphabet is much larger than
+/// the output. If the selected non-null rows fall within a short range of
+/// 'base', slices 'base' to that range and rebases the indices, which keeps
+/// the output zero-copy, including when the same rows are repeated. Otherwise,
+/// copies the selected rows into a new vector. Null rows in 'indices' must
+/// hold a valid index, e.g. zero.
+VectorPtr wrapInBoundedDictionary(
+    vector_size_t size,
+    const BufferPtr& indices,
+    const BufferPtr& nulls,
+    const VectorPtr& base,
+    memory::MemoryPool* pool);
+
 /// Wraps all children of the specified row vector into a dictionary using the
 /// specified mapping and combines dictionary layers when possible. Returns the
 /// input vector as-is if 'mapping' is null.

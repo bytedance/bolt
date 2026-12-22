@@ -218,6 +218,18 @@ RowVectorPtr GeneratorExplode::getOutput() {
       repeatedIndices,
       outputs);
 
+  auto wrapGeneratedColumn = [&](const VectorPtr& base) -> VectorPtr {
+    if (isIdentityMapping) {
+      if (numElements == base->size()) {
+        return base;
+      }
+      return base->slice(rawElementIndices[0], numElements);
+    }
+
+    return wrapInBoundedDictionary(
+        numElements, elementIndices, nulls, base, pool());
+  };
+
   // Create generate columns.
   vector_size_t outputsIndex = identityProjections_.size();
 
@@ -235,46 +247,16 @@ RowVectorPtr GeneratorExplode::getOutput() {
     outputs[outputsIndex++] = std::move(ordinalityVector);
   }
 
-  if (isOuter_) {
-    if (currentDecoded.base()->typeKind() == TypeKind::ARRAY) {
-      // Generate column using Array elements
-      auto generateBaseArray = currentDecoded.base()->as<ArrayVector>();
-      outputs[outputsIndex++] = wrapChild(
-          numElements, elementIndices, generateBaseArray->elements(), nulls);
-    } else {
-      // Generate two columns for Map keys and values vectors
-      auto generateBaseMap = currentDecoded.base()->as<MapVector>();
-      outputs[outputsIndex++] = wrapChild(
-          numElements, elementIndices, generateBaseMap->mapKeys(), nulls);
-      outputs[outputsIndex++] = wrapChild(
-          numElements, elementIndices, generateBaseMap->mapValues(), nulls);
-    }
+  if (currentDecoded.base()->typeKind() == TypeKind::ARRAY) {
+    // Generate column using Array elements.
+    auto generateBaseArray = currentDecoded.base()->as<ArrayVector>();
+    outputs[outputsIndex++] =
+        wrapGeneratedColumn(generateBaseArray->elements());
   } else {
-    if (currentDecoded.base()->typeKind() == TypeKind::ARRAY) {
-      // Generate column using Array elements
-      auto generateBaseArray = currentDecoded.base()->as<ArrayVector>();
-      outputs[outputsIndex++] = isIdentityMapping
-          ? generateBaseArray->elements()
-          : wrapChild(
-                numElements,
-                elementIndices,
-                generateBaseArray->elements(),
-                nulls);
-    } else {
-      // Generate two columns for Map keys and values vectors
-      auto generateBaseMap = currentDecoded.base()->as<MapVector>();
-      outputs[outputsIndex++] = isIdentityMapping
-          ? generateBaseMap->mapKeys()
-          : wrapChild(
-                numElements, elementIndices, generateBaseMap->mapKeys(), nulls);
-      outputs[outputsIndex++] = isIdentityMapping
-          ? generateBaseMap->mapValues()
-          : wrapChild(
-                numElements,
-                elementIndices,
-                generateBaseMap->mapValues(),
-                nulls);
-    }
+    // Generate two columns for Map keys and values vectors.
+    auto generateBaseMap = currentDecoded.base()->as<MapVector>();
+    outputs[outputsIndex++] = wrapGeneratedColumn(generateBaseMap->mapKeys());
+    outputs[outputsIndex++] = wrapGeneratedColumn(generateBaseMap->mapValues());
   }
 
   if (iterator_.rowOffset_ == size) {
