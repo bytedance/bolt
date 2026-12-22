@@ -229,10 +229,9 @@ std::map<std::string, std::string> resolvePaimonDataSourceOptions(
   options.insert_or_assign(
       ::paimon::Options::READ_BATCH_SIZE,
       std::to_string(paimonConfig.readBatchSize()));
-  const PaimonConfig tableConfig(
-      std::make_shared<config::ConfigBase>(
-          std::unordered_map<std::string, std::string>(
-              options.begin(), options.end())));
+  const PaimonConfig tableConfig(std::make_shared<config::ConfigBase>(
+      std::unordered_map<std::string, std::string>(
+          options.begin(), options.end())));
   const auto readOptions =
       resolvePaimonDataSourceReadOptions(queryConfig, tableConfig);
   options.insert_or_assign(
@@ -358,12 +357,11 @@ PaimonDataSource::PaimonDataSource(
         tableReadStatus.status().ToString());
     tableRead_ = std::move(tableReadStatus).value();
   } catch (const std::bad_alloc& e) {
-    BOLT_MEM_ALLOC_ERROR(
-        fmt::format(
-            "Paimon initialization allocation failed: table={}, stage={}, error={}",
-            tableHandle_->tablePath(),
-            stage,
-            e.what()));
+    BOLT_MEM_ALLOC_ERROR(fmt::format(
+        "Paimon initialization allocation failed: table={}, stage={}, error={}",
+        tableHandle_->tablePath(),
+        stage,
+        e.what()));
   }
 }
 
@@ -452,12 +450,11 @@ void PaimonDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
         paimonSplit.status().ToString());
     inputSplits_.push_back(std::move(paimonSplit).value());
   } catch (const std::bad_alloc& e) {
-    BOLT_MEM_ALLOC_ERROR(
-        fmt::format(
-            "Paimon split allocation failed: table={}, splitBytes={}, error={}",
-            tableHandle_->tablePath(),
-            paimonConnectorSplit->splitBytes_.size(),
-            e.what()));
+    BOLT_MEM_ALLOC_ERROR(fmt::format(
+        "Paimon split allocation failed: table={}, splitBytes={}, error={}",
+        tableHandle_->tablePath(),
+        paimonConnectorSplit->splitBytes_.size(),
+        e.what()));
   }
 }
 
@@ -595,14 +592,13 @@ std::optional<RowVectorPtr> PaimonDataSource::next(
     return std::make_shared<RowVector>(
         pool_, outputType_, nullptr, rowsRemaining, std::move(outputColumns));
   } catch (const std::bad_alloc& e) {
-    BOLT_MEM_ALLOC_ERROR(
-        fmt::format(
-            "Paimon next allocation failed: table={}, stage={}, splits={}, completedRows={}, error={}",
-            tableHandle_->tablePath(),
-            stage,
-            inputSplits_.size(),
-            completedRows_,
-            e.what()));
+    BOLT_MEM_ALLOC_ERROR(fmt::format(
+        "Paimon next allocation failed: table={}, stage={}, splits={}, completedRows={}, error={}",
+        tableHandle_->tablePath(),
+        stage,
+        inputSplits_.size(),
+        completedRows_,
+        e.what()));
   }
 }
 

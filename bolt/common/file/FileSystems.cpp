@@ -93,18 +93,16 @@ std::map<std::string, std::string> getConfFromString(
     if (end != std::string::npos) {
       auto mid = confstr.find(",", pos);
       if (mid != std::string::npos && mid < end) {
-        ret.insert(
-            std::make_pair(
-                confstr.substr(pos, mid - pos),
-                confstr.substr(mid + 1, end - mid - 1)));
+        ret.insert(std::make_pair(
+            confstr.substr(pos, mid - pos),
+            confstr.substr(mid + 1, end - mid - 1)));
       }
       pos = end + 1;
     } else {
       auto mid = confstr.find(",", pos);
       if (mid != std::string::npos) {
-        ret.insert(
-            std::make_pair(
-                confstr.substr(pos, mid - pos), confstr.substr(mid + 1)));
+        ret.insert(std::make_pair(
+            confstr.substr(pos, mid - pos), confstr.substr(mid + 1)));
       }
       pos = confstr.length();
     }
@@ -133,11 +131,10 @@ std::shared_ptr<FileSystem> getFileSystem(
     BOLT_FAIL(
         "No registered file system matched with file path '{}'", filePath);
   } catch (const std::bad_alloc& e) {
-    BOLT_MEM_ALLOC_ERROR(
-        fmt::format(
-            "Filesystem lookup/create allocation failed: path={}, error={}",
-            filePath,
-            e.what()));
+    BOLT_MEM_ALLOC_ERROR(fmt::format(
+        "Filesystem lookup/create allocation failed: path={}, error={}",
+        filePath,
+        e.what()));
   }
 }
 
@@ -259,7 +256,7 @@ class LocalFileSystem : public FileSystem {
 
   FileInfo fileInfo(std::string_view path) override {
     const std::string localPath{extractPath(path)};
-    struct stat fileStat{};
+    struct stat fileStat {};
     BOLT_CHECK_EQ(
         ::stat(localPath.c_str(), &fileStat),
         0,

@@ -176,13 +176,12 @@ class PaimonBoltInputStream final : public ::paimon::InputStream {
       auto view = file_->pread(offset, size, buffer);
       return static_cast<int32_t>(view.size());
     } catch (const std::bad_alloc& e) {
-      BOLT_MEM_ALLOC_ERROR(
-          fmt::format(
-              "Paimon filesystem read allocation failed: uri={}, offset={}, size={}, error={}",
-              uri_,
-              offset,
-              size,
-              e.what()));
+      BOLT_MEM_ALLOC_ERROR(fmt::format(
+          "Paimon filesystem read allocation failed: uri={}, offset={}, size={}, error={}",
+          uri_,
+          offset,
+          size,
+          e.what()));
     } catch (const std::exception& e) {
       const auto* boltError = dynamic_cast<const BoltException*>(&e);
       if (boltError && boltError->errorCode() == error_code::kMemAllocError) {
@@ -376,11 +375,10 @@ PaimonBoltFileSystem::Open(const std::string& path) const {
     auto shared = std::shared_ptr<bytedance::bolt::ReadFile>(std::move(file));
     return std::make_unique<PaimonBoltInputStream>(std::move(shared), path);
   } catch (const std::bad_alloc& e) {
-    BOLT_MEM_ALLOC_ERROR(
-        fmt::format(
-            "Paimon filesystem open allocation failed: path={}, error={}",
-            path,
-            e.what()));
+    BOLT_MEM_ALLOC_ERROR(fmt::format(
+        "Paimon filesystem open allocation failed: path={}, error={}",
+        path,
+        e.what()));
   } catch (const std::exception& e) {
     const auto* boltError = dynamic_cast<const BoltException*>(&e);
     if (boltError && boltError->errorCode() == error_code::kMemAllocError) {
@@ -496,11 +494,10 @@ PaimonBoltFileSystem::GetFileStatus(const std::string& path) const {
     return std::make_unique<PaimonBoltFileStatus>(
         path, info.isDirectory, info.size, info.modificationTimeMs);
   } catch (const std::bad_alloc& e) {
-    BOLT_MEM_ALLOC_ERROR(
-        fmt::format(
-            "Paimon filesystem stat allocation failed: path={}, error={}",
-            path,
-            e.what()));
+    BOLT_MEM_ALLOC_ERROR(fmt::format(
+        "Paimon filesystem stat allocation failed: path={}, error={}",
+        path,
+        e.what()));
   } catch (const std::exception& e) {
     const auto* boltError = dynamic_cast<const BoltException*>(&e);
     if (boltError && boltError->errorCode() == error_code::kMemAllocError) {
@@ -536,11 +533,10 @@ PaimonBoltFileSystem::GetFileStatus(const std::string& path) const {
     }
     return ::paimon::Status::OK();
   } catch (const std::bad_alloc& e) {
-    BOLT_MEM_ALLOC_ERROR(
-        fmt::format(
-            "Paimon filesystem list allocation failed: directory={}, error={}",
-            directory,
-            e.what()));
+    BOLT_MEM_ALLOC_ERROR(fmt::format(
+        "Paimon filesystem list allocation failed: directory={}, error={}",
+        directory,
+        e.what()));
   } catch (const std::exception& e) {
     const auto* boltError = dynamic_cast<const BoltException*>(&e);
     if (boltError && boltError->errorCode() == error_code::kMemAllocError) {
@@ -563,9 +559,8 @@ PaimonBoltFileSystem::GetFileStatus(const std::string& path) const {
       return ::paimon::Status::OK();
     }
     if (!info->isDirectory) {
-      file_status_list->emplace_back(
-          std::make_unique<PaimonBoltFileStatus>(
-              path, info->isDirectory, info->size, info->modificationTimeMs));
+      file_status_list->emplace_back(std::make_unique<PaimonBoltFileStatus>(
+          path, info->isDirectory, info->size, info->modificationTimeMs));
       return ::paimon::Status::OK();
     }
 
@@ -573,20 +568,18 @@ PaimonBoltFileSystem::GetFileStatus(const std::string& path) const {
     file_status_list->reserve(file_status_list->size() + entries.size());
     for (const auto& full : entries) {
       const auto entryInfo = fs->fileInfo(full);
-      file_status_list->emplace_back(
-          std::make_unique<PaimonBoltFileStatus>(
-              full,
-              entryInfo.isDirectory,
-              entryInfo.size,
-              entryInfo.modificationTimeMs));
+      file_status_list->emplace_back(std::make_unique<PaimonBoltFileStatus>(
+          full,
+          entryInfo.isDirectory,
+          entryInfo.size,
+          entryInfo.modificationTimeMs));
     }
     return ::paimon::Status::OK();
   } catch (const std::bad_alloc& e) {
-    BOLT_MEM_ALLOC_ERROR(
-        fmt::format(
-            "Paimon filesystem list status allocation failed: path={}, error={}",
-            path,
-            e.what()));
+    BOLT_MEM_ALLOC_ERROR(fmt::format(
+        "Paimon filesystem list status allocation failed: path={}, error={}",
+        path,
+        e.what()));
   } catch (const std::exception& e) {
     const auto* boltError = dynamic_cast<const BoltException*>(&e);
     if (boltError && boltError->errorCode() == error_code::kMemAllocError) {

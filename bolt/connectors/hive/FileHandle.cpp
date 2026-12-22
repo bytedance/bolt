@@ -78,12 +78,11 @@ std::shared_ptr<FileHandle> FileHandleGenerator::operator()(
     // file type in the file handle key.
     return fileHandle;
   } catch (const std::bad_alloc& e) {
-    BOLT_MEM_ALLOC_ERROR(
-        fmt::format(
-            "Hive file handle allocation failed: path={}, stage={}, error={}",
-            filename,
-            stage,
-            e.what()));
+    BOLT_MEM_ALLOC_ERROR(fmt::format(
+        "Hive file handle allocation failed: path={}, stage={}, error={}",
+        filename,
+        stage,
+        e.what()));
   }
 }
 

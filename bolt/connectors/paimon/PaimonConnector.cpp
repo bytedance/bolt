@@ -93,18 +93,17 @@ std::unique_ptr<DataSource> PaimonConnector::createDataSource(
         queryConfig,
         paimonConfig);
   } catch (const std::bad_alloc& e) {
-    BOLT_MEM_ALLOC_ERROR(
-        fmt::format(
-            "Paimon createDataSource allocation failed: stage={}, error={}",
-            stage,
-            e.what()));
+    BOLT_MEM_ALLOC_ERROR(fmt::format(
+        "Paimon createDataSource allocation failed: stage={}, error={}",
+        stage,
+        e.what()));
   }
 }
 
 PaimonConnectorFactory::PaimonConnectorFactory() try
     : ConnectorFactory(kPaimonConnectorName) {
   LOG(INFO)
-      << "[PAIMON] PaimonConnectorFactory constructed, registering factories [alloc-diag-v2-20260923]";
+      << "[PAIMON] PaimonConnectorFactory constructed, registering factories";
   // Register paimon factories (parquet format, avro format, Bolt filesystem)
   // so they are available when paimon-cpp resolves format identifiers. Using
   // explicit calls avoids linker stripping of REGISTER_PAIMON_FACTORY's static
@@ -113,10 +112,9 @@ PaimonConnectorFactory::PaimonConnectorFactory() try
   ensureAvroFormatFactoryRegistered();
   EnsurePaimonBoltFileSystemRegistered();
 } catch (const std::bad_alloc& e) {
-  BOLT_MEM_ALLOC_ERROR(
-      fmt::format(
-          "Paimon factory construction/registration allocation failed: error={}",
-          e.what()));
+  BOLT_MEM_ALLOC_ERROR(fmt::format(
+      "Paimon factory construction/registration allocation failed: error={}",
+      e.what()));
 }
 
 } // namespace bytedance::bolt::connector::paimon

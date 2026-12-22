@@ -166,11 +166,10 @@ class PaimonParquetFileBatchReader : public ::paimon::FileBatchReader {
 
       return ::paimon::Status::OK();
     } catch (const std::bad_alloc& e) {
-      BOLT_MEM_ALLOC_ERROR(
-          fmt::format(
-              "Paimon SetReadSchema allocation failed: batchSize={}, error={}",
-              batch_size_,
-              e.what()));
+      BOLT_MEM_ALLOC_ERROR(fmt::format(
+          "Paimon SetReadSchema allocation failed: batchSize={}, error={}",
+          batch_size_,
+          e.what()));
     } catch (const std::exception& e) {
       const auto* boltError = dynamic_cast<const BoltException*>(&e);
       if (boltError && boltError->errorCode() == error_code::kMemAllocError) {
@@ -247,12 +246,11 @@ class PaimonParquetFileBatchReader : public ::paimon::FileBatchReader {
       hasReadAnyBatch_ = true;
       return std::make_pair(std::move(arrowArray), std::move(arrowSchema));
     } catch (const std::bad_alloc& e) {
-      BOLT_MEM_ALLOC_ERROR(
-          fmt::format(
-              "Paimon parquet NextBatch allocation failed: batchSize={}, firstRow={}, error={}",
-              batch_size_,
-              previousBatchFirstRowNumber_,
-              e.what()));
+      BOLT_MEM_ALLOC_ERROR(fmt::format(
+          "Paimon parquet NextBatch allocation failed: batchSize={}, firstRow={}, error={}",
+          batch_size_,
+          previousBatchFirstRowNumber_,
+          e.what()));
     } catch (const std::exception& e) {
       const auto* boltError = dynamic_cast<const BoltException*>(&e);
       if (boltError && boltError->errorCode() == error_code::kMemAllocError) {
@@ -356,11 +354,10 @@ class PaimonParquetReaderBuilder : public ::paimon::ReaderBuilder {
       return std::make_unique<PaimonParquetFileBatchReader>(
           std::move(reader), batch_size_, paimonPool_, timestampPrecision_);
     } catch (const std::bad_alloc& e) {
-      BOLT_MEM_ALLOC_ERROR(
-          fmt::format(
-              "Paimon parquet Build(InputStream) allocation failed: batchSize={}, error={}",
-              batch_size_,
-              e.what()));
+      BOLT_MEM_ALLOC_ERROR(fmt::format(
+          "Paimon parquet Build(InputStream) allocation failed: batchSize={}, error={}",
+          batch_size_,
+          e.what()));
     } catch (const std::exception& e) {
       const auto* boltError = dynamic_cast<const BoltException*>(&e);
       if (boltError && boltError->errorCode() == error_code::kMemAllocError) {
@@ -391,12 +388,11 @@ class PaimonParquetReaderBuilder : public ::paimon::ReaderBuilder {
       return std::make_unique<PaimonParquetFileBatchReader>(
           std::move(reader), batch_size_, paimonPool_, timestampPrecision_);
     } catch (const std::bad_alloc& e) {
-      BOLT_MEM_ALLOC_ERROR(
-          fmt::format(
-              "Paimon parquet Build allocation failed: path={}, batchSize={}, error={}",
-              path,
-              batch_size_,
-              e.what()));
+      BOLT_MEM_ALLOC_ERROR(fmt::format(
+          "Paimon parquet Build allocation failed: path={}, batchSize={}, error={}",
+          path,
+          batch_size_,
+          e.what()));
     } catch (const std::exception& e) {
       const auto* boltError = dynamic_cast<const BoltException*>(&e);
       if (boltError && boltError->errorCode() == error_code::kMemAllocError) {
