@@ -416,13 +416,13 @@ TEST_F(OrcWriterTest, readWithoutFooterStatistics) {
 }
 
 TEST_F(OrcWriterTest, multipleBatchesReuseArrowSchema) {
-  const auto schema = ROW(
-      {"id", "tag", "arr", "mp", "st"},
-      {BIGINT(),
-       VARCHAR(),
-       ARRAY(BIGINT()),
-       MAP(VARCHAR(), BIGINT()),
-       ROW({"a", "b"}, {BIGINT(), VARCHAR()})});
+  const auto schema =
+      ROW({"id", "tag", "arr", "mp", "st"},
+          {BIGINT(),
+           VARCHAR(),
+           ARRAY(BIGINT()),
+           MAP(VARCHAR(), BIGINT()),
+           ROW({"a", "b"}, {BIGINT(), VARCHAR()})});
   using Arr = std::vector<std::optional<int64_t>>;
   using OptionalArr = std::optional<Arr>;
   using MapEntries =
@@ -434,19 +434,17 @@ TEST_F(OrcWriterTest, multipleBatchesReuseArrowSchema) {
   auto tagValues = makeFlatVector<std::string>({"x", "y"});
   auto tagNulls = makeNulls(std::vector<bool>{false, true, false, false});
   auto tagIndices = makeIndices(std::vector<vector_size_t>{0, 1, 0, 1});
-  auto tag0 =
-      BaseVector::wrapInDictionary(tagNulls, tagIndices, 4, tagValues);
+  auto tag0 = BaseVector::wrapInDictionary(tagNulls, tagIndices, 4, tagValues);
   auto batch0 = makeRowVector(
       {"id", "tag", "arr", "mp", "st"},
       {makeConstant<int64_t>(7, 4),
        tag0,
        makeAllNullArrayVector(4, BIGINT()),
-       makeNullableMapVector<std::string, int64_t>(
-           std::vector<OptionalMap>{
-               std::nullopt,
-               MapEntries{{"a", 1}},
-               MapEntries{},
-               MapEntries{{"b", 2}}}),
+       makeNullableMapVector<std::string, int64_t>(std::vector<OptionalMap>{
+           std::nullopt,
+           MapEntries{{"a", 1}},
+           MapEntries{},
+           MapEntries{{"b", 2}}}),
        makeRowVector(
            {"a", "b"},
            {makeFlatVector<int64_t>({10, 20, 30, 40}),
@@ -460,11 +458,8 @@ TEST_F(OrcWriterTest, multipleBatchesReuseArrowSchema) {
        makeFlatVector<std::string>({"m", "n", "o"}),
        makeNullableArrayVector<int64_t>(
            std::vector<OptionalArr>{Arr{7}, Arr{8, 9}, Arr{}}),
-       makeMapVector<std::string, int64_t>(
-           std::vector<MapEntries>{
-               MapEntries{{"c", 3}},
-               MapEntries{{"d", 4}, {"e", 5}},
-               MapEntries{}}),
+       makeMapVector<std::string, int64_t>(std::vector<MapEntries>{
+           MapEntries{{"c", 3}}, MapEntries{{"d", 4}, {"e", 5}}, MapEntries{}}),
        makeRowVector(
            {"a", "b"},
            {makeFlatVector<int64_t>({50, 60, 70}),
@@ -483,28 +478,27 @@ TEST_F(OrcWriterTest, multipleBatchesReuseArrowSchema) {
        makeNullableFlatVector<std::string>(
            std::vector<std::optional<std::string>>{
                "x", std::nullopt, "x", "y", "m", "n", "o"}),
-       makeNullableArrayVector<int64_t>(
-           std::vector<OptionalArr>{
-               std::nullopt,
-               std::nullopt,
-               std::nullopt,
-               std::nullopt,
-               Arr{7},
-               Arr{8, 9},
-               Arr{}}),
-       makeNullableMapVector<std::string, int64_t>(
-           std::vector<OptionalMap>{
-               std::nullopt,
-               MapEntries{{"a", 1}},
-               MapEntries{},
-               MapEntries{{"b", 2}},
-               MapEntries{{"c", 3}},
-               MapEntries{{"d", 4}, {"e", 5}},
-               MapEntries{}}),
+       makeNullableArrayVector<int64_t>(std::vector<OptionalArr>{
+           std::nullopt,
+           std::nullopt,
+           std::nullopt,
+           std::nullopt,
+           Arr{7},
+           Arr{8, 9},
+           Arr{}}),
+       makeNullableMapVector<std::string, int64_t>(std::vector<OptionalMap>{
+           std::nullopt,
+           MapEntries{{"a", 1}},
+           MapEntries{},
+           MapEntries{{"b", 2}},
+           MapEntries{{"c", 3}},
+           MapEntries{{"d", 4}, {"e", 5}},
+           MapEntries{}}),
        makeRowVector(
            {"a", "b"},
            {makeFlatVector<int64_t>({10, 20, 30, 40, 50, 60, 70}),
-            makeFlatVector<std::string>({"p", "q", "r", "s", "u", "v", "w"})})});
+            makeFlatVector<std::string>(
+                {"p", "q", "r", "s", "u", "v", "w"})})});
 
   auto reader = createLocalReader(path);
   ASSERT_EQ(reader->numberOfRows(), 7);
@@ -514,12 +508,12 @@ TEST_F(OrcWriterTest, multipleBatchesReuseArrowSchema) {
 }
 
 TEST_F(OrcWriterTest, emptyFileWithNestedSchema) {
-  const auto schema = ROW(
-      {"id", "info", "arr", "mp"},
-      {BIGINT(),
-       ROW({"code"}, {BIGINT()}),
-       ARRAY(VARCHAR()),
-       MAP(VARCHAR(), BIGINT())});
+  const auto schema =
+      ROW({"id", "info", "arr", "mp"},
+          {BIGINT(),
+           ROW({"code"}, {BIGINT()}),
+           ARRAY(VARCHAR()),
+           MAP(VARCHAR(), BIGINT())});
   for (bool writeEmptyBatch : {false, true}) {
     const auto path = tempPath_->path +
         (writeEmptyBatch ? "/empty-nested-batch.orc"
