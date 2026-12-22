@@ -16,6 +16,11 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+
+#include "bolt/common/caching/ScanTracker.h"
+#include "bolt/common/io/IoStatistics.h"
+#include "bolt/dwio/common/DirectBufferedInput.h"
 #include "bolt/dwio/dwrf/common/Common.h"
 #include "bolt/dwio/dwrf/reader/DwrfReader.h"
 #include "bolt/dwio/dwrf/test/OrcTest.h"
@@ -28,6 +33,95 @@ using namespace bytedance::bolt::dwrf;
 using namespace bytedance::bolt::test;
 
 namespace {
+class CountingReadFile final : public ReadFile {
+ public:
+  explicit CountingReadFile(std::string path) : file_(path) {}
+
+  std::string_view pread(
+      uint64_t offset,
+      uint64_t length,
+      void* FOLLY_NONNULL buf) const override {
+    ++ioCount_;
+    return file_.pread(offset, length, buf);
+  }
+
+  uint64_t preadv(
+      uint64_t offset,
+      const std::vector<folly::Range<char*>>& buffers) const override {
+    ++ioCount_;
+    return file_.preadv(offset, buffers);
+  }
+
+  bool shouldCoalesce() const override {
+    return false;
+  }
+
+  uint64_t size() const override {
+    return file_.size();
+  }
+
+  uint64_t memoryUsage() const override {
+    return file_.memoryUsage();
+  }
+
+  std::string getName() const override {
+    return file_.getName();
+  }
+
+  uint64_t getNaturalReadSize() const override {
+    return file_.getNaturalReadSize();
+  }
+
+  uint64_t ioCount() const {
+    return ioCount_.load();
+  }
+
+ private:
+  LocalReadFile file_;
+  mutable std::atomic<uint64_t> ioCount_{0};
+};
+
+std::unique_ptr<DwrfReader> createDirectOrcReader(
+    const std::shared_ptr<CountingReadFile>& readFile,
+    memory::MemoryPool* pool,
+    uint64_t filePreloadThreshold) {
+  dwio::common::ReaderOptions readerOpts{pool};
+  readerOpts.setFileFormat(dwio::common::FileFormat::ORC);
+  readerOpts.setFilePreloadThreshold(filePreloadThreshold);
+  auto ioStats = std::make_shared<io::IoStatistics>();
+  auto tracker = std::make_shared<cache::ScanTracker>(
+      "", nullptr, readerOpts.loadQuantum());
+  auto input = std::make_unique<dwio::common::DirectBufferedInput>(
+      readFile,
+      dwio::common::MetricsLog::voidLog(),
+      1,
+      tracker,
+      2,
+      ioStats,
+      nullptr,
+      readerOpts,
+      nullptr);
+  return DwrfReader::create(std::move(input), readerOpts);
+}
+
+void checkStringDictionaryRows(DwrfReader& reader) {
+  RowReaderOptions rowReaderOptions;
+  auto rowReader = reader.createRowReader(rowReaderOptions);
+  VectorPtr batch;
+  size_t rowNumber = 0;
+  while (rowReader->next(500, batch)) {
+    auto rowVector = batch->as<RowVector>();
+    auto strings = rowVector->childAt(0)->as<SimpleVector<StringView>>();
+    for (size_t i = 0; i < rowVector->size(); ++i) {
+      std::stringstream stream;
+      stream << std::setfill('0') << std::setw(6) << rowNumber;
+      EXPECT_EQ("row " + stream.str(), strings->valueAt(i).str());
+      ++rowNumber;
+    }
+  }
+  EXPECT_EQ(rowNumber, 32768);
+}
+
 class OrcReaderTest : public testing::Test, public VectorTestBase {
  protected:
   static void SetUpTestCase() {
@@ -280,4 +374,50 @@ TEST_F(OrcReaderTest, testOrcReadAllType) {
     EXPECT_EQ(structCol->type()->toString(), "ROW<\"\":BIGINT,\"\":DOUBLE>");
     EXPECT_EQ(structCol->toString(0, 2, ",", false), "{1, 2}");
   }
+}
+
+TEST_F(OrcReaderTest, directBufferedInputPreloadsSmallFile) {
+  const std::string orcFile(
+      getExamplesFilePath("TestStringDictionary.testRowIndex.orc"));
+  auto readFile = std::make_shared<CountingReadFile>(orcFile);
+  auto reader = createDirectOrcReader(readFile, pool(), 1UL << 20);
+  EXPECT_EQ(readFile->ioCount(), 1);
+
+  checkStringDictionaryRows(*reader);
+  EXPECT_EQ(readFile->ioCount(), 1);
+}
+
+TEST_F(OrcReaderTest, directBufferedInputDoesNotPreloadWhenThresholdZero) {
+  const std::string orcFile(
+      getExamplesFilePath("TestStringDictionary.testRowIndex.orc"));
+  auto readFile = std::make_shared<CountingReadFile>(orcFile);
+  auto reader = createDirectOrcReader(readFile, pool(), 0);
+  EXPECT_GT(readFile->ioCount(), 1);
+
+  checkStringDictionaryRows(*reader);
+  EXPECT_GT(readFile->ioCount(), 1);
+}
+
+TEST_F(OrcReaderTest, directBufferedInputPreloadsTinyFile) {
+  const std::string orcFile(getExamplesFilePath("orc_all_type.orc"));
+  {
+    LocalReadFile file(orcFile);
+    ASSERT_LE(file.size(), dwio::common::DirectBufferedInput::kTinySize);
+  }
+  auto readFile = std::make_shared<CountingReadFile>(orcFile);
+  auto reader = createDirectOrcReader(readFile, pool(), 1UL << 20);
+  EXPECT_EQ(readFile->ioCount(), 1);
+
+  RowReaderOptions rowReaderOptions;
+  auto rowReader = reader->createRowReader(rowReaderOptions);
+  VectorPtr batch;
+  ASSERT_TRUE(rowReader->next(500, batch));
+  auto rowVector = batch->as<RowVector>();
+  ASSERT_EQ(rowVector->size(), 1);
+  auto integerCol = rowVector->childAt(0)->as<SimpleVector<int32_t>>();
+  auto bigintCol = rowVector->childAt(1)->as<SimpleVector<int64_t>>();
+  EXPECT_EQ(integerCol->valueAt(0), 111);
+  EXPECT_EQ(bigintCol->valueAt(0), 1111);
+  EXPECT_FALSE(rowReader->next(500, batch));
+  EXPECT_EQ(readFile->ioCount(), 1);
 }
