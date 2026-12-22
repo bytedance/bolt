@@ -287,15 +287,12 @@ RowVectorPtr Unnest::generateOutput(
         return base->slice(rawIndices[0], numElements);
       }
 
-      const auto result = BaseVector::wrapInDictionary(
-          unnestChannelEncoding.nulls,
-          unnestChannelEncoding.indices,
+      return wrapInBoundedDictionary(
           numElements,
-          base);
-      // Avoid returning dictionaries with a large alphabet. Downstream
-      // expression evaluation may peel the dictionary and process the whole
-      // base vector, which is much larger than the output batch.
-      return BaseVector::copy(*result);
+          unnestChannelEncoding.indices,
+          unnestChannelEncoding.nulls,
+          base,
+          pool());
     };
 
     if (currentDecoded.base()->typeKind() == TypeKind::ARRAY) {

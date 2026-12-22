@@ -29,6 +29,7 @@
 #include "bolt/type/Type.h"
 #include "bolt/vector/BaseVector.h"
 #include "bolt/vector/ComplexVector.h"
+#include "bolt/vector/DecodedVector.h"
 #include "bolt/vector/FlatVector.h"
 
 using namespace bytedance::bolt;
@@ -211,14 +212,17 @@ TEST_F(GeneratorTest, outerExplodeNullAndEmpty) {
   std::vector<std::optional<std::string>> valuesOut;
   forEachBatch(gen, 1024, [&](const RowVectorPtr& batch) {
     auto* idCol = batch->childAt(0)->as<SimpleVector<int64_t>>();
-    auto* exploded = batch->childAt(1)->as<RowVector>();
-    auto* bCol = exploded->childAt(1)->as<SimpleVector<StringView>>();
+    DecodedVector exploded(*batch->childAt(1));
+    auto* bCol = exploded.base()
+                     ->as<RowVector>()
+                     ->childAt(1)
+                     ->as<SimpleVector<StringView>>();
     for (vector_size_t i = 0; i < batch->size(); ++i) {
       ids.push_back(idCol->valueAt(i));
-      if (exploded->isNullAt(i)) {
+      if (exploded.isNullAt(i)) {
         valuesOut.push_back(std::nullopt);
       } else {
-        valuesOut.push_back(bCol->valueAt(i).str());
+        valuesOut.push_back(bCol->valueAt(exploded.index(i)).str());
       }
     }
   });
@@ -292,4 +296,72 @@ TEST_F(GeneratorTest, explodeDictionaryWrappedArray) {
   EXPECT_EQ(ids, (std::vector<int64_t>{0, 0, 1, 1, 2, 2, 3, 3}));
   EXPECT_EQ(
       explodedValues, (std::vector<int64_t>{40, 41, 30, 31, 20, 21, 10, 11}));
+}
+
+// Every input row references the same nested array. The exploded column must
+// share that array instead of copying it once per output row.
+TEST_F(GeneratorTest, explodeRepeatedNestedArray) {
+  const auto innerType = ARRAY(BIGINT());
+  const auto arrayType = ARRAY(innerType);
+  const auto inputType = ROW({"id", "arr"}, {BIGINT(), arrayType});
+  const vector_size_t numRows = 1'024;
+  const vector_size_t innerSize = 10'000;
+
+  auto innerElements =
+      BaseVector::create<FlatVector<int64_t>>(BIGINT(), innerSize, pool_.get());
+  for (vector_size_t i = 0; i < innerSize; ++i) {
+    innerElements->set(i, i);
+  }
+  auto makeSingleArray = [&](const TypePtr& type, const VectorPtr& elements) {
+    auto offsets = AlignedBuffer::allocate<vector_size_t>(1, pool_.get(), 0);
+    auto lengths = AlignedBuffer::allocate<vector_size_t>(
+        1, pool_.get(), elements->size());
+    return std::make_shared<ArrayVector>(
+        pool_.get(), type, nullptr, 1, offsets, lengths, elements);
+  };
+  auto innerArray = makeSingleArray(innerType, innerElements);
+  auto outerArray = makeSingleArray(arrayType, innerArray);
+  auto arr = BaseVector::wrapInConstant(numRows, 0, outerArray);
+  auto id =
+      BaseVector::create<FlatVector<int64_t>>(BIGINT(), numRows, pool_.get());
+  for (vector_size_t i = 0; i < numRows; ++i) {
+    id->set(i, i);
+  }
+  auto input = std::make_shared<RowVector>(
+      pool_.get(),
+      inputType,
+      nullptr,
+      numRows,
+      std::vector<VectorPtr>{id, arr});
+
+  auto values =
+      std::make_shared<ValuesNode>("values", std::vector<RowVectorPtr>{input});
+  std::vector<FieldAccessTypedExprPtr> replicate{
+      std::make_shared<FieldAccessTypedExpr>(BIGINT(), "id")};
+  auto arrExpr = std::make_shared<FieldAccessTypedExpr>(arrayType, "arr");
+  CallTypedExprPtr call =
+      std::make_shared<CallTypedExpr>(innerType, "explode", arrExpr);
+  std::vector<std::string> names{"exploded"};
+  std::optional<std::string> ordinality = std::nullopt;
+  auto gen = std::make_shared<GeneratorNode>(
+      "generator", replicate, call, names, ordinality, values, false);
+
+  vector_size_t totalRows = 0;
+  forEachBatch(gen, numRows, [&](const RowVectorPtr& batch) {
+    const auto& exploded = batch->childAt(1);
+    ASSERT_EQ(exploded->size(), batch->size());
+    // The nested elements are shared, not materialized per output row.
+    ASSERT_EQ(
+        exploded->wrappedVector()->as<ArrayVector>()->elements()->size(),
+        innerSize);
+
+    DecodedVector decoded(*exploded);
+    auto* base = decoded.base()->as<ArrayVector>();
+    for (vector_size_t i = 0; i < batch->size(); ++i) {
+      ASSERT_FALSE(decoded.isNullAt(i));
+      ASSERT_EQ(base->sizeAt(decoded.index(i)), innerSize);
+    }
+    totalRows += batch->size();
+  });
+  EXPECT_EQ(totalRows, numRows);
 }

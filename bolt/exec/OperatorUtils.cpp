@@ -28,6 +28,8 @@
  * --------------------------------------------------------------------------
  */
 
+#include <algorithm>
+#include <limits>
 #include <unordered_map>
 
 #include "bolt/buffer/Buffer.h"
@@ -272,6 +274,53 @@ VectorPtr wrapChild(
   }
 
   return BaseVector::wrapInDictionary(nulls, mapping, size, child);
+}
+
+VectorPtr wrapInBoundedDictionary(
+    vector_size_t size,
+    const BufferPtr& indices,
+    const BufferPtr& nulls,
+    const VectorPtr& base,
+    memory::MemoryPool* pool) {
+  // Maximum ratio between the referenced range of 'base' and the output size
+  // for which a zero-copy dictionary is returned.
+  constexpr int64_t kMaxRangeToSizeRatio = 2;
+
+  const auto* rawIndices = indices->as<vector_size_t>();
+  const auto* rawNulls = nulls ? nulls->as<uint64_t>() : nullptr;
+  auto minIndex = std::numeric_limits<vector_size_t>::max();
+  vector_size_t maxIndex = -1;
+  for (vector_size_t i = 0; i < size; ++i) {
+    if (rawNulls && bits::isBitNull(rawNulls, i)) {
+      continue;
+    }
+    minIndex = std::min(minIndex, rawIndices[i]);
+    maxIndex = std::max(maxIndex, rawIndices[i]);
+  }
+
+  if (maxIndex >= minIndex) {
+    const auto range = static_cast<int64_t>(maxIndex) - minIndex + 1;
+    if (range <= kMaxRangeToSizeRatio * size) {
+      if (minIndex == 0 && range == base->size()) {
+        return BaseVector::wrapInDictionary(nulls, indices, size, base);
+      }
+      auto rebasedIndices = allocateIndices(size, pool);
+      auto* rawRebasedIndices = rebasedIndices->asMutable<vector_size_t>();
+      for (vector_size_t i = 0; i < size; ++i) {
+        if (!rawNulls || !bits::isBitNull(rawNulls, i)) {
+          rawRebasedIndices[i] = rawIndices[i] - minIndex;
+        }
+      }
+      return BaseVector::wrapInDictionary(
+          nulls, rebasedIndices, size, base->slice(minIndex, range));
+    }
+  }
+
+  // The selected rows are spread over a large range of 'base'. Downstream
+  // expression evaluation may peel the dictionary and process the whole
+  // range, so copy only the selected rows.
+  return BaseVector::copy(
+      *BaseVector::wrapInDictionary(nulls, indices, size, base));
 }
 
 std::vector<VectorPtr> wrapChildren(

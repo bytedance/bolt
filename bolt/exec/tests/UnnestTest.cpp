@@ -477,6 +477,54 @@ TEST_F(UnnestTest, batchSize) {
   }
 }
 
+// Every input row references the same nested array. Unnest must share that
+// array instead of copying it once per output row.
+TEST_F(UnnestTest, repeatedNestedArray) {
+  const vector_size_t numRows = 1'024;
+  const vector_size_t innerSize = 10'000;
+
+  auto innerArray = makeArrayVector<int64_t>(
+      1,
+      [&](auto /*row*/) { return innerSize; },
+      [](auto /*row*/, auto index) { return index; });
+  auto outerArray = makeArrayVector({0}, innerArray);
+  auto data =
+      makeRowVector({BaseVector::wrapInConstant(numRows, 0, outerArray)});
+
+  auto plan = PlanBuilder()
+                  .values({data})
+                  .unnest({}, {"c0"})
+                  .project({"cardinality(c0_e)"})
+                  .planNode();
+
+  auto expected = makeRowVector({makeFlatVector<int64_t>(
+      numRows, [&](auto /*row*/) { return innerSize; })});
+  AssertQueryBuilder(plan)
+      .config(
+          core::QueryConfig::kPreferredOutputBatchRows, std::to_string(numRows))
+      .assertResults({expected});
+
+  // The nested elements are shared, not materialized per output row.
+  CursorParameters params;
+  params.planNode = PlanBuilder().values({data}).unnest({}, {"c0"}).planNode();
+  params.serialExecution = true;
+  params.copyResult = false;
+  params.queryConfigs[core::QueryConfig::kPreferredOutputBatchRows] =
+      std::to_string(numRows);
+  auto cursor = TaskCursor::create(params);
+  cursor->start();
+  cursor->setNoMoreSplits();
+  vector_size_t totalRows = 0;
+  while (cursor->moveNext()) {
+    const auto& unnested = cursor->current()->childAt(0);
+    ASSERT_EQ(
+        unnested->wrappedVector()->as<ArrayVector>()->elements()->size(),
+        innerSize);
+    totalRows += unnested->size();
+  }
+  ASSERT_EQ(totalRows, numRows);
+}
+
 TEST_F(UnnestTest, arrayOfStructBatchSize) {
   const auto structType = ROW({"a", "b"}, {BIGINT(), VARCHAR()});
   const auto arrayType = ARRAY(structType);

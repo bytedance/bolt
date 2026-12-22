@@ -226,12 +226,8 @@ RowVectorPtr GeneratorExplode::getOutput() {
       return base->slice(rawElementIndices[0], numElements);
     }
 
-    const auto result =
-        BaseVector::wrapInDictionary(nulls, elementIndices, numElements, base);
-    // Avoid returning dictionaries with a large alphabet. Downstream
-    // expression evaluation may peel the dictionary and process the whole
-    // base vector, which is much larger than the output batch.
-    return BaseVector::copy(*result);
+    return wrapInBoundedDictionary(
+        numElements, elementIndices, nulls, base, pool());
   };
 
   // Create generate columns.
