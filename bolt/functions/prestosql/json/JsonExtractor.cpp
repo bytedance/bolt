@@ -239,8 +239,7 @@ class JsonExtractor {
         useSonicJson && !hasAsterisk_;
     if (actuallyUseSonic) {
       std::tuple<std::string, sonic_json::SonicError> result{};
-      result = sonic_json::GetByJsonPathOnDemand<
-          SerializeFlags::kSerializeFloatFormatJava>(
+      result = sonic_json::GetByJsonPathOnDemand<kSerializeJavaStyleFlag>(
           json.toString(), this->path_);
       const auto sonic_status = std::get<1>(result);
       // Treat no-match and parse errors as no result. Sonic may return a
