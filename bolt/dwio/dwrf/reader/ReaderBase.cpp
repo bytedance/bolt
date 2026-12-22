@@ -32,6 +32,7 @@
 
 #include <fmt/format.h>
 
+#include "bolt/dwio/common/DirectBufferedInput.h"
 #include "bolt/dwio/common/exception/Exception.h"
 namespace bytedance::bolt::dwrf {
 
@@ -126,7 +127,17 @@ ReaderBase::ReaderBase(
   const auto preloadFile = fileLength_ <= filePreloadThreshold_;
   const uint64_t readSize =
       preloadFile ? fileLength_ : std::min(fileLength_, footerEstimatedSize_);
-  if (input_->supportSyncLoad()) {
+  bool preloadedDirectInput = false;
+  if (preloadFile) {
+    if (auto* directInput =
+            dynamic_cast<dwio::common::DirectBufferedInput*>(input_.get())) {
+      if (!directInput->preloaded()) {
+        directInput->preload();
+      }
+      preloadedDirectInput = true;
+    }
+  }
+  if (!preloadedDirectInput && input_->supportSyncLoad()) {
     input_->enqueue({fileLength_ - readSize, readSize, "footer"});
     input_->load(preloadFile ? LogType::FILE : LogType::FOOTER);
   }
