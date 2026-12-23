@@ -29,6 +29,8 @@
  */
 
 #include "bolt/dwio/parquet/reader/ParquetData.h"
+
+#include <parquet/metadata.h>
 #include "bolt/common/base/BloomFilter.h"
 #include "bolt/dwio/common/BufferedInput.h"
 #include "bolt/dwio/common/ScanSpec.h"
@@ -40,6 +42,11 @@ namespace bytedance::bolt::parquet {
 std::unique_ptr<dwio::common::FormatData> ParquetParams::toFormatData(
     const std::shared_ptr<const dwio::common::TypeWithId>& type,
     const common::ScanSpec& scanSpec) {
+  // Older parquet-cpp writers compressed V2 values despite a false page flag.
+  const auto writerVersion =
+      ::parquet::ApplicationVersion(metaData_.created_by);
+  const bool alwaysCompressed = writerVersion.VersionLt(
+      ::parquet::ApplicationVersion::PARQUET_CPP_10353_FIXED_VERSION());
   return std::make_unique<ParquetData>(
       type,
       metaData_.row_groups,
@@ -51,7 +58,8 @@ std::unique_ptr<dwio::common::FormatData> ParquetParams::toFormatData(
       enableDictionaryFilter_,
       decodeRepDefPageCount_,
       parquetRepDefMemoryLimit_,
-      parquetRepDefStreamingWindowSize_);
+      parquetRepDefStreamingWindowSize_,
+      alwaysCompressed);
 }
 
 void ParquetData::filterRowGroups(
@@ -405,7 +413,8 @@ dwio::common::PositionProvider ParquetData::seekToRowGroup(int64_t index) {
       metadata.codec,
       metadata.total_compressed_size,
       statis_,
-      std::move(repDefStreams_[index]));
+      std::move(repDefStreams_[index]),
+      alwaysCompressed_);
   reader_->setDecodeRepDefPageCount(decodeRepDefPageCount_);
   reader_->setParquetRepDefMemoryLimit(parquetRepDefMemoryLimit_);
   reader_->setParquetRepDefStreamingWindowSize(
