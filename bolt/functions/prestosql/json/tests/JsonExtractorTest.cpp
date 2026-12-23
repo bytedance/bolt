@@ -29,9 +29,11 @@
  */
 
 #include "bolt/functions/prestosql/json/JsonExtractor.h"
-
 #include <folly/Benchmark.h>
 #include <gtest/gtest.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <cstring>
 
 #include "bolt/functions/prestosql/json/SIMDJsonWrapper.h"
 
@@ -735,4 +737,51 @@ BENCHMARK(extractTuple) {
 
 TEST(JsonExtractTupleTest, benchmark) {
   folly::runBenchmarks();
+}
+
+TEST(JsonExtractTupleTest, trailingBackslashReadsPastEnd) {
+  // A string value that ends with a single backslash (no closing quote) is
+  // malformed JSON. When that backslash lands on the last lane of the 32-byte
+  // SIMD block, SkipString sets `prev_escaped` and, after the block loop,
+  // unconditionally does `if (prev_escaped) pos++`, advancing `pos` from `len`
+  // to `len + 1`. The following skip_space_safe tail read `data[pos - 1]` then
+  // reads one byte past the buffer.
+  //
+  // To make that out-of-bounds read deterministic in a non-ASan build, place
+  // the input at the end of a guard page so `data[len]` touches PROT_NONE and
+  // faults instead of silently consuming the next row's bytes.
+  const std::string r0 = R"({"a":"1","bad":")" + std::string(31, 'x') + "\\";
+  ASSERT_EQ(r0.back(), '\\');
+
+  const std::vector<folly::Optional<folly::StringPiece>> paths{
+      folly::StringPiece("a"), folly::StringPiece("missing")};
+
+  const long page_size = sysconf(_SC_PAGESIZE);
+  ASSERT_GT(page_size, static_cast<long>(r0.size()));
+  void* raw = mmap(
+      nullptr,
+      2 * page_size,
+      PROT_READ | PROT_WRITE,
+      MAP_PRIVATE | MAP_ANONYMOUS,
+      -1,
+      0);
+  ASSERT_NE(raw, MAP_FAILED);
+  ASSERT_EQ(
+      mprotect(static_cast<char*>(raw) + page_size, page_size, PROT_NONE), 0);
+
+  char* json_buf = static_cast<char*>(raw) + page_size - r0.size();
+  std::memcpy(json_buf, r0.data(), r0.size());
+  const folly::StringPiece json(json_buf, r0.size());
+
+  // On the buggy code this SIGSEGVs in sonic skip_space_safe (data[pos - 1]
+  // with pos == len + 1). It returns only once the bounds are respected.
+  const auto result =
+      jsonExtractTuple(json, paths, /*legacy=*/false, /*useSonicLibrary=*/true);
+
+  // Strict mode must report nulls for malformed JSON.
+  ASSERT_EQ(result.size(), paths.size());
+  EXPECT_FALSE(result[0].hasValue());
+  EXPECT_FALSE(result[1].hasValue());
+
+  ASSERT_EQ(munmap(raw, 2 * page_size), 0);
 }

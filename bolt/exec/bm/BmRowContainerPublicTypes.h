@@ -81,4 +81,11 @@ struct SegmentRowRange {
   RowNumber count{0};
 };
 
+struct ChunkInfo {
+  SegmentRowRange rows;
+  uint64_t heapUsedBytes{0};
+  /// Combined row-block and heap-block capacity.
+  uint64_t capacityBytes{0};
+};
+
 } // namespace bytedance::bolt::exec::bm

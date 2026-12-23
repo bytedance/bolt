@@ -215,18 +215,23 @@ BufferHandle BufferManager::Pin(const std::shared_ptr<BlockHandle>& block) {
 std::vector<BufferHandle> BufferManager::BatchPin(
     std::span<const std::shared_ptr<BlockHandle>> blocks) {
   accounting_->RecordBatchPin();
-  for (const auto& block : blocks) {
+  // Protect the entire resident part of the batch before decoding any
+  // spilled block. Decoding may reclaim other unpinned blocks.
+  std::vector<BufferHandle> handles(blocks.size());
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    const auto& block = blocks[i];
     BOLT_CHECK_NOT_NULL(block);
     auto& memory = *block->memory_;
-    if (memory.state == BlockMemoryState::kSpilled) {
+    if (memory.state == BlockMemoryState::kInMemory) {
+      handles[i] = Pin(block);
+    } else if (memory.state == BlockMemoryState::kSpilled) {
       SubmitRead(block, config_.readPriority);
     }
   }
-
-  std::vector<BufferHandle> handles;
-  handles.reserve(blocks.size());
-  for (const auto& block : blocks) {
-    handles.push_back(Pin(block));
+  for (size_t i = 0; i < blocks.size(); ++i) {
+    if (!handles[i].valid()) {
+      handles[i] = Pin(blocks[i]);
+    }
   }
   return handles;
 }

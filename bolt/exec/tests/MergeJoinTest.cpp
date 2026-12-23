@@ -2099,3 +2099,479 @@ DEBUG_ONLY_TEST_F(MergeJoinTest, failureOnRightSide) {
 
   waitForAllTasksToBeDeleted();
 }
+
+TEST_F(MergeJoinTest, semiJoinFilterConsecutiveBatchBoundary) {
+  auto leftBatches = std::vector<RowVectorPtr>{
+      makeRowVector(
+          {"t0", "t_id", "t_val"},
+          {
+              makeNullableFlatVector<int64_t>({1, 2, 2}),
+              makeFlatVector<int64_t>({10, 20, 21}),
+              makeFlatVector<int64_t>({1, 0, 2}),
+          }),
+      makeRowVector(
+          {"t0", "t_id", "t_val"},
+          {
+              makeNullableFlatVector<int64_t>({2, 3}),
+              makeFlatVector<int64_t>({22, 30}),
+              makeFlatVector<int64_t>({4, 1}),
+          }),
+      makeRowVector(
+          {"t0", "t_id", "t_val"},
+          {
+              makeNullableFlatVector<int64_t>({3, 4, std::nullopt}),
+              makeFlatVector<int64_t>({31, 40, 50}),
+              makeFlatVector<int64_t>({3, 0, 1}),
+          }),
+  };
+
+  auto rightBatches = std::vector<RowVectorPtr>{
+      makeRowVector(
+          {"u0", "u_id", "u_val"},
+          {
+              makeNullableFlatVector<int64_t>({1, 1, 1, 1}),
+              makeFlatVector<int64_t>({100, 101, 102, 103}),
+              makeFlatVector<int64_t>({1, 2, 3, 4}),
+          }),
+      makeRowVector(
+          {"u0", "u_id", "u_val"},
+          {
+              makeNullableFlatVector<int64_t>({2, 2, 2, 2, 2, 2}),
+              makeFlatVector<int64_t>({200, 201, 202, 203, 204, 205}),
+              makeFlatVector<int64_t>({0, 1, 2, 3, 4, 5}),
+          }),
+      makeRowVector(
+          {"u0", "u_id", "u_val"},
+          {
+              makeNullableFlatVector<int64_t>({3}),
+              makeFlatVector<int64_t>({300}),
+              makeFlatVector<int64_t>({1}),
+          }),
+      makeRowVector(
+          {"u0", "u_id", "u_val"},
+          {
+              makeNullableFlatVector<int64_t>({3, 5, std::nullopt}),
+              makeFlatVector<int64_t>({301, 500, 600}),
+              makeFlatVector<int64_t>({4, 0, 1}),
+          }),
+  };
+
+  auto runSemiChecks = [&](const std::vector<RowVectorPtr>& left,
+                           const std::vector<RowVectorPtr>& right,
+                           core::JoinType joinType) {
+    createDuckDbTable("t", left);
+    createDuckDbTable("u", right);
+
+    const std::vector<std::string> outputLayout =
+        joinType == core::JoinType::kLeftSemiFilter
+        ? std::vector<std::string>{"t0", "t_id", "t_val"}
+        : std::vector<std::string>{"u0", "u_id", "u_val"};
+
+    for (const std::string filter :
+         {"",
+          "u_val >= 0",
+          "u_val >= 4",
+          "u_val <= 1",
+          "(t_val + u_val) % 2 = 0",
+          "t_val <= u_val",
+          "t_val > 100"}) {
+      auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+      auto plan =
+          PlanBuilder(planNodeIdGenerator)
+              .values(left)
+              .mergeJoin(
+                  {"t0"},
+                  {"u0"},
+                  PlanBuilder(planNodeIdGenerator).values(right).planNode(),
+                  filter,
+                  outputLayout,
+                  joinType)
+              .planNode();
+
+      const std::string filterClause =
+          filter.empty() ? "" : fmt::format(" AND ({})", filter);
+      const std::string sql = joinType == core::JoinType::kLeftSemiFilter
+          ? fmt::format(
+                "SELECT t0, t_id, t_val FROM t WHERE t_id IN ("
+                "SELECT t.t_id FROM t INNER JOIN u ON t.t0 = u.u0{})",
+                filterClause)
+          : fmt::format(
+                "SELECT u0, u_id, u_val FROM u WHERE u_id IN ("
+                "SELECT u.u_id FROM t INNER JOIN u ON t.t0 = u.u0{})",
+                filterClause);
+
+      for (const vector_size_t batchSize : {1, 2, 3, 4, 5, 7, 16}) {
+        AssertQueryBuilder(plan, duckDbQueryRunner_)
+            .config(
+                core::QueryConfig::kPreferredOutputBatchRows,
+                std::to_string(batchSize))
+            .config(
+                core::QueryConfig::kMaxOutputBatchRows,
+                std::to_string(batchSize))
+            .assertResults(sql);
+      }
+    }
+  };
+
+  runSemiChecks(leftBatches, rightBatches, core::JoinType::kLeftSemiFilter);
+  runSemiChecks(leftBatches, rightBatches, core::JoinType::kRightSemiFilter);
+
+  // Also test kRightSemiFilter where the right side has a single key matching
+  // consecutive full batches of left rows.
+  std::vector<RowVectorPtr> flippedLeft;
+  flippedLeft.reserve(rightBatches.size());
+  for (const auto& batch : rightBatches) {
+    flippedLeft.push_back(makeRowVector(
+        {"t0", "t_id", "t_val"},
+        {batch->childAt(0), batch->childAt(1), batch->childAt(2)}));
+  }
+  std::vector<RowVectorPtr> flippedRight;
+  flippedRight.reserve(leftBatches.size());
+  for (const auto& batch : leftBatches) {
+    flippedRight.push_back(makeRowVector(
+        {"u0", "u_id", "u_val"},
+        {batch->childAt(0), batch->childAt(1), batch->childAt(2)}));
+  }
+  runSemiChecks(flippedLeft, flippedRight, core::JoinType::kRightSemiFilter);
+}
+
+TEST_F(MergeJoinTest, antiJoinFilterCrossBatchPendingRow) {
+  auto leftBatches = std::vector<RowVectorPtr>{
+      makeRowVector(
+          {"t0", "t_id", "t_val"},
+          {
+              makeNullableFlatVector<int64_t>({0, 1, 1}),
+              makeFlatVector<int64_t>({1, 10, 11}),
+              makeFlatVector<int64_t>({0, 0, 5}),
+          }),
+      makeRowVector(
+          {"t0", "t_id", "t_val"},
+          {
+              makeNullableFlatVector<int64_t>({1, 2, 2, 2}),
+              makeFlatVector<int64_t>({12, 20, 21, 22}),
+              makeFlatVector<int64_t>({10, 0, 2, 8}),
+          }),
+      makeRowVector(
+          {"t0", "t_id", "t_val"},
+          {
+              makeNullableFlatVector<int64_t>({3, 4, 4, 5, std::nullopt}),
+              makeFlatVector<int64_t>({30, 40, 41, 50, 60}),
+              makeFlatVector<int64_t>({0, 1, 2, 0, 1}),
+          }),
+  };
+
+  auto rightBatches = std::vector<RowVectorPtr>{
+      makeRowVector(
+          {"u0", "u_id", "u_val"},
+          {
+              makeNullableFlatVector<int64_t>({1, 1}),
+              makeFlatVector<int64_t>({100, 101}),
+              makeFlatVector<int64_t>({1, 2}),
+          }),
+      makeRowVector(
+          {"u0", "u_id", "u_val"},
+          {
+              makeNullableFlatVector<int64_t>({2, 2, 2, 2, 2}),
+              makeFlatVector<int64_t>({200, 201, 202, 203, 204}),
+              makeFlatVector<int64_t>({0, 1, 2, 3, 4}),
+          }),
+      makeRowVector(
+          {"u0", "u_id", "u_val"},
+          {
+              makeNullableFlatVector<int64_t>({4, 4, 4, 6, std::nullopt}),
+              makeFlatVector<int64_t>({400, 401, 402, 600, 700}),
+              makeFlatVector<int64_t>({0, 1, 2, 0, 1}),
+          }),
+  };
+
+  createDuckDbTable("t", leftBatches);
+  createDuckDbTable("u", rightBatches);
+
+  for (const std::string filter :
+       {"",
+        "t_val = u_val",
+        "u_val <= 0",
+        "t_val + u_val > 10",
+        "t_val > 100"}) {
+    auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    auto plan = PlanBuilder(planNodeIdGenerator)
+                    .values(leftBatches)
+                    .mergeJoin(
+                        {"t0"},
+                        {"u0"},
+                        PlanBuilder(planNodeIdGenerator)
+                            .values(rightBatches)
+                            .planNode(),
+                        filter,
+                        {"t0", "t_id", "t_val"},
+                        core::JoinType::kAnti)
+                    .planNode();
+
+    const std::string filterClause =
+        filter.empty() ? "" : fmt::format(" AND ({})", filter);
+    const std::string sql = fmt::format(
+        "SELECT t0, t_id, t_val FROM t WHERE t_id NOT IN ("
+        "SELECT t.t_id FROM t INNER JOIN u ON t.t0 = u.u0{})",
+        filterClause);
+
+    for (const vector_size_t batchSize : {1, 2, 3, 4, 7, 1024}) {
+      AssertQueryBuilder(plan, duckDbQueryRunner_)
+          .config(
+              core::QueryConfig::kPreferredOutputBatchRows,
+              std::to_string(batchSize))
+          .config(
+              core::QueryConfig::kMaxOutputBatchRows, std::to_string(batchSize))
+          .assertResults(sql);
+    }
+  }
+}
+
+TEST_F(MergeJoinTest, fullAndOuterJoinFilterCrossBatchPendingRow) {
+  auto leftBatches = std::vector<RowVectorPtr>{
+      makeRowVector(
+          {"t0", "t_id", "t_val"},
+          {
+              makeNullableFlatVector<int64_t>({1, 3, 3}),
+              makeFlatVector<int64_t>({10, 30, 31}),
+              makeFlatVector<int64_t>({0, 0, 5}),
+          }),
+      makeRowVector(
+          {"t0", "t_id", "t_val"},
+          {
+              makeNullableFlatVector<int64_t>({3, 4, 4}),
+              makeFlatVector<int64_t>({32, 40, 41}),
+              makeFlatVector<int64_t>({10, 1, 2}),
+          }),
+      makeRowVector(
+          {"t0", "t_id", "t_val"},
+          {
+              makeNullableFlatVector<int64_t>({6, 8, std::nullopt}),
+              makeFlatVector<int64_t>({60, 80, 90}),
+              makeFlatVector<int64_t>({1, 0, 1}),
+          }),
+  };
+
+  auto rightBatches = std::vector<RowVectorPtr>{
+      makeRowVector(
+          {"u0", "u_id", "u_val"},
+          {
+              makeNullableFlatVector<int64_t>({2, 3, 3}),
+              makeFlatVector<int64_t>({200, 300, 301}),
+              makeFlatVector<int64_t>({0, 0, 1}),
+          }),
+      makeRowVector(
+          {"u0", "u_id", "u_val"},
+          {
+              makeNullableFlatVector<int64_t>({3, 3, 3, 4, 4}),
+              makeFlatVector<int64_t>({302, 303, 304, 400, 401}),
+              makeFlatVector<int64_t>({2, 3, 4, 1, 2}),
+          }),
+      makeRowVector(
+          {"u0", "u_id", "u_val"},
+          {
+              makeNullableFlatVector<int64_t>({6, 9, std::nullopt}),
+              makeFlatVector<int64_t>({600, 900, 910}),
+              makeFlatVector<int64_t>({1, 0, 1}),
+          }),
+  };
+
+  createDuckDbTable("t", leftBatches);
+  createDuckDbTable("u", rightBatches);
+
+  for (const auto joinType :
+       {core::JoinType::kFull, core::JoinType::kLeft, core::JoinType::kRight}) {
+    for (const std::string filter :
+         {"t_val = u_val", "t_val + u_val > 10", "u_val >= 4", "t_val > 100"}) {
+      auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+      auto plan = PlanBuilder(planNodeIdGenerator)
+                      .values(leftBatches)
+                      .mergeJoin(
+                          {"t0"},
+                          {"u0"},
+                          PlanBuilder(planNodeIdGenerator)
+                              .values(rightBatches)
+                              .planNode(),
+                          filter,
+                          {"t0", "t_id", "t_val", "u0", "u_id", "u_val"},
+                          joinType)
+                      .planNode();
+
+      const std::string sql = fmt::format(
+          "SELECT t0, t_id, t_val, u0, u_id, u_val FROM t {} JOIN u "
+          "ON t.t0 = u.u0 AND ({})",
+          joinType == core::JoinType::kFull
+              ? "FULL OUTER"
+              : (joinType == core::JoinType::kLeft ? "LEFT" : "RIGHT"),
+          filter);
+
+      for (const vector_size_t batchSize : {1, 2, 3, 4, 7, 1024}) {
+        AssertQueryBuilder(plan, duckDbQueryRunner_)
+            .config(
+                core::QueryConfig::kPreferredOutputBatchRows,
+                std::to_string(batchSize))
+            .config(
+                core::QueryConfig::kMaxOutputBatchRows,
+                std::to_string(batchSize))
+            .assertResults(sql);
+      }
+    }
+  }
+}
+
+TEST_F(MergeJoinTest, leadingRightNullBatchesWithFilter) {
+  auto leftBatches = std::vector<RowVectorPtr>{
+      makeRowVector(
+          {"t0", "t_id", "t_val"},
+          {
+              makeNullableFlatVector<int64_t>({0, 1, 2, 3, 5, 6, std::nullopt}),
+              makeFlatVector<int64_t>({1, 10, 20, 30, 50, 60, 70}),
+              makeNullableFlatVector<int64_t>({0, 1, 2, 3, std::nullopt, 6, 7}),
+          }),
+  };
+
+  // Right batches include all-NULL batches and batches starting with multiple
+  // NULL join keys (NULLS FIRST / multi-chunk leading NULLs) both before and
+  // immediately after matched keys so output_ holds unflushed rows when the
+  // next right batch arrives.
+  auto rightFourNullBatches = std::vector<RowVectorPtr>{
+      makeRowVector(
+          {"u0", "u_id", "u_val"},
+          {
+              makeNullableFlatVector<int64_t>(
+                  {std::nullopt, std::nullopt, std::nullopt, std::nullopt}),
+              makeFlatVector<int64_t>({100, 101, 102, 103}),
+              makeNullableFlatVector<int64_t>({1, std::nullopt, 2, 3}),
+          }),
+      makeRowVector(
+          {"u0", "u_id", "u_val"},
+          {
+              makeNullableFlatVector<int64_t>(
+                  {std::nullopt, std::nullopt, std::nullopt, std::nullopt, 1}),
+              makeFlatVector<int64_t>({110, 111, 112, 113, 114}),
+              makeNullableFlatVector<int64_t>({1, 2, std::nullopt, 4, 1}),
+          }),
+      makeRowVector(
+          {"u0", "u_id", "u_val"},
+          {
+              makeNullableFlatVector<int64_t>(
+                  {std::nullopt,
+                   std::nullopt,
+                   std::nullopt,
+                   std::nullopt,
+                   2,
+                   4}),
+              makeFlatVector<int64_t>({120, 121, 122, 123, 200, 400}),
+              makeNullableFlatVector<int64_t>({1, 2, 3, 4, 99, 4}),
+          }),
+      makeRowVector(
+          {"u0", "u_id", "u_val"},
+          {
+              makeNullableFlatVector<int64_t>(
+                  {std::nullopt, std::nullopt, std::nullopt, std::nullopt, 5}),
+              makeFlatVector<int64_t>({130, 131, 132, 133, 500}),
+              makeNullableFlatVector<int64_t>({1, 2, 3, 4, std::nullopt}),
+          }),
+      makeRowVector(
+          {"u0", "u_id", "u_val"},
+          {
+              makeNullableFlatVector<int64_t>(
+                  {std::nullopt, std::nullopt, std::nullopt, std::nullopt}),
+              makeFlatVector<int64_t>({140, 141, 142, 143}),
+              makeNullableFlatVector<int64_t>({1, 2, 3, 4}),
+          }),
+  };
+
+  auto rightTwoNullBatches = std::vector<RowVectorPtr>{
+      makeRowVector(
+          {"u0", "u_id", "u_val"},
+          {
+              makeNullableFlatVector<int64_t>({std::nullopt, std::nullopt, 1}),
+              makeFlatVector<int64_t>({210, 211, 214}),
+              makeNullableFlatVector<int64_t>({1, 2, 1}),
+          }),
+      makeRowVector(
+          {"u0", "u_id", "u_val"},
+          {
+              makeNullableFlatVector<int64_t>(
+                  {std::nullopt, std::nullopt, 2, 4}),
+              makeFlatVector<int64_t>({220, 221, 224, 240}),
+              makeNullableFlatVector<int64_t>({1, 2, 99, 4}),
+          }),
+      makeRowVector(
+          {"u0", "u_id", "u_val"},
+          {
+              makeNullableFlatVector<int64_t>({std::nullopt, std::nullopt, 5}),
+              makeFlatVector<int64_t>({230, 231, 250}),
+              makeNullableFlatVector<int64_t>({1, 2, std::nullopt}),
+          }),
+      makeRowVector(
+          {"u0", "u_id", "u_val"},
+          {
+              makeNullableFlatVector<int64_t>({std::nullopt, std::nullopt}),
+              makeFlatVector<int64_t>({260, 261}),
+              makeNullableFlatVector<int64_t>({1, 2}),
+          }),
+  };
+
+  auto runLeadingNullChecks =
+      [&](const std::vector<RowVectorPtr>& left,
+          const std::vector<RowVectorPtr>& right,
+          core::JoinType joinType,
+          const std::vector<vector_size_t>& batchSizes) {
+        createDuckDbTable("t", left);
+        createDuckDbTable("u", right);
+
+        for (const std::string filter :
+             {"",
+              "t_val = u_val",
+              "t_val IS NULL OR u_val IS NOT NULL",
+              "t_val > 100"}) {
+          auto planNodeIdGenerator =
+              std::make_shared<core::PlanNodeIdGenerator>();
+          auto plan =
+              PlanBuilder(planNodeIdGenerator)
+                  .values(left)
+                  .mergeJoin(
+                      {"t0"},
+                      {"u0"},
+                      PlanBuilder(planNodeIdGenerator).values(right).planNode(),
+                      filter,
+                      {"t0", "t_id", "t_val", "u0", "u_id", "u_val"},
+                      joinType)
+                  .planNode();
+
+          const std::string joinKeyword =
+              joinType == core::JoinType::kFull ? "FULL OUTER" : "RIGHT";
+          const std::string onCondition = filter.empty()
+              ? "t.t0 = u.u0"
+              : fmt::format("t.t0 = u.u0 AND ({})", filter);
+          const std::string sql = fmt::format(
+              "SELECT t0, t_id, t_val, u0, u_id, u_val FROM t {} JOIN u ON {}",
+              joinKeyword,
+              onCondition);
+
+          for (const vector_size_t batchSize : batchSizes) {
+            AssertQueryBuilder(plan, duckDbQueryRunner_)
+                .config(
+                    core::QueryConfig::kPreferredOutputBatchRows,
+                    std::to_string(batchSize))
+                .config(
+                    core::QueryConfig::kMaxOutputBatchRows,
+                    std::to_string(batchSize))
+                .assertResults(sql);
+          }
+        }
+      };
+
+  runLeadingNullChecks(
+      leftBatches,
+      rightFourNullBatches,
+      core::JoinType::kRight,
+      {1, 2, 3, 4, 7});
+  runLeadingNullChecks(
+      leftBatches, rightFourNullBatches, core::JoinType::kFull, {3, 4, 7, 16});
+  runLeadingNullChecks(
+      leftBatches, rightTwoNullBatches, core::JoinType::kRight, {1, 2, 7, 8});
+  runLeadingNullChecks(
+      leftBatches, rightTwoNullBatches, core::JoinType::kFull, {7, 8, 16});
+}

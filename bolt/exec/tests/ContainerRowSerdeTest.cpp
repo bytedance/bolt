@@ -38,12 +38,30 @@
 #include "bolt/common/base/tests/GTestUtils.h"
 #include "bolt/common/memory/HashStringAllocator.h"
 #include "bolt/exec/bm/BmContainerRowSerde.h"
+#include "bolt/vector/DictionaryVector.h"
 #include "bolt/vector/VariantVector.h"
 #include "bolt/vector/fuzzer/VectorFuzzer.h"
 #include "bolt/vector/tests/utils/VectorTestBase.h"
 namespace bytedance::bolt::exec {
 
 namespace {
+
+// Count null queries without counting valueAt's debug-only null assertion.
+class NullQueryCountingDictionary : public DictionaryVector<int64_t> {
+ public:
+  using DictionaryVector<int64_t>::DictionaryVector;
+
+  bool isNullAt(vector_size_t row) const override {
+    ++nullQueries;
+    return DictionaryVector<int64_t>::isNullAt(row);
+  }
+
+  const int64_t valueAt(vector_size_t row) const override {
+    return valueAtFast(row);
+  }
+
+  mutable uint64_t nullQueries{0};
+};
 
 void appendSerializedInt32(std::string& bytes, int32_t value) {
   bytes.append(reinterpret_cast<const char*>(&value), sizeof(value));
@@ -396,6 +414,147 @@ TEST_F(ContainerRowSerdeTest, exactSerializationBatchedFixedWidthArrays) {
       makeIndices({2, 1, 0, 2}),
       makeNullableFlatVector<int64_t>({1, std::nullopt, 3}));
   assertExactSerialization(makeArrayVector({0, 2}, dictionaryElements));
+}
+
+TEST_F(ContainerRowSerdeTest, NullFreeArraySkipsElementNullQueries) {
+  constexpr vector_size_t kCount = 65;
+  auto base =
+      makeFlatVector<int64_t>(2 * kCount, [](auto row) { return row * 17; });
+  auto indices =
+      makeIndices(2 * kCount, [](auto row) { return 2 * kCount - row - 1; });
+  auto elements = std::make_shared<NullQueryCountingDictionary>(
+      pool(), nullptr, 2 * kCount, base, indices);
+  auto arrays = makeArrayVector({0, kCount}, elements);
+  auto reference =
+      makeArrayVector({0, kCount}, wrapInDictionary(indices, base));
+  assertExactSerialization(reference);
+  const auto expected = serializeIntoBytes(reference, 1);
+  std::vector<char> actual(expected.size());
+  elements->nullQueries = 0;
+  bm::BmContainerRowSerde::serializeInto(
+      *arrays, 1, std::span<char>(actual), {.isKey = true});
+  EXPECT_EQ(expected, actual);
+  EXPECT_EQ(0, elements->nullQueries);
+}
+
+TEST_F(ContainerRowSerdeTest, NullFreeMapGatherSkipsValueNullQueries) {
+  constexpr vector_size_t kCount = 65;
+  auto keys =
+      makeFlatVector<int64_t>(kCount, [](auto row) { return kCount - row; });
+  auto base =
+      makeFlatVector<int64_t>(kCount, [](auto row) { return row * 19; });
+  auto indices = makeIndices(kCount, [](auto row) { return kCount - row - 1; });
+  auto values = std::make_shared<NullQueryCountingDictionary>(
+      pool(), nullptr, kCount, base, indices);
+  auto maps = makeMapVector({0}, keys, values);
+  auto reference = makeMapVector({0}, keys, wrapInDictionary(indices, base));
+  assertExactSerialization(reference, true);
+  const auto expected = serializeIntoBytes(reference, 0, true);
+  std::vector<char> actual(expected.size());
+  values->nullQueries = 0;
+  bm::BmContainerRowSerde::serializeInto(
+      *maps, 0, std::span<char>(actual), {.isKey = true});
+  EXPECT_EQ(expected, actual);
+  EXPECT_EQ(0, values->nullQueries);
+}
+
+TEST_F(ContainerRowSerdeTest, ExactNullBitmapBoundariesAndElementEncodings) {
+  for (const vector_size_t count : {0, 1, 63, 64, 65}) {
+    SCOPED_TRACE(count);
+    const auto size = count + 7;
+    std::vector<VectorPtr> elements{
+        makeFlatVector<int64_t>(size, [](auto row) { return row * 23; }),
+        makeFlatVector<int128_t>(
+            size, [](auto row) { return (int128_t{1} << 80) + row; }),
+        makeFlatVector<bool>(size, [](auto row) { return row % 3 == 1; }),
+        makeFlatVector<std::string>(size, [](auto row) {
+          return std::string(20 + row % 5, 'a' + row % 20);
+        })};
+    for (const auto& values : elements) {
+      for (const auto& encoded : std::vector<VectorPtr>{
+               values,
+               wrapInDictionary(
+                   makeIndices(
+                       size, [size](auto row) { return size - row - 1; }),
+                   values),
+               BaseVector::wrapInConstant(size, 0, values)}) {
+        auto arrays = makeArrayVector({0, 7}, encoded);
+        assertExactSerialization(arrays, true);
+        assertExactSerialization(arrays, false);
+      }
+    }
+    auto base = makeFlatVector<int64_t>(size, [](auto row) { return row; });
+    auto dictionary =
+        wrapInDictionary(makeIndices(size, [](auto row) { return row; }), base);
+    if (count != 0) {
+      dictionary->setNull(
+          7, true); // NULL exists only in the dictionary wrapper.
+    }
+    auto keys =
+        makeFlatVector<int64_t>(size, [size](auto row) { return size - row; });
+    assertExactSerialization(makeArrayVector({0, 7}, dictionary));
+    assertExactSerialization(makeMapVector({0, 7}, keys, dictionary), true);
+    assertExactSerialization(makeMapVector({0, 7}, keys, dictionary), false);
+    auto nullable = makeNullableFlatVector<int64_t>({std::nullopt, 42});
+    for (const vector_size_t index : {0, 1}) {
+      auto constant = BaseVector::wrapInConstant(size, index, nullable);
+      assertExactSerialization(makeArrayVector({0, 7}, constant));
+    }
+  }
+  // Non-null elements at this level may contain nulls at the next level.
+  auto nested = makeNullableArrayVector<int64_t>(
+      std::vector<std::vector<std::optional<int64_t>>>{
+          {1, std::nullopt}, {}, {3}});
+  assertExactSerialization(makeArrayVector({0}, nested));
+}
+
+TEST_F(ContainerRowSerdeTest, NullBitmapFastPathsPreserveSpeculativeBounds) {
+  constexpr vector_size_t kCount = 65;
+  auto base =
+      makeFlatVector<int64_t>(kCount, [](auto row) { return row * 29; });
+  auto elements = wrapInDictionary(
+      makeIndices(kCount, [](auto row) { return kCount - row - 1; }), base);
+  auto keys =
+      makeFlatVector<int64_t>(kCount, [](auto row) { return kCount - row; });
+  const std::vector<VectorPtr> inputs{
+      makeArrayVector({0}, elements), makeMapVector({0}, keys, elements)};
+  for (const auto& input : inputs) {
+    for (const bool isKey : {false, true}) {
+      assertExactSerialization(input, isKey);
+      const auto expected = serializeIntoBytes(input, 0, isKey);
+      const auto fullSize = expected.size();
+      const std::vector<size_t> capacities{
+          0, 1, 3, 4, 7, 11, fullSize - 1, fullSize, fullSize + 1};
+      for (const auto capacity : capacities) {
+        SCOPED_TRACE(fmt::format("isKey={} capacity={}", isKey, capacity));
+        constexpr char kGuard = 0x5a;
+        std::vector<char> storage(capacity + 16, kGuard);
+        const auto result = bm::detail::trySerializeInto(
+            *input,
+            0,
+            std::span<char>(storage.data() + 8, capacity),
+            {.isKey = isKey});
+        EXPECT_EQ(fullSize, result.size);
+        EXPECT_EQ(capacity >= fullSize, result.complete);
+        EXPECT_TRUE(
+            std::all_of(storage.begin(), storage.begin() + 8, [](char value) {
+              return value == kGuard;
+            }));
+        EXPECT_TRUE(std::all_of(
+            storage.begin() + 8 + capacity, storage.end(), [](char value) {
+              return value == kGuard;
+            }));
+        if (result.complete) {
+          EXPECT_TRUE(std::equal(
+              expected.begin(), expected.end(), storage.begin() + 8));
+          EXPECT_TRUE(std::all_of(
+              storage.begin() + 8 + fullSize,
+              storage.begin() + 8 + capacity,
+              [](char value) { return value == kGuard; }));
+        }
+      }
+    }
+  }
 }
 
 TEST_F(ContainerRowSerdeTest, BatchSerializedSizesMatchStreamEncoding) {

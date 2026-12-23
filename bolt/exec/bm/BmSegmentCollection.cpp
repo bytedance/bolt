@@ -56,13 +56,48 @@ void checkPartition(PartitionId partition) {
 
 } // namespace
 
+void ChunkRowDirectory::rebuild(
+    const std::vector<std::unique_ptr<ChunkData>>& chunks) {
+  entries_.clear();
+  if (chunks.empty()) {
+    return;
+  }
+  BOLT_CHECK_EQ(chunks.front()->meta.firstRowNumber, 0);
+  entries_.reserve(
+      (static_cast<size_t>(chunks.back()->meta.firstRowNumber) >> 6) + 1);
+  for (const auto& chunk : chunks) {
+    appendChunkStart(chunk->meta);
+  }
+}
+
+void ChunkRowDirectory::appendChunkStart(const DataChunkMeta& chunk) {
+  // Each directory entry covers 64 row numbers: divide by 64 to find the
+  // entry, and take the remainder for the bit position within that entry.
+  // For example, row 67 belongs to entry 1 (rows 64..127), at bit 3.
+  const auto group = static_cast<size_t>(chunk.firstRowNumber >> 6);
+  const auto offset = static_cast<uint32_t>(chunk.firstRowNumber & 63);
+  BOLT_CHECK_LE(
+      chunk.id, static_cast<ChunkId>(std::numeric_limits<ChunkId>::max() - 1));
+  const auto precedingChunk = chunk.id == 0 ? 0 : chunk.id - 1;
+  while (entries_.size() <= group) {
+    entries_.push_back({.chunkStartMask = 0, .baseChunk = precedingChunk});
+  }
+  auto& entry = entries_[group];
+  if (offset == 0) {
+    entry.baseChunk = chunk.id;
+  } else {
+    entry.chunkStartMask |= uint64_t{1} << offset;
+  }
+}
+
 BmSegmentCollection::BmSegmentCollection(
     std::shared_ptr<memory::bm::BufferManager> bufferManager,
     memory::bm::MemoryTag tag,
     const BmRowLayout* layout,
     uint32_t rowBlockSize,
     uint32_t heapBlockSize,
-    std::shared_ptr<memory::MemoryPool> allocationPool)
+    std::shared_ptr<memory::MemoryPool> allocationPool,
+    uint64_t chunkHeapTargetBytes)
     : bufferManager_(std::move(bufferManager)),
       allocationPool_(
           allocationPool != nullptr ? std::move(allocationPool)
@@ -71,6 +106,7 @@ BmSegmentCollection::BmSegmentCollection(
       layout_(layout),
       rowBlockSize_(rowBlockSize),
       heapBlockSize_(heapBlockSize),
+      chunkHeapTargetBytes_(chunkHeapTargetBytes),
       activeSegments_(kMaxPartitions, kNoSegment),
       partitionSegments_(kMaxPartitions) {
   BOLT_CHECK_NOT_NULL(bufferManager_);
@@ -200,30 +236,56 @@ SegmentId BmSegmentCollection::finalizeAndFlush(PartitionId partition) {
   return id;
 }
 
-SegmentId BmSegmentCollection::finalizeAndFlushSegment(SegmentData& segment) {
+SegmentId BmSegmentCollection::finalizeActiveResident(PartitionId partition) {
+  checkPartition(partition);
+  auto active = activeSegments_[partition];
+  BOLT_CHECK_NE(active, kNoSegment);
+  auto& segment = segmentData(active);
+  const auto id = finalizeResidentSegment(segment);
+  partitionSegments_[partition].push_back(id);
+  activeSegments_[partition] = kNoSegment;
+  return id;
+}
+
+SegmentId BmSegmentCollection::finalizeResidentSegment(
+    SegmentData& segment,
+    std::vector<std::shared_ptr<memory::bm::BlockHandle>>* blocks) {
   BOLT_DCHECK(segment.meta.state == SegmentState::kActiveResident);
   segment.meta.state = SegmentState::kFinalizedResident;
+  segment.writeCursor = {};
 
-  std::vector<std::shared_ptr<memory::bm::BlockHandle>> blocks;
-  for (auto& chunkPtr : segment.chunks) {
-    auto& chunk = *chunkPtr;
+  // Queue tail chunks first for FIFO eviction; keep original order when
+  // collecting blocks for an explicit spill.
+  const auto count = segment.chunks.size();
+  for (size_t i = 0; i < count; ++i) {
+    auto& chunk = *segment.chunks[blocks ? i : count - 1 - i];
     if (chunk.consumed) {
       continue;
     }
-    blocks.reserve(blocks.size() + 1 + chunk.heapBlocks.size());
+    if (blocks != nullptr) {
+      blocks->reserve(blocks->size() + 1 + chunk.heapBlocks.size());
+      blocks->push_back(chunk.rowBlock.block);
+    }
     zeroUnusedHeapTail(chunk);
     bufferManager_->SetBlockDescriptor(
         chunk.rowBlock.block,
         layout().makeBlockDescriptor(chunk.meta.rowCount));
     chunk.rowBlock.handle = memory::bm::BufferHandle{};
     chunk.rowBlock.ptr = nullptr;
-    blocks.push_back(chunk.rowBlock.block);
     for (auto& block : chunk.heapBlocks) {
       block.handle = memory::bm::BufferHandle{};
       block.ptr = nullptr;
-      blocks.push_back(block.block);
+      if (blocks != nullptr) {
+        blocks->push_back(block.block);
+      }
     }
   }
+  return segment.meta.id;
+}
+
+SegmentId BmSegmentCollection::finalizeAndFlushSegment(SegmentData& segment) {
+  std::vector<std::shared_ptr<memory::bm::BlockHandle>> blocks;
+  finalizeResidentSegment(segment, &blocks);
   if (!blocks.empty()) {
     bufferManager_->SpillBlocks(
         std::span<const std::shared_ptr<memory::bm::BlockHandle>>(

@@ -36,6 +36,8 @@
 #include "bolt/dwio/dwrf/common/IntEncoder.h"
 #include "bolt/dwio/dwrf/test/OrcTest.h"
 
+#include <array>
+
 #include <gtest/gtest.h>
 using namespace bytedance::bolt::dwio::common;
 using namespace bytedance::bolt;
@@ -242,6 +244,48 @@ TEST_F(DirectTest, vIntUnsignedLong) {
     auto numBytes = mod < 9 ? 1 : mod < 14 ? 2 : mod < 17 ? 3 : mod % 9;
     return folly::Random::rand64(rng) & ((1UL << (7 * numBytes)) - 1);
   });
+}
+
+static void testBulkReadRowsShortVarints(RowSet rows) {
+  // The initial scalar read consumes 0x07. Subsequent lines group the six
+  // bytes consumed per fast iteration for this fixture. Row 3 starts on
+  // the first fast iteration and row 6 starts on the second.
+  const uint8_t encoded[] = {
+      0x07,
+      // clang-format off
+      0xa5, 0x32, 0xc9, 0x95, 0x29, 0x8e,
+      0xb7, 0x24, 0x0b, 0x0c, 0xa1, 0xc3,
+      0x04, 0x11, 0x12, 0x13, 0x14, 0x15,
+      0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+      0x1c,
+      // clang-format on
+  };
+  const uint64_t expected[] = {
+      7,  6437, 674505, 596878, 11, 12, 74145, 17, 18, 19,
+      20, 21,   22,     23,     24, 25, 26,    27, 28,
+  };
+  auto input =
+      std::make_unique<SeekableArrayInputStream>(encoded, sizeof(encoded));
+  auto decoder = createDirectDecoder<false>(
+      std::move(input), /*useVInts=*/true, sizeof(uint64_t));
+  std::vector<uint64_t> result(rows.size());
+  decoder->bulkReadRows(rows, result.data());
+  for (size_t i = 0; i < rows.size(); ++i) {
+    EXPECT_EQ(expected[rows[i]], result[i]) << "row=" << rows[i];
+  }
+}
+
+TEST_F(DirectTest, bulkReadRowsShortVarintsDenseToSparse) {
+  // Skipping row 9 makes the third window sparse. Row 6 carries 14 payload
+  // bits from the preceding dense window into that sparse window.
+  const std::vector<int32_t> rows{
+      0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18};
+  testBulkReadRowsShortVarints(rows);
+}
+
+TEST_F(DirectTest, bulkReadRowsShortVarintsSparse) {
+  const std::vector<int32_t> rows{0, 1, 2, 3, 5, 6, 8, 11, 14, 18};
+  testBulkReadRowsShortVarints(rows);
 }
 
 template <bool isSigned>

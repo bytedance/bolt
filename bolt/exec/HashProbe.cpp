@@ -742,6 +742,9 @@ void HashProbe::addInput(RowVectorPtr input) {
     BOLT_CHECK_NULL(input_);
     return;
   }
+  BOLT_CHECK(!noMatchDetector_.hasLastMissedRow());
+  BOLT_CHECK(!leftSemiFilterJoinTracker_.hasPendingRow());
+  BOLT_CHECK(!leftSemiProjectJoinTracker_.hasPendingRow());
   input_ = std::move(input);
 
   // Reset passingInputRowsInitialized_ as input_ as changed.
@@ -1208,22 +1211,51 @@ RowVectorPtr HashProbe::getOutput() {
   // Left semi and anti joins are always cardinality reducing, e.g. for a
   // given row of input they produce zero or 1 row of output. Therefore, if
   // there is no extra filter we can process each batch of input in one go.
-  auto outputBatchSize = (isLeftSemiOrAntiJoinNoFilter || emptyBuildSide)
-      ? inputSize
-      : outputBatchSize_;
+  const auto maxOutputBatchRows =
+      (isLeftSemiOrAntiJoinNoFilter || emptyBuildSide) ? inputSize
+                                                       : outputBatchSize_;
   auto mapping =
-      initializeRowNumberMapping(outputRowMapping_, outputBatchSize, pool());
-  outputTableRows_.resize(outputBatchSize);
+      initializeRowNumberMapping(outputRowMapping_, maxOutputBatchRows, pool());
+  outputTableRows_.resize(maxOutputBatchRows);
+
+  int32_t numOutputRows = 0;
+  const bool accumulateIsNullFlags =
+      filter_ && isLeftSemiProjectJoin(joinType_) && nullAware_;
+  if (filter_) {
+    initializeRowNumberMapping(
+        accumulatedRowMapping_, maxOutputBatchRows, pool());
+    accumulatedTableRows_.resize(maxOutputBatchRows);
+    if (accumulateIsNullFlags) {
+      leftSemiProjectIsNull_.resize(maxOutputBatchRows);
+      leftSemiProjectIsNull_.clearAll();
+      accumulatedLeftSemiProjectIsNull_.resize(maxOutputBatchRows);
+      accumulatedLeftSemiProjectIsNull_.clearAll();
+    }
+  }
+
+  // Swaps the accumulation buffers into the working buffers so that
+  // fillOutput() can produce the final output batch without copying.
+  auto flushAccumulatedResults = [&]() {
+    std::swap(outputRowMapping_, accumulatedRowMapping_);
+    std::swap(outputTableRows_, accumulatedTableRows_);
+    if (accumulateIsNullFlags) {
+      accumulatedLeftSemiProjectIsNull_.updateBounds();
+      std::swap(leftSemiProjectIsNull_, accumulatedLeftSemiProjectIsNull_);
+    }
+  };
 
   for (;;) {
-    int numOut = 0;
+    int numJoinedRows = 0;
 
     if (emptyBuildSide) {
       // When build side is empty, anti and left joins return all probe side
       // rows, including ones with null join keys.
-      std::iota(mapping.begin(), mapping.end(), 0);
-      std::fill(outputTableRows_.begin(), outputTableRows_.end(), nullptr);
-      numOut = inputSize;
+      std::iota(mapping.begin(), mapping.begin() + inputSize, 0);
+      std::fill(
+          outputTableRows_.begin(),
+          outputTableRows_.begin() + inputSize,
+          nullptr);
+      numJoinedRows = inputSize;
     } else if (isAntiJoin(joinType_) && !filter_) {
       if (nullAware_) {
         // When build side is not empty, anti join without a filter returns
@@ -1232,58 +1264,82 @@ RowVectorPtr HashProbe::getOutput() {
         for (auto i = 0; i < inputSize; ++i) {
           if (nonNullInputRows_.isValid(i) &&
               (!activeRows_.isValid(i) || !lookup_->hits[i])) {
-            mapping[numOut] = i;
-            ++numOut;
+            mapping[numJoinedRows] = i;
+            ++numJoinedRows;
           }
         }
       } else {
         for (auto i = 0; i < inputSize; ++i) {
           if (!nonNullInputRows_.isValid(i) ||
               (!activeRows_.isValid(i) || !lookup_->hits[i])) {
-            mapping[numOut] = i;
-            ++numOut;
+            mapping[numJoinedRows] = i;
+            ++numJoinedRows;
           }
         }
       }
     } else {
-      if (probeRangePartition_ && needLastProbeSideOutput() && includingMiss_) {
-        numOut = table_->listJoinResults(
-            results_,
-            joinIncludesMissesFromLeft(joinType_),
-            mapping,
-            folly::Range(outputTableRows_.data(), outputTableRows_.size()),
-            accumulatedMatchFlag_->childAt(0).get());
-      } else {
-        numOut = table_->listJoinResults(
-            results_,
-            joinIncludesMissesFromLeft(joinType_),
-            mapping,
-            folly::Range(outputTableRows_.data(), outputTableRows_.size()));
+      if (filter_ && !outputRowMapping_->unique()) {
+        mapping = initializeRowNumberMapping(
+            outputRowMapping_, maxOutputBatchRows, pool());
+      }
+      const auto remainingCapacity = maxOutputBatchRows - numOutputRows;
+      BOLT_CHECK_GE(remainingCapacity, 0);
+      if (remainingCapacity > 0) {
+        if (probeRangePartition_ && needLastProbeSideOutput() &&
+            includingMiss_) {
+          numJoinedRows = table_->listJoinResults(
+              results_,
+              joinIncludesMissesFromLeft(joinType_),
+              folly::Range(mapping.data(), remainingCapacity),
+              folly::Range(outputTableRows_.data(), remainingCapacity),
+              accumulatedMatchFlag_->childAt(0).get());
+        } else {
+          numJoinedRows = table_->listJoinResults(
+              results_,
+              joinIncludesMissesFromLeft(joinType_),
+              folly::Range(mapping.data(), remainingCapacity),
+              folly::Range(outputTableRows_.data(), remainingCapacity));
+        }
       }
     }
 
     // We are done processing the input batch if there are no more joined rows
-    // to process and the NoMatchDetector isn't carrying forward a row that
-    // still needs to be written to the output.
-    if (!numOut && !noMatchDetector_.hasLastMissedRow()) {
+    // to process and no tracker is carrying forward a row that still needs to
+    // be written to the output.
+    if (!numJoinedRows && !hasPendingInputRow()) {
       if (probeRangePartition_ && needLastProbeSideOutput() &&
           !includingMiss_ && joinNode_->filter()) {
         mergeAndSpillProbeMatchFlags();
       }
+      if (numOutputRows > 0) {
+        flushAccumulatedResults();
+        fillOutput(numOutputRows);
+        input_ = nullptr;
+        return output_;
+      }
       input_ = nullptr;
       return nullptr;
     }
-    BOLT_CHECK_LE(numOut, outputTableRows_.size());
+    BOLT_CHECK_LE(numJoinedRows, maxOutputBatchRows);
 
-    numOut = evalFilter(numOut);
+    const auto numJoinedRowsAfterFilter =
+        evalFilter(numJoinedRows, numOutputRows, maxOutputBatchRows);
 
-    if (!numOut) {
+    if (numJoinedRowsAfterFilter == 0) {
+      if (emptyBuildSide) {
+        input_ = nullptr;
+        return nullptr;
+      }
       continue;
     }
 
     if (needLastProbe()) {
-      // Mark build-side rows that have a match on the join condition.
-      table_->rows()->setProbedFlag(outputTableRows_.data(), numOut);
+      // Mark build-side rows that have a match on the join condition. With a
+      // filter, passing rows were compacted into accumulatedTableRows_.
+      table_->rows()->setProbedFlag(
+          filter_ ? accumulatedTableRows_.data() + numOutputRows
+                  : outputTableRows_.data(),
+          numJoinedRowsAfterFilter);
     }
 
     // Right semi join only returns the build side output when the probe side
@@ -1295,32 +1351,52 @@ RowVectorPtr HashProbe::getOutput() {
       return nullptr;
     }
 
-    fillOutput(numOut);
-
-    if (isLeftSemiOrAntiJoinNoFilter || emptyBuildSide) {
-      input_ = nullptr;
+    if (!filter_) {
+      fillOutput(numJoinedRowsAfterFilter);
+      if (isLeftSemiOrAntiJoinNoFilter || emptyBuildSide) {
+        input_ = nullptr;
+      }
+      return output_;
     }
-    return output_;
+
+    numOutputRows += numJoinedRowsAfterFilter;
+    const bool inputExhausted =
+        emptyBuildSide || (results_.atEnd() && !hasPendingInputRow());
+
+    if (numOutputRows >= maxOutputBatchRows || inputExhausted) {
+      if (inputExhausted && probeRangePartition_ && needLastProbeSideOutput() &&
+          !includingMiss_ && joinNode_->filter()) {
+        mergeAndSpillProbeMatchFlags();
+      }
+      flushAccumulatedResults();
+      fillOutput(numOutputRows);
+      if (inputExhausted) {
+        input_ = nullptr;
+      }
+      return output_;
+    }
   }
 }
 
 RowVectorPtr HashProbe::fillFilterInput(vector_size_t size) {
   std::vector<VectorPtr> filterColumns(filterInputType_->size());
   for (auto projection : filterInputProjections_) {
-    if (std::any_of(
+    if (nullAware_ ||
+        std::any_of(
             projectedInputColumns_.begin(),
             projectedInputColumns_.end(),
             [&](const auto& p) {
               return p.inputChannel == projection.inputChannel;
             })) {
-      // If the column is projected to the output, ensure it's loaded if it's
-      // lazy in case the filter only loads an incomplete subset of the rows
-      // that will be output.
+      // If the column is projected to the output (or reused for null-aware
+      // cross-join filtering), ensure it's loaded if it's lazy in case the
+      // filter only loads an incomplete subset of rows.
       ensureLoaded(projection.inputChannel);
     } else {
       // If the column isn't projected to the output, the Vector will only be
       // reused if we've broken the input batch into multiple output batches,
-      // i.e. if results_ is not at the end of the iterator.
+      // i.e. if results_ is not at the end of the iterator or a tracker still
+      // has a pending input row.
       ensureLoadedIfNotAtEnd(projection.inputChannel);
     }
   }
@@ -1444,7 +1520,14 @@ void HashProbe::applyFilterOnTableRowsForNullAwareJoin(
   std::vector<HybridRowId> outputRowIds;
   BOLT_CHECK(tableRows, "Should not move rows in hash joins");
   char* data[kBatchSize];
+  bool ensureLoadedFilterInputs = true;
   while (auto numRows = iterator(data, kBatchSize)) {
+    if (ensureLoadedFilterInputs) {
+      for (const auto& projection : filterInputProjections_) {
+        ensureLoaded(projection.inputChannel);
+      }
+      ensureLoadedFilterInputs = false;
+    }
     filterTableInput_->resize(numRows);
     filterTableInputRows_.resizeFill(numRows, true);
     if (hybridData != nullptr) {
@@ -1573,14 +1656,23 @@ SelectivityVector HashProbe::evalFilterForNullAwareJoin(
   return filterPassedRows;
 }
 
-int32_t HashProbe::evalFilter(int32_t numRows) {
+int32_t HashProbe::evalFilter(
+    int32_t numRows,
+    vector_size_t outputOffset,
+    vector_size_t maxOutputBatchRows) {
   if (!filter_) {
     return numRows;
   }
 
   const bool filterPropagateNulls = filter_->expr(0)->propagatesNulls();
+  // Read joined rows written by listJoinResults() into the working buffers.
+  const auto* rawInputProbeRowMapping = outputRowMapping_->as<vector_size_t>();
+  char* const* inputTableRows = outputTableRows_.data();
+  // Compact passing rows directly into the accumulation buffers, avoiding
+  // copies between the working and the accumulation buffers.
   auto* rawOutputProbeRowMapping =
-      outputRowMapping_->asMutable<vector_size_t>();
+      accumulatedRowMapping_->asMutable<vector_size_t>() + outputOffset;
+  auto* outputTableRows = accumulatedTableRows_.data() + outputOffset;
 
   filterInputRows_.resizeFill(numRows);
 
@@ -1591,7 +1683,7 @@ int32_t HashProbe::evalFilter(int32_t numRows) {
   // TODO Apply the same to left joins.
   if (isAntiJoin(joinType_) || isLeftSemiProjectJoin(joinType_)) {
     for (auto i = 0; i < numRows; ++i) {
-      if (outputTableRows_[i] == nullptr) {
+      if (inputTableRows[i] == nullptr) {
         filterInputRows_.setValid(i, false);
       }
     }
@@ -1621,22 +1713,23 @@ int32_t HashProbe::evalFilter(int32_t numRows) {
           auto flags =
               accumulatedMatchFlag_->childAt(0)->as<FlatVector<bool>>();
           if (!flags->valueAtFast(row)) {
-            outputTableRows_[numPassed] = nullptr;
+            outputTableRows[numPassed] = nullptr;
             rawOutputProbeRowMapping[numPassed++] = row;
           }
         };
         for (auto i = 0; i < numRows; ++i) {
           const bool passed = filterPassed(i);
-          noMatchDetector_.advance(
-              rawOutputProbeRowMapping[i], passed, addMiss);
+          noMatchDetector_.advance(rawInputProbeRowMapping[i], passed, addMiss);
           if (passed) {
-            outputTableRows_[numPassed] = outputTableRows_[i];
-            rawOutputProbeRowMapping[numPassed++] = rawOutputProbeRowMapping[i];
+            outputTableRows[numPassed] = inputTableRows[i];
+            rawOutputProbeRowMapping[numPassed++] = rawInputProbeRowMapping[i];
           }
         }
 
         noMatchDetector_.finishIteration(
-            addMiss, results_.atEnd(), outputTableRows_.size() - numPassed);
+            addMiss,
+            results_.atEnd(),
+            static_cast<size_t>(maxOutputBatchRows - outputOffset - numPassed));
       } else {
         auto addMiss = [&](auto row) {
           auto flags =
@@ -1646,49 +1739,52 @@ int32_t HashProbe::evalFilter(int32_t numRows) {
         };
         for (auto i = 0; i < numRows; ++i) {
           const bool passed = filterPassed(i);
-          noMatchDetector_.advance(
-              rawOutputProbeRowMapping[i], passed, addMiss);
+          noMatchDetector_.advance(rawInputProbeRowMapping[i], passed, addMiss);
           if (passed) {
-            outputTableRows_[numPassed] = outputTableRows_[i];
-            rawOutputProbeRowMapping[numPassed++] = rawOutputProbeRowMapping[i];
+            outputTableRows[numPassed] = inputTableRows[i];
+            rawOutputProbeRowMapping[numPassed++] = rawInputProbeRowMapping[i];
           }
         }
 
         noMatchDetector_.finishIteration(
-            addMiss, results_.atEnd(), outputTableRows_.size() - numPassed);
+            addMiss,
+            results_.atEnd(),
+            static_cast<size_t>(maxOutputBatchRows - outputOffset - numPassed));
       }
     } else {
       // Identify probe rows which got filtered out and add them back with nulls
       // for build side.
       auto addMiss = [&](auto row) {
-        outputTableRows_[numPassed] = nullptr;
+        outputTableRows[numPassed] = nullptr;
         rawOutputProbeRowMapping[numPassed++] = row;
       };
 
       for (auto i = 0; i < numRows; ++i) {
         const bool passed = filterPassed(i);
-        noMatchDetector_.advance(rawOutputProbeRowMapping[i], passed, addMiss);
+        noMatchDetector_.advance(rawInputProbeRowMapping[i], passed, addMiss);
         if (passed) {
-          outputTableRows_[numPassed] = outputTableRows_[i];
-          rawOutputProbeRowMapping[numPassed++] = rawOutputProbeRowMapping[i];
+          outputTableRows[numPassed] = inputTableRows[i];
+          rawOutputProbeRowMapping[numPassed++] = rawInputProbeRowMapping[i];
         }
       }
 
       noMatchDetector_.finishIteration(
-          addMiss, results_.atEnd(), outputTableRows_.size() - numPassed);
+          addMiss,
+          results_.atEnd(),
+          static_cast<size_t>(maxOutputBatchRows - outputOffset - numPassed));
     }
   } else if (isLeftSemiFilterJoin(joinType_)) {
     auto addLastMatch = [&](auto row) {
-      outputTableRows_[numPassed] = nullptr;
+      outputTableRows[numPassed] = nullptr;
       rawOutputProbeRowMapping[numPassed++] = row;
     };
     for (auto i = 0; i < numRows; ++i) {
       if (filterPassed(i)) {
         leftSemiFilterJoinTracker_.advance(
-            rawOutputProbeRowMapping[i], addLastMatch);
+            rawInputProbeRowMapping[i], addLastMatch);
       }
     }
-    if (results_.atEnd()) {
+    if (results_.atEnd() && outputOffset + numPassed < maxOutputBatchRows) {
       leftSemiFilterJoinTracker_.finish(addLastMatch);
     }
   } else if (isLeftSemiProjectJoin(joinType_)) {
@@ -1698,15 +1794,13 @@ int32_t HashProbe::evalFilter(int32_t numRows) {
     static const char* kPassed = "passed";
 
     if (nullAware_) {
-      leftSemiProjectIsNull_.resize(numRows);
-      leftSemiProjectIsNull_.clearAll();
-
       auto addLast = [&](auto row, std::optional<bool> passed) {
         if (passed.has_value()) {
-          outputTableRows_[numPassed] =
+          outputTableRows[numPassed] =
               passed.value() ? const_cast<char*>(kPassed) : nullptr;
         } else {
-          leftSemiProjectIsNull_.setValid(numPassed, true);
+          accumulatedLeftSemiProjectIsNull_.setValid(
+              outputOffset + numPassed, true);
         }
         rawOutputProbeRowMapping[numPassed++] = row;
       };
@@ -1717,61 +1811,63 @@ int32_t HashProbe::evalFilter(int32_t numRows) {
         // filterPassed(i) -> TRUE
         // else passed -> NULL
         // else FALSE
-        auto probeRow = rawOutputProbeRowMapping[i];
+        auto probeRow = rawInputProbeRowMapping[i];
         std::optional<bool> passed = filterPassed(i)
             ? std::optional(true)
             : (passedRows.isValid(probeRow) ? std::nullopt
                                             : std::optional(false));
         leftSemiProjectJoinTracker_.advance(probeRow, passed, addLast);
       }
-      leftSemiProjectIsNull_.updateBounds();
-      if (results_.atEnd()) {
+      if (results_.atEnd() && outputOffset + numPassed < maxOutputBatchRows) {
         leftSemiProjectJoinTracker_.finish(addLast);
       }
     } else {
       auto addLast = [&](auto row, std::optional<bool> passed) {
-        outputTableRows_[numPassed] =
+        outputTableRows[numPassed] =
             passed.value() ? const_cast<char*>(kPassed) : nullptr;
         rawOutputProbeRowMapping[numPassed++] = row;
       };
       for (auto i = 0; i < numRows; ++i) {
         leftSemiProjectJoinTracker_.advance(
-            rawOutputProbeRowMapping[i], filterPassed(i), addLast);
+            rawInputProbeRowMapping[i], filterPassed(i), addLast);
       }
-      if (results_.atEnd()) {
+      if (results_.atEnd() && outputOffset + numPassed < maxOutputBatchRows) {
         leftSemiProjectJoinTracker_.finish(addLast);
       }
     }
   } else if (isAntiJoin(joinType_)) {
     auto addMiss = [&](auto row) {
-      outputTableRows_[numPassed] = nullptr;
+      outputTableRows[numPassed] = nullptr;
       rawOutputProbeRowMapping[numPassed++] = row;
     };
     if (nullAware_) {
       auto passedRows =
           evalFilterForNullAwareJoin(numRows, filterPropagateNulls);
       for (auto i = 0; i < numRows; ++i) {
-        auto probeRow = rawOutputProbeRowMapping[i];
+        auto probeRow = rawInputProbeRowMapping[i];
         bool passed = passedRows.isValid(probeRow);
         noMatchDetector_.advance(probeRow, passed, addMiss);
       }
     } else {
       for (auto i = 0; i < numRows; ++i) {
-        auto probeRow = rawOutputProbeRowMapping[i];
+        auto probeRow = rawInputProbeRowMapping[i];
         noMatchDetector_.advance(probeRow, filterPassed(i), addMiss);
       }
     }
 
     noMatchDetector_.finishIteration(
-        addMiss, results_.atEnd(), outputTableRows_.size() - numPassed);
+        addMiss,
+        results_.atEnd(),
+        static_cast<size_t>(maxOutputBatchRows - outputOffset - numPassed));
   } else {
     for (auto i = 0; i < numRows; ++i) {
       if (filterPassed(i)) {
-        outputTableRows_[numPassed] = outputTableRows_[i];
-        rawOutputProbeRowMapping[numPassed++] = rawOutputProbeRowMapping[i];
+        outputTableRows[numPassed] = inputTableRows[i];
+        rawOutputProbeRowMapping[numPassed++] = rawInputProbeRowMapping[i];
       }
     }
   }
+  BOLT_CHECK_LE(outputOffset + numPassed, maxOutputBatchRows);
   return numPassed;
 }
 
@@ -1779,7 +1875,7 @@ void HashProbe::ensureLoadedIfNotAtEnd(column_index_t channel) {
   auto inputChild = input_->childAt(channel);
   bool forceLoaded = input_->containsLazyNotLoaded() &&
       isLazyNotLoaded(*inputChild) && inputChild->containingLazyAndWrapped();
-  if (!forceLoaded && results_.atEnd()) {
+  if (!forceLoaded && results_.atEnd() && !hasPendingInputRow()) {
     return;
   }
 
@@ -1910,6 +2006,8 @@ void HashProbe::close() {
   matchFlagSpiller_.reset();
   table_.reset();
   outputRowMapping_.reset();
+  accumulatedRowMapping_.reset();
+  accumulatedTableRows_.clear();
   output_.reset();
   nonSpillInputIndicesBuffer_.reset();
   spillInputIndicesBuffers_.clear();

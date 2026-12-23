@@ -33,6 +33,8 @@
 #include "bolt/dwio/common/Statistics.h"
 #include "bolt/dwio/dwrf/common/Common.h"
 #include "bolt/dwio/dwrf/common/wrap/dwrf-proto-wrapper.h"
+#include "bolt/dwio/dwrf/common/wrap/orc-proto-wrapper.h"
+
 namespace bytedance::bolt::dwrf {
 
 /**
@@ -54,5 +56,9 @@ struct StatsContext : public dwio::common::StatsContext {
 std::unique_ptr<dwio::common::ColumnStatistics> buildColumnStatisticsFromProto(
     const proto::ColumnStatistics& stats,
     const StatsContext& statsContext);
+
+std::unique_ptr<dwio::common::ColumnStatistics> buildColumnStatisticsFromProto(
+    const proto::orc::ColumnStatistics& stats,
+    uint32_t writerVersion);
 
 } // namespace bytedance::bolt::dwrf

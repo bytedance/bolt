@@ -36,6 +36,7 @@
 #include "bolt/parse/Expressions.h"
 #include "bolt/parse/ExpressionsParser.h"
 #include "bolt/parse/TypeResolver.h"
+#include "bolt/vector/FunctionVector.h"
 #include "bolt/vector/tests/utils/VectorTestBase.h"
 #include "gtest/gtest.h"
 namespace bytedance::bolt::exec::test {
@@ -114,6 +115,40 @@ class ExprCompilerTest : public testing::Test,
   std::unique_ptr<ExprSet> compile(const core::TypedExprPtr& expr) {
     return std::make_unique<ExprSet>(
         std::vector<core::TypedExprPtr>{expr}, execCtx_.get());
+  }
+
+  static constexpr vector_size_t kLambdaInputSize = 32;
+
+  RowVectorPtr makeLambdaInput() {
+    return makeRowVector(
+        {"a", "b"},
+        {makeFlatVector<StringView>(
+             kLambdaInputSize,
+             [](auto row) -> StringView {
+               return row % 4 == 0 ? " 0 , invalid" : " 1 , invalid";
+             }),
+         makeFlatVector<StringView>(
+             kLambdaInputSize, [](auto row) -> StringView {
+               return row % 8 == 0 ? " 2 " : "";
+             })});
+  }
+
+  std::string conditionalFilteredSize(
+      std::string_view column,
+      std::string_view condition = "length(a) > 0") {
+    return fmt::format(
+        "size(filter(split({}, ','), if({}, "
+        "x -> rlike(trim(x), '^[0-9]+$') AND CAST(trim(x) AS BIGINT) > 0, "
+        "x -> rlike(trim(x), '^[0-9]+$') AND CAST(trim(x) AS BIGINT) > 1)), true)",
+        column,
+        condition);
+  }
+
+  std::vector<VectorPtr> evaluate(ExprSet& exprSet, const RowVectorPtr& input) {
+    EvalCtx context(execCtx_.get(), &exprSet, input.get());
+    std::vector<VectorPtr> results;
+    exprSet.eval(SelectivityVector(input->size()), context, results);
+    return results;
   }
 
   std::shared_ptr<core::QueryCtx> queryCtx_{bolt::core::QueryCtx::create()};
@@ -383,6 +418,161 @@ TEST_F(ExprCompilerTest, lambdaExpr) {
   ASSERT_EQ(exprSet->size(), 1);
   distinctFields = exprSet->expr(0)->distinctFields();
   ASSERT_EQ(distinctFields.size(), 2);
+}
+
+TEST_F(ExprCompilerTest, identicalLambdasAtDifferentFilterCallSites) {
+  // The first filter leaves every fourth row for the second filter, which
+  // sees shorter arrays and must reject the rows with an empty string.
+  auto input = makeLambdaInput();
+  const std::string lambda =
+      "x -> rlike(trim(x), '^[0-9]+$') AND CAST(trim(x) AS BIGINT) > 0";
+  // SPLIT produces temporary element vectors. The two references to TRIM
+  // exercise the shared subexpression cache inside each lambda.
+  const auto filteredSize = [&](const char* column) {
+    return fmt::format(
+        "size(filter(split({}, ','), {}), true)", column, lambda);
+  };
+  auto exprSet = compile(makeTypedExpr(
+      filteredSize("a") + " = 0 AND " + filteredSize("b") + " > 0",
+      asRowType(input->type())));
+  auto results = evaluate(*exprSet, input);
+  bolt::test::assertEqualVectors(
+      makeFlatVector<bool>(
+          kLambdaInputSize, [](auto row) { return row % 8 == 0; }),
+      results.at(0));
+}
+
+TEST_F(
+    ExprCompilerTest,
+    identicalConditionalLambdasAtDifferentFilterCallSites) {
+  auto input = makeLambdaInput();
+  auto exprSet = compile(makeTypedExpr(
+      conditionalFilteredSize("a") + " = 0 AND " +
+          conditionalFilteredSize("b") + " > 0",
+      asRowType(input->type())));
+  // The second filter receives a subset of the rows that ran the first one.
+  auto results = evaluate(*exprSet, input);
+  bolt::test::assertEqualVectors(
+      makeFlatVector<bool>(
+          kLambdaInputSize, [](auto row) { return row % 8 == 0; }),
+      results.at(0));
+}
+
+TEST_F(ExprCompilerTest, conditionalLambdasWithBothBranches) {
+  auto input = makeRowVector(
+      {"a", "b", "use_positive"},
+      {makeFlatVector<StringView>(
+           kLambdaInputSize,
+           [](auto row) -> StringView {
+             return row % 4 == 0 ? " 0 , invalid" : " 1 , invalid";
+           }),
+       makeFlatVector<StringView>(
+           kLambdaInputSize,
+           [](auto row) -> StringView {
+             if (row % 4 != 0) {
+               return "";
+             }
+             return row % 16 == 8 ? " 2 " : " 1 ";
+           }),
+       makeFlatVector<bool>(
+           kLambdaInputSize, [](auto row) { return row % 16 < 8; })});
+  auto exprSet = compile(makeTypedExpr(
+      conditionalFilteredSize("a", "use_positive") + " = 0 AND " +
+          conditionalFilteredSize("b", "use_positive") + " > 0",
+      asRowType(input->type())));
+  auto results = evaluate(*exprSet, input);
+  // Both branches run in the same batch. The value 1 passes only when
+  // use_positive is true, while the value 2 passes the other branch.
+  bolt::test::assertEqualVectors(
+      makeFlatVector<bool>(
+          kLambdaInputSize,
+          [](auto row) {
+            return row % 16 == 0 || row % 16 == 4 || row % 16 == 8;
+          }),
+      results.at(0));
+}
+
+TEST_F(ExprCompilerTest, identicalConditionalLambdasOnDisjointRows) {
+  auto input = makeLambdaInput();
+  auto rowType = asRowType(input->type());
+  // Both projections use the same inner IF, but evaluate it on disjoint
+  // row sets. Each projection must produce its own valid filter results.
+  ExprSet exprSet(
+      {makeTypedExpr(
+           "if(length(b) > 0, " + conditionalFilteredSize("b") +
+               ", CAST(0 AS INTEGER))",
+           rowType),
+       makeTypedExpr(
+           "if(length(b) = 0, " + conditionalFilteredSize("a") +
+               ", CAST(0 AS INTEGER))",
+           rowType)},
+      execCtx_.get());
+  std::vector<VectorPtr> results;
+  ASSERT_NO_THROW(results = evaluate(exprSet, input));
+  bolt::test::assertEqualVectors(
+      makeFlatVector<int32_t>(
+          kLambdaInputSize, [](auto row) { return row % 8 == 0 ? 1 : 0; }),
+      results.at(0));
+  bolt::test::assertEqualVectors(
+      makeFlatVector<int32_t>(
+          kLambdaInputSize, [](auto row) { return row % 4 != 0 ? 1 : 0; }),
+      results.at(1));
+}
+
+TEST_F(ExprCompilerTest, lambdaSharedSubexpressionsAcrossReduceIterations) {
+  auto input = makeLambdaInput();
+  auto exprSet = compile(makeTypedExpr(
+      "reduce(split(concat(a, ',1,2'), ','), CAST(0 AS BIGINT), "
+      "(s, x) -> s + cardinality(filter(split(concat(x, ',0,no'), ','), "
+      "y -> rlike(trim(y), '^[0-9]+$') AND CAST(trim(y) AS BIGINT) > 0)), "
+      "s -> s)",
+      asRowType(input->type())));
+  // Each iteration creates new SPLIT elements for the same inner lambda.
+  // Both appended positive tokens must count on every row.
+  auto results = evaluate(*exprSet, input);
+  bolt::test::assertEqualVectors(
+      makeFlatVector<int64_t>(
+          kLambdaInputSize, [](auto row) { return row % 4 == 0 ? 2 : 3; }),
+      results.at(0));
+}
+
+TEST_F(ExprCompilerTest, lambdaSharedSubexpressionsWithReusedInput) {
+  for (const bool noThrow : {false, true}) {
+    SCOPED_TRACE(noThrow ? "applyNoThrow" : "apply");
+    auto signature = ROW({"x"}, {BIGINT()});
+    auto exprSet = compile(std::make_shared<core::LambdaTypedExpr>(
+        signature, makeTypedExpr("(x + 1) * (x + 1)", signature)));
+    auto input = makeRowVector({makeFlatVector<int64_t>({0, 0})});
+    const SelectivityVector rows(input->size());
+    EvalCtx context(execCtx_.get(), exprSet.get(), input.get());
+    std::vector<VectorPtr> functions;
+    exprSet->eval(rows, context, functions);
+    auto iterator = functions.at(0)->as<FunctionVector>()->iterator(&rows);
+    const auto entry = iterator.next();
+    ASSERT_TRUE(entry);
+
+    auto values = makeFlatVector<int64_t>({1, 2});
+    const std::vector<VectorPtr> args{values};
+    const auto invoke = [&]() {
+      VectorPtr result;
+      if (noThrow) {
+        ErrorVectorPtr errors;
+        entry.callable->applyNoThrow(
+            rows, nullptr, nullptr, &context, args, errors, &result);
+        EXPECT_FALSE(errors);
+      } else {
+        entry.callable->apply(
+            rows, nullptr, nullptr, &context, args, nullptr, &result);
+      }
+      return result;
+    };
+
+    bolt::test::assertEqualVectors(makeFlatVector<int64_t>({4, 9}), invoke());
+    // Keep the input vector address and row selection fixed while changing
+    // the value, so a stale cache entry is found unless it was reset.
+    values->set(0, 3);
+    bolt::test::assertEqualVectors(makeFlatVector<int64_t>({16, 9}), invoke());
+  }
 }
 
 } // namespace bytedance::bolt::exec::test

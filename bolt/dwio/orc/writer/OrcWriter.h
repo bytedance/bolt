@@ -128,6 +128,7 @@ struct BoltOrcWriteOption {
   bool enableFlushBasedOnBlockSize = false;
   int64_t parquet_block_size = -1;
   std::vector<int32_t> expectedRowsInEachBlock;
+  // ORC stripe size in bytes.
   int64_t dataPageSize = 1'024 * 1'024;
   int64_t dictionaryPageSizeLimit = 1'024 * 1'024;
   // Growth ratio passed to ArrowDataBufferSink. The default value is a
@@ -142,6 +143,13 @@ struct BoltOrcWriteOption {
   std::optional<TimestampUnit> orcWriteTimestampUnit;
   std::optional<std::string> orcWriteTimestampTimeZone;
   bool writeInt96AsTimestamp = false;
+
+  // Match Arrow's defaults when no ORC table properties are supplied.
+  int64_t compressionBlockSize = 64 * 1024;
+  double dictionaryKeySizeThreshold = 0;
+  int64_t rowIndexStride = 10'000;
+  std::vector<int64_t> bloomFilterColumns;
+  double bloomFilterFpp = 0.05;
 };
 
 // Writes Bolt vectors into  a DataSink using OCRFileWriter.
@@ -193,6 +201,10 @@ class ArrowOrcWriter : public dwio::common::Writer {
  private:
   // Sets the memory reclaimers for all the memory pools used by this writer.
   void setMemoryReclaimers();
+
+  void openWriter();
+
+  void initializeArrowSchema();
 
   void writeRecordBatch(std::shared_ptr<::arrow::RecordBatch>& recordBatch);
 

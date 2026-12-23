@@ -20,7 +20,7 @@ RESULT_ARTIFACT_PREFIX = "bolt-ci-result-v2"
 SOURCE_ARTIFACT_PREFIX = "bolt-ci-source-v1"
 GATE_CHECK_NAME = "merge-queue-gate"
 GATE_WORKFLOW_PATH = ".github/workflows/merge-queue-gate.yml"
-REQUIRED_WORKFLOWS = ("build-test.yml", "pre-commit-checks.yml")
+REQUIRED_WORKFLOWS = ("build-test.yml", "build-test-arm.yml", "pre-commit-checks.yml")
 CLA_CONTEXT = "license/cla"
 REUSABLE_EVENTS = {"pull_request", "merge_group"}
 ACTIVE_RUN_STATUSES = (
@@ -175,6 +175,8 @@ def workflow_key(value):
     filename = workflow_filename(value)
     if filename == "build-test.yml":
         return "build-test"
+    if filename == "build-test-arm.yml":
+        return "build-test-arm"
     if filename == "pre-commit-checks.yml":
         return "pre-commit"
     raise ValueError(f"Unsupported CI workflow: {value!r}")

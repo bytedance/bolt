@@ -34,6 +34,7 @@
 #include "bolt/common/time/Timer.h"
 
 #include <gtest/gtest.h>
+#include <limits>
 using namespace bytedance::bolt;
 
 namespace {
@@ -190,6 +191,62 @@ TEST_F(SimdUtilTest, gather64) {
   auto bits = simd::toBitMask(result == resultMask);
   // Low kBatchSize - 1 lanes are the same.
   EXPECT_EQ((1 << (kBatchSize - 1)) - 1, bits);
+}
+
+TEST_F(SimdUtilTest, gatherByteScale) {
+  auto check = []<typename T, typename Index, int kScale>() {
+    constexpr int kSize = xsimd::batch<T>::size;
+    alignas(64) uint8_t bytes[4096];
+    for (int i = 0; i < sizeof(bytes); ++i) {
+      bytes[i] = (i * 13 + i / 256) % 251;
+    }
+    const auto* base = reinterpret_cast<const T*>(bytes + 2048);
+    Index indices[kSize];
+    bool selected[kSize];
+    for (int i = 0; i < kSize; ++i) {
+      indices[i] = i - kSize / 2;
+      selected[i] = i % 2 == 0;
+    }
+    auto vectorIndices = simd::loadGatherIndices<T>(indices);
+    auto gathered = simd::gather<T, Index, kScale>(base, indices);
+    if constexpr (sizeof(Index) == 4 || XSIMD_WITH_AVX2) {
+      auto gatheredVector = simd::gather<T, Index, kScale>(base, vectorIndices);
+      for (int i = 0; i < kSize; ++i) {
+        EXPECT_EQ(gatheredVector.get(i), gathered.get(i)) << i;
+      }
+    }
+    // Masked-off lanes must preserve src and must not read invalid addresses.
+    for (int i = 0; i < kSize; ++i) {
+      if (!selected[i]) {
+        indices[i] = std::numeric_limits<Index>::max();
+      }
+    }
+    vectorIndices = simd::loadGatherIndices<T>(indices);
+    auto mask = xsimd::batch_bool<T>::load_unaligned(selected);
+    auto source = xsimd::batch<T>::broadcast(-1);
+
+    auto maskedVector =
+        simd::maskGather<T, Index, kScale>(source, mask, base, vectorIndices);
+    if constexpr (sizeof(Index) == 4 || XSIMD_WITH_AVX2 || XSIMD_WITH_SVE) {
+      auto masked =
+          simd::maskGather<T, Index, kScale>(source, mask, base, indices);
+      for (int i = 0; i < kSize; ++i) {
+        EXPECT_EQ(masked.get(i), maskedVector.get(i)) << i;
+      }
+    }
+    for (int i = 0; i < kSize; ++i) {
+      T expected;
+      memcpy(&expected, bytes + 2048 + (i - kSize / 2) * kScale, sizeof(T));
+      EXPECT_EQ(gathered.get(i), expected) << i;
+      EXPECT_EQ(maskedVector.get(i), selected[i] ? expected : T{-1}) << i;
+    }
+  };
+  check.template operator()<int32_t, int32_t, 2>();
+  check.template operator()<int32_t, int32_t, 4>();
+  check.template operator()<int64_t, int32_t, 4>();
+  check.template operator()<int64_t, int32_t, 8>();
+  check.template operator()<int64_t, int64_t, 4>();
+  check.template operator()<int64_t, int64_t, 8>();
 }
 
 TEST_F(SimdUtilTest, gather16) {

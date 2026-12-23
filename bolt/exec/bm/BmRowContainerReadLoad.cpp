@@ -16,7 +16,9 @@
 
 #include "bolt/exec/bm/BmRowContainer.h"
 
+#include "bolt/common/base/BitUtil.h"
 #include "bolt/common/base/Exceptions.h"
+#include "bolt/common/memory/MemoryArbitrator.h"
 #include "bolt/exec/Driver.h"
 #include "bolt/exec/Task.h"
 
@@ -40,6 +42,55 @@ uint64_t unloadedBytesForChunk(const ChunkData& chunk) {
     }
   }
   return bytes;
+}
+
+uint64_t spilledBytesForChunk(
+    const ChunkData& chunk,
+    const memory::bm::BufferManager& bufferManager) {
+  if (chunk.consumed) {
+    return 0;
+  }
+  uint64_t bytes = (!isPinnedLoaded(chunk.rowBlock) &&
+                    bufferManager.IsSpilled(chunk.rowBlock.block))
+      ? chunk.rowBlock.size
+      : 0;
+  for (const auto& block : chunk.heapBlocks) {
+    if (!isPinnedLoaded(block) && bufferManager.IsSpilled(block.block)) {
+      bytes += block.size;
+    }
+  }
+  return bytes;
+}
+
+bool probeAdmissionHeadroom(
+    memory::MemoryPool& allocationPool,
+    uint64_t requestedBytes) {
+  if (requestedBytes == 0) {
+    return true;
+  }
+  // Fast path: when the task root already has enough free capacity (rounded up
+  // to the 8 MiB top-tier reservation quantum), avoid acquiring the
+  // executor-wide ExecutionMemoryPool lock in
+  // maybeScopedDisableMemoryExpansion() and the maybeReserve()/release() round
+  // trip. Unlimited roots (capacity == kMaxMemory) report freeBytes() == 0 and
+  // fall back to the guarded slow path.
+  constexpr uint64_t kProbeGrowthQuantum = 8ULL << 20;
+  if (requestedBytes <=
+          std::numeric_limits<uint64_t>::max() - kProbeGrowthQuantum &&
+      !allocationPool.aborted() &&
+      allocationPool.freeBytes() >=
+          bits::roundUp(requestedBytes, kProbeGrowthQuantum)) {
+    return true;
+  }
+  // Disable new task quota borrowing for this admission probe only.
+  const auto* context = exec::driverThreadContext();
+  const auto* driverCtx = context != nullptr ? context->driverCtx() : nullptr;
+  const auto guard = driverCtx != nullptr
+      ? driverCtx->task->maybeScopedDisableMemoryExpansion()
+      : std::nullopt;
+  const auto reserved = allocationPool.maybeReserve(requestedBytes);
+  allocationPool.release();
+  return reserved;
 }
 
 } // namespace
@@ -71,16 +122,16 @@ bool BmRowContainer::canBulkRead(
   if (bytes > maxBulkReadBytes) {
     return false;
   }
-  // Disable new task quota borrowing for this admission probe only.
-  const auto* context = exec::driverThreadContext();
-  const auto* driverCtx = context != nullptr ? context->driverCtx() : nullptr;
-  const auto guard = driverCtx != nullptr
-      ? driverCtx->task->maybeScopedDisableMemoryExpansion()
-      : std::nullopt;
-  const auto reserved =
-      allocationPool_->maybeReserve(bytes * admissionMultiplier);
-  allocationPool_->release();
-  return reserved;
+  return probeAdmissionHeadroom(*allocationPool_, bytes * admissionMultiplier);
+}
+
+bool BmRowContainer::canKeepActiveSegmentResident(PartitionId partition) const {
+  const auto [liveChunks, totalBytes] =
+      segments_.activeSegmentLiveChunksAndBytes(partition);
+  if (liveChunks <= 1) {
+    return true;
+  }
+  return probeAdmissionHeadroom(*allocationPool_, totalBytes);
 }
 
 void BmRowContainer::ensureSegmentsLoaded(
@@ -89,7 +140,10 @@ void BmRowContainer::ensureSegmentsLoaded(
 
   const auto bytes = unloadedBytes(segments);
   const bool reserved = bytes == 0 || allocationPool_->maybeReserve(bytes);
-  BOLT_CHECK(reserved, "Cannot load {} bytes into BM RowContainer", bytes);
+  if (!reserved) {
+    BOLT_MEM_POOL_CAP_EXCEEDED(
+        fmt::format("Cannot load {} bytes into BM RowContainer", bytes));
+  }
 
   try {
     blockLoader_.loadSegments(segments);
@@ -105,11 +159,14 @@ void BmRowContainer::ensureChunksLoaded(
   uint64_t bytes = 0;
   for (auto* chunk : chunks) {
     BOLT_CHECK_NOT_NULL(chunk);
-    bytes += unloadedBytesForChunk(*chunk);
+    bytes += spilledBytesForChunk(*chunk, *bufferManager_);
   }
 
   const bool reserved = bytes == 0 || allocationPool_->maybeReserve(bytes);
-  BOLT_CHECK(reserved, "Cannot load {} bytes into BM RowContainer", bytes);
+  if (!reserved) {
+    BOLT_MEM_POOL_CAP_EXCEEDED(
+        fmt::format("Cannot load {} bytes into BM RowContainer", bytes));
+  }
 
   try {
     blockLoader_.loadChunks(chunks);

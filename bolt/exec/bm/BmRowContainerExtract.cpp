@@ -27,9 +27,38 @@ namespace bytedance::bolt::exec::bm {
 namespace {
 
 template <TypeKind Kind, typename T>
+FOLLY_ALWAYS_INLINE FlatVector<T>* asFlatVectorChecked(
+    const VectorPtr& result) {
+  BOLT_CHECK_NOT_NULL(result);
+  BOLT_CHECK(
+      result->isFlatEncoding() && result->typeKind() == Kind,
+      "Expected FlatVector<{}>, got encoding {} type {}",
+      mapTypeKindToName(Kind),
+      result->encoding(),
+      result->type()->toString());
+  return result->asUnchecked<FlatVector<T>>();
+}
+
+template <typename T>
+FOLLY_ALWAYS_INLINE auto mutableFlatValuesPtr(
+    FlatVector<T>* flatResult,
+    vector_size_t resultSize) {
+  if constexpr (std::is_same_v<T, bool>) {
+    return flatResult->template mutableRawValues<uint64_t>();
+  } else {
+    if constexpr (std::is_same_v<T, StringView>) {
+      if (FOLLY_UNLIKELY(flatResult->values() == nullptr)) {
+        return flatResult->mutableValues(resultSize)->template asMutable<T>();
+      }
+    }
+    return flatResult->mutableRawValues();
+  }
+}
+
+template <TypeKind Kind, typename T, typename ValuesPtr>
 FOLLY_ALWAYS_INLINE void writeExtractedValue(
     FlatVector<T>* result,
-    MutableRange<T>& values,
+    ValuesPtr values,
     vector_size_t resultRow,
     const char* row,
     uint32_t offset,
@@ -42,11 +71,24 @@ FOLLY_ALWAYS_INLINE void writeExtractedValue(
     } else {
       result->setStringViewValue(resultRow, value, exactSize);
     }
+  } else if constexpr (std::is_same_v<T, bool>) {
+    bits::setBit(
+        values, resultRow, *reinterpret_cast<const bool*>(row + offset));
   } else if constexpr (Kind == TypeKind::HUGEINT) {
     values[resultRow] = HugeInt::deserialize(row + offset);
   } else {
     values[resultRow] = *reinterpret_cast<const T*>(row + offset);
   }
+}
+
+FOLLY_ALWAYS_INLINE bool isMissingRow(const char* row) {
+  return row == nullptr;
+}
+
+FOLLY_ALWAYS_INLINE bool isMissingRow(
+    const char* const* rows,
+    vector_size_t rowNumber) {
+  return rowNumber < 0 || rows[rowNumber] == nullptr;
 }
 
 void deserializeComplexValue(
@@ -77,10 +119,13 @@ void BmRowContainer::extractColumnResident(
   const auto& columnLayout = layout_.column(column);
   if (columnLayout.variableWidth && !layout_.storePlan(column).stringKind) {
     const auto resultSize = resultOffset + numRows;
-    result->resize(resultSize);
+    if (result->size() != resultSize) {
+      result->resize(resultSize);
+    }
     for (vector_size_t i = 0; i < numRows; ++i) {
       const auto resultRow = resultOffset + i;
-      if (layout_.isNull(rows[i], column)) {
+      if (FOLLY_UNLIKELY(isMissingRow(rows[i])) ||
+          layout_.isNull(rows[i], column)) {
         result->setNull(resultRow, true);
       } else {
         deserializeComplexValue(
@@ -111,11 +156,14 @@ void BmRowContainer::extractColumnResident(
   const auto& columnLayout = layout_.column(column);
   if (columnLayout.variableWidth && !layout_.storePlan(column).stringKind) {
     const auto resultSize = resultOffset + rowNumbers.size();
-    result->resize(resultSize);
+    if (result->size() != resultSize) {
+      result->resize(resultSize);
+    }
     for (vector_size_t i = 0; i < rowNumbers.size(); ++i) {
       const auto resultRow = resultOffset + i;
       const auto rowNumber = rowNumbers[i];
-      if (rowNumber < 0 || layout_.isNull(rows[rowNumber], column)) {
+      if (FOLLY_UNLIKELY(isMissingRow(rows, rowNumber)) ||
+          layout_.isNull(rows[rowNumber], column)) {
         result->setNull(resultRow, true);
       } else {
         deserializeComplexValue(
@@ -171,20 +219,22 @@ void BmRowContainer::extractColumnByRowNumbersTyped(
     return;
   } else {
     using T = typename TypeTraits<Kind>::NativeType;
-    auto* flatResult = result->asFlatVector<T>();
-    BOLT_CHECK_NOT_NULL(flatResult);
+    auto* flatResult = asFlatVectorChecked<Kind, T>(result);
     const auto numRows = static_cast<vector_size_t>(rowNumbers.size());
     const auto resultSize = resultOffset + numRows;
-    result->resize(resultSize);
-    auto values =
-        flatResult->mutableValues(resultSize)->template asMutableRange<T>();
+    if (result->size() != resultSize) {
+      result->resize(resultSize);
+    }
+    auto* values = mutableFlatValuesPtr(flatResult, resultSize);
 
     if (FOLLY_LIKELY(!column.nullable)) {
-      result->clearNulls(resultOffset, resultSize);
+      if (FOLLY_UNLIKELY(result->rawNulls() != nullptr)) {
+        result->clearNulls(resultOffset, resultSize);
+      }
       for (vector_size_t i = 0; i < numRows; ++i) {
         const auto resultRow = resultOffset + i;
         const auto rowNumber = rowNumbers[i];
-        if (FOLLY_UNLIKELY(rowNumber < 0)) {
+        if (FOLLY_UNLIKELY(isMissingRow(rows, rowNumber))) {
           result->setNull(resultRow, true);
           continue;
         }
@@ -202,7 +252,7 @@ void BmRowContainer::extractColumnByRowNumbersTyped(
     if (nulls == nullptr) {
       for (; i < numRows; ++i) {
         const auto rowNumber = rowNumbers[i];
-        if (rowNumber < 0 ||
+        if (isMissingRow(rows, rowNumber) ||
             (rows[rowNumber][column.nullByte] & column.nullMask)) {
           nulls = result->mutableRawNulls();
           break;
@@ -219,7 +269,7 @@ void BmRowContainer::extractColumnByRowNumbersTyped(
     for (; i < numRows; ++i) {
       const auto resultRow = resultOffset + i;
       const auto rowNumber = rowNumbers[i];
-      if (FOLLY_UNLIKELY(rowNumber < 0)) {
+      if (FOLLY_UNLIKELY(isMissingRow(rows, rowNumber))) {
         bits::setNull(nulls, resultRow, true);
         continue;
       }
@@ -252,19 +302,26 @@ void BmRowContainer::extractColumnTyped(
     return;
   } else {
     using T = typename TypeTraits<Kind>::NativeType;
-    auto* flatResult = result->asFlatVector<T>();
-    BOLT_CHECK_NOT_NULL(flatResult);
+    auto* flatResult = asFlatVectorChecked<Kind, T>(result);
     const auto resultSize = resultOffset + numRows;
-    result->resize(resultSize);
-    auto values =
-        flatResult->mutableValues(resultSize)->template asMutableRange<T>();
+    if (result->size() != resultSize) {
+      result->resize(resultSize);
+    }
+    auto* values = mutableFlatValuesPtr(flatResult, resultSize);
 
     if (FOLLY_LIKELY(!column.nullable)) {
-      result->clearNulls(resultOffset, resultSize);
+      if (FOLLY_UNLIKELY(result->rawNulls() != nullptr)) {
+        result->clearNulls(resultOffset, resultSize);
+      }
       for (vector_size_t i = 0; i < numRows; ++i) {
+        const auto* row = rows[i];
         const auto resultRow = resultOffset + i;
+        if (FOLLY_UNLIKELY(isMissingRow(row))) {
+          result->setNull(resultRow, true);
+          continue;
+        }
         writeExtractedValue<Kind>(
-            flatResult, values, resultRow, rows[i], column.offset, exactSize);
+            flatResult, values, resultRow, row, column.offset, exactSize);
       }
       return;
     }
@@ -276,7 +333,7 @@ void BmRowContainer::extractColumnTyped(
     if (nulls == nullptr) {
       for (; i < numRows; ++i) {
         const auto* row = rows[i];
-        if (row[column.nullByte] & column.nullMask) {
+        if (isMissingRow(row) || (row[column.nullByte] & column.nullMask)) {
           nulls = result->mutableRawNulls();
           break;
         }
@@ -292,7 +349,8 @@ void BmRowContainer::extractColumnTyped(
     for (; i < numRows; ++i) {
       const auto* row = rows[i];
       const auto resultRow = resultOffset + i;
-      if (FOLLY_UNLIKELY(row[column.nullByte] & column.nullMask)) {
+      if (FOLLY_UNLIKELY(isMissingRow(row)) ||
+          (row[column.nullByte] & column.nullMask)) {
         bits::setNull(nulls, resultRow, true);
         continue;
       }
