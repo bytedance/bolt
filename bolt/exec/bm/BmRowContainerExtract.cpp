@@ -81,6 +81,16 @@ FOLLY_ALWAYS_INLINE void writeExtractedValue(
   }
 }
 
+FOLLY_ALWAYS_INLINE bool isMissingRow(const char* row) {
+  return row == nullptr;
+}
+
+FOLLY_ALWAYS_INLINE bool isMissingRow(
+    const char* const* rows,
+    vector_size_t rowNumber) {
+  return rowNumber < 0 || rows[rowNumber] == nullptr;
+}
+
 void deserializeComplexValue(
     const char* row,
     const ColumnLayout& column,
@@ -114,7 +124,8 @@ void BmRowContainer::extractColumnResident(
     }
     for (vector_size_t i = 0; i < numRows; ++i) {
       const auto resultRow = resultOffset + i;
-      if (layout_.isNull(rows[i], column)) {
+      if (FOLLY_UNLIKELY(isMissingRow(rows[i])) ||
+          layout_.isNull(rows[i], column)) {
         result->setNull(resultRow, true);
       } else {
         deserializeComplexValue(
@@ -151,7 +162,8 @@ void BmRowContainer::extractColumnResident(
     for (vector_size_t i = 0; i < rowNumbers.size(); ++i) {
       const auto resultRow = resultOffset + i;
       const auto rowNumber = rowNumbers[i];
-      if (rowNumber < 0 || layout_.isNull(rows[rowNumber], column)) {
+      if (FOLLY_UNLIKELY(isMissingRow(rows, rowNumber)) ||
+          layout_.isNull(rows[rowNumber], column)) {
         result->setNull(resultRow, true);
       } else {
         deserializeComplexValue(
@@ -222,7 +234,7 @@ void BmRowContainer::extractColumnByRowNumbersTyped(
       for (vector_size_t i = 0; i < numRows; ++i) {
         const auto resultRow = resultOffset + i;
         const auto rowNumber = rowNumbers[i];
-        if (FOLLY_UNLIKELY(rowNumber < 0)) {
+        if (FOLLY_UNLIKELY(isMissingRow(rows, rowNumber))) {
           result->setNull(resultRow, true);
           continue;
         }
@@ -240,7 +252,7 @@ void BmRowContainer::extractColumnByRowNumbersTyped(
     if (nulls == nullptr) {
       for (; i < numRows; ++i) {
         const auto rowNumber = rowNumbers[i];
-        if (rowNumber < 0 ||
+        if (isMissingRow(rows, rowNumber) ||
             (rows[rowNumber][column.nullByte] & column.nullMask)) {
           nulls = result->mutableRawNulls();
           break;
@@ -257,7 +269,7 @@ void BmRowContainer::extractColumnByRowNumbersTyped(
     for (; i < numRows; ++i) {
       const auto resultRow = resultOffset + i;
       const auto rowNumber = rowNumbers[i];
-      if (FOLLY_UNLIKELY(rowNumber < 0)) {
+      if (FOLLY_UNLIKELY(isMissingRow(rows, rowNumber))) {
         bits::setNull(nulls, resultRow, true);
         continue;
       }
@@ -302,9 +314,14 @@ void BmRowContainer::extractColumnTyped(
         result->clearNulls(resultOffset, resultSize);
       }
       for (vector_size_t i = 0; i < numRows; ++i) {
+        const auto* row = rows[i];
         const auto resultRow = resultOffset + i;
+        if (FOLLY_UNLIKELY(isMissingRow(row))) {
+          result->setNull(resultRow, true);
+          continue;
+        }
         writeExtractedValue<Kind>(
-            flatResult, values, resultRow, rows[i], column.offset, exactSize);
+            flatResult, values, resultRow, row, column.offset, exactSize);
       }
       return;
     }
@@ -316,7 +333,7 @@ void BmRowContainer::extractColumnTyped(
     if (nulls == nullptr) {
       for (; i < numRows; ++i) {
         const auto* row = rows[i];
-        if (row[column.nullByte] & column.nullMask) {
+        if (isMissingRow(row) || (row[column.nullByte] & column.nullMask)) {
           nulls = result->mutableRawNulls();
           break;
         }
@@ -332,7 +349,8 @@ void BmRowContainer::extractColumnTyped(
     for (; i < numRows; ++i) {
       const auto* row = rows[i];
       const auto resultRow = resultOffset + i;
-      if (FOLLY_UNLIKELY(row[column.nullByte] & column.nullMask)) {
+      if (FOLLY_UNLIKELY(isMissingRow(row)) ||
+          (row[column.nullByte] & column.nullMask)) {
         bits::setNull(nulls, resultRow, true);
         continue;
       }

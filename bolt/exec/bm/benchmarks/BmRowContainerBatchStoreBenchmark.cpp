@@ -30,12 +30,6 @@ DEFINE_uint64(
     bolt_benchmark_bm_batch_chunk_heap_target_bytes,
     128ULL << 20,
     "Soft heap target for bounded BM appendBatch benchmark cases.");
-DEFINE_string(
-    bm_row_container_string_store_mode,
-    "copy",
-    "BM appendBatch string store mode for benchmarks: copy or no_copy. "
-    "no_copy is benchmark-only and stores StringViews that reference input "
-    "vectors.");
 
 namespace bytedance::bolt::exec::bm::benchmarks {
 namespace {
@@ -65,18 +59,6 @@ void copyReusableInputStrings(
   }
 }
 
-BmBatchStringStoreMode stringStoreMode() {
-  if (FLAGS_bm_row_container_string_store_mode == "copy") {
-    return BmBatchStringStoreMode::kCopy;
-  }
-  if (FLAGS_bm_row_container_string_store_mode == "no_copy") {
-    return BmBatchStringStoreMode::kReferenceInputStringForBenchmark;
-  }
-  BOLT_FAIL(
-      "Unsupported --bm_row_container_string_store_mode={}",
-      FLAGS_bm_row_container_string_store_mode);
-}
-
 void storeBatchOld(uint32_t iterations, DatasetKind dataset, uint64_t bytes) {
   {
     folly::BenchmarkSuspender suspender;
@@ -103,11 +85,9 @@ void storeBatchBmConfigured(
     uint64_t bytes,
     uint64_t heapTargetBytes,
     const char* caseName) {
-  const auto mode = stringStoreMode();
   {
     folly::BenchmarkSuspender suspender;
-    warmupStoreBatchBm(
-        options(dataset, dataBytes(bytes)), heapTargetBytes, mode);
+    warmupStoreBatchBm(options(dataset, dataBytes(bytes)), heapTargetBytes);
     suspender.dismiss();
   }
   for (uint32_t i = 0; i < iterations; ++i) {
@@ -119,7 +99,7 @@ void storeBatchBmConfigured(
     auto input = makeReusableInputBatches(context.pool.get(), opts);
     suspender.dismiss();
 
-    storeReusableInputBatchesBmBatch(*container, input, opts, nullptr, mode);
+    storeReusableInputBatchesBmBatch(*container, input, opts);
     folly::doNotOptimizeAway(container->numRows());
     suspender.rehire();
   }

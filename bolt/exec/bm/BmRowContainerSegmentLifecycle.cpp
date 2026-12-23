@@ -246,4 +246,19 @@ std::optional<uint64_t> BmRowContainer::estimateChunkRowSize(
       (heapBytes + chunk.meta.rowCount - 1) / chunk.meta.rowCount;
 }
 
+uint64_t BmRowContainer::logicalUsedBytes(
+    folly::Range<const SegmentId*> segments) const {
+  return segments_.logicalUsedBytes(segments);
+}
+
+uint64_t BmRowContainer::activePinnedBlockCapacityBytes(
+    folly::Range<const PartitionId*> partitions) const {
+  return segments_.activePinnedBlockCapacityBytes(partitions);
+}
+
+std::vector<ChunkInfo> BmRowContainer::chunkInfos(
+    folly::Range<const SegmentId*> segments) const {
+  return segments_.chunkInfos(segments);
+}
+
 } // namespace bytedance::bolt::exec::bm

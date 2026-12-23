@@ -16,6 +16,10 @@
 
 #include "bolt/exec/bm/BmSegmentCollection.h"
 
+#include "bolt/common/base/CheckedArithmetic.h"
+
+#include <unordered_set>
+
 namespace bytedance::bolt::exec::bm {
 
 void BmSegmentCollection::releaseChunkBlocks(ChunkData& chunk) {
@@ -114,6 +118,88 @@ BmSegmentCollection::activeSegmentLiveChunksAndBytes(
     totalBytes += chunk.rowBlock.size + chunk.heapAllocatedBytes;
   }
   return {liveChunks, totalBytes};
+}
+
+uint64_t BmSegmentCollection::logicalUsedBytes(
+    folly::Range<const SegmentId*> segments) const {
+  uint64_t bytes = 0;
+  for (const auto segmentId : segments) {
+    const auto& segment = segmentData(segmentId);
+    for (const auto& chunkPtr : segment.chunks) {
+      const auto& chunk = *chunkPtr;
+      if (chunk.consumed) {
+        continue;
+      }
+      bytes = checkedPlus<uint64_t>(
+          bytes, chunk.rowBlock.used, "BM segment row logical used bytes");
+      for (const auto& block : chunk.heapBlocks) {
+        bytes = checkedPlus<uint64_t>(
+            bytes, block.used, "BM segment heap logical used bytes");
+      }
+    }
+  }
+  return bytes;
+}
+
+uint64_t BmSegmentCollection::activePinnedBlockCapacityBytes(
+    folly::Range<const PartitionId*> partitions) const {
+  uint64_t bytes = 0;
+  std::unordered_set<const memory::bm::BlockHandle*> counted;
+  const auto countBlock = [&](const BlockRef& block) {
+    if (!block.handle.valid() || block.block == nullptr ||
+        !counted.insert(block.block.get()).second) {
+      return;
+    }
+    bytes = checkedPlus<uint64_t>(
+        bytes, block.size, "BM active pinned block capacity bytes");
+  };
+  for (const auto partition : partitions) {
+    const auto id = activeSegmentId(partition);
+    if (id == kNoSegment) {
+      continue;
+    }
+    const auto& segment = segmentData(id);
+    for (const auto& chunkPtr : segment.chunks) {
+      const auto& chunk = *chunkPtr;
+      if (chunk.consumed) {
+        continue;
+      }
+      countBlock(chunk.rowBlock);
+      for (const auto& heapBlock : chunk.heapBlocks) {
+        countBlock(heapBlock);
+      }
+    }
+  }
+  return bytes;
+}
+
+std::vector<ChunkInfo> BmSegmentCollection::chunkInfos(
+    folly::Range<const SegmentId*> segments) const {
+  std::vector<ChunkInfo> result;
+  for (const auto segmentId : segments) {
+    const auto& segment = segmentData(segmentId);
+    for (const auto& chunkPtr : segment.chunks) {
+      const auto& chunk = *chunkPtr;
+      if (chunk.consumed) {
+        continue;
+      }
+      uint64_t heapUsedBytes = 0;
+      uint64_t capacityBytes = chunk.rowBlock.size;
+      for (const auto& block : chunk.heapBlocks) {
+        heapUsedBytes = checkedPlus<uint64_t>(
+            heapUsedBytes, block.used, "BM chunk heap used bytes");
+        capacityBytes = checkedPlus<uint64_t>(
+            capacityBytes, block.size, "BM chunk capacity bytes");
+      }
+      result.push_back(ChunkInfo{
+          .rows =
+              SegmentRowRange{
+                  segmentId, chunk.meta.firstRowNumber, chunk.meta.rowCount},
+          .heapUsedBytes = heapUsedBytes,
+          .capacityBytes = capacityBytes});
+    }
+  }
+  return result;
 }
 
 } // namespace bytedance::bolt::exec::bm

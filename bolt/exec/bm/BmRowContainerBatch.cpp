@@ -223,13 +223,30 @@ struct BatchHeapWriter {
   }
 };
 
+// Recursively checks structural type equality including Row field names at
+// every nesting depth. Type::operator== delegates to equivalent() for
+// ArrayType/MapType and RowType's children, which ignores nested Row names.
+bool sameColumnType(const Type& lhs, const Type& rhs) {
+  if (&lhs == &rhs) {
+    return true;
+  }
+  if (lhs != rhs || lhs.size() != rhs.size()) {
+    return false;
+  }
+  for (uint32_t i = 0; i < lhs.size(); ++i) {
+    if (!sameColumnType(*lhs.childAt(i), *rhs.childAt(i))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 } // namespace
 
 void BmRowContainer::appendBatch(
     const RowVectorPtr& input,
     PartitionId partition,
-    std::vector<char*>* rows,
-    BmBatchStringStoreMode stringStoreMode) {
+    std::vector<char*>* rows) {
   BOLT_CHECK_NOT_NULL(input);
   BOLT_CHECK_EQ(input->childrenSize(), types_.size());
   auto* inputRow = input->as<RowVector>();
@@ -240,7 +257,13 @@ void BmRowContainer::appendBatch(
   }
 
   for (auto column = 0; column < inputRow->childrenSize(); ++column) {
-    BOLT_CHECK_EQ(inputRow->childAt(column)->type(), types_[column]);
+    const auto& child = inputRow->childAt(column);
+    BOLT_CHECK(
+        sameColumnType(*child->type(), *types_[column]),
+        "BM append column {} type mismatch: {} vs {}",
+        column,
+        child->type()->toString(),
+        types_[column]->toString());
   }
 
   if (rows != nullptr) {
@@ -257,7 +280,7 @@ void BmRowContainer::appendBatch(
       return;
     }
     if (plan.stringKind) {
-      storeStringColumnBatchRanges(decoded, ranges, plan, stringStoreMode);
+      storeStringColumnBatchRanges(decoded, ranges, plan);
       return;
     }
 
@@ -282,10 +305,7 @@ void BmRowContainer::appendBatch(
   bool hasHeapColumns = false;
   for (auto column = 0; column < inputRow->childrenSize(); ++column) {
     const auto& plan = layout_.storePlan(column);
-    hasHeapColumns |= plan.complexKind ||
-        (plan.stringKind &&
-         stringStoreMode !=
-             BmBatchStringStoreMode::kReferenceInputStringForBenchmark);
+    hasHeapColumns |= plan.complexKind || plan.stringKind;
   }
 
   bool wholeBatch = chunkHeapTargetBytes_ == 0 || !hasHeapColumns;
@@ -504,8 +524,7 @@ void BmRowContainer::storeFixedColumnBatchRangesWithNullsTyped(
 void BmRowContainer::storeStringColumnBatchRanges(
     const DecodedVector& decoded,
     folly::Range<const BatchAppendRange*> ranges,
-    const ColumnStorePlan& column,
-    BmBatchStringStoreMode stringStoreMode) {
+    const ColumnStorePlan& column) {
   BOLT_DCHECK(column.stringKind);
   const auto rowStride = segments_.rowStride();
   const auto nullMask = static_cast<char>(column.nullMask);
@@ -537,10 +556,6 @@ void BmRowContainer::storeStringColumnBatchRanges(
       const auto value = values == nullptr ? decoded.valueAt<StringView>(source)
                                            : values[source];
       if (value.isInline()) {
-        *target = value;
-      } else if (
-          stringStoreMode ==
-          BmBatchStringStoreMode::kReferenceInputStringForBenchmark) {
         *target = value;
       } else {
         auto* stringTarget = writer.reserve(value.size(), row);

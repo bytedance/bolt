@@ -67,12 +67,12 @@ class BmRowContainer {
 
   // Appends all rows from input through a batch-only writer. This path reserves
   // contiguous row ranges and stores columns by range; appendRow() + store()
-  // keeps its separate row-wise path.
+  // keeps its separate row-wise path. String payloads are copied into storage
+  // owned by this container.
   void appendBatch(
       const RowVectorPtr& input,
       PartitionId partition = kDefaultPartition,
-      std::vector<char*>* rows = nullptr,
-      BmBatchStringStoreMode stringStoreMode = BmBatchStringStoreMode::kCopy);
+      std::vector<char*>* rows = nullptr);
 
   FOLLY_ALWAYS_INLINE void store(
       RowWriteContext& context,
@@ -111,6 +111,18 @@ class BmRowContainer {
 
   FOLLY_ALWAYS_INLINE bool isNull(const char* row, int32_t column) const {
     return layout_.isNull(row, column);
+  }
+
+  FOLLY_ALWAYS_INLINE int32_t numColumns() const {
+    return static_cast<int32_t>(types_.size());
+  }
+
+  FOLLY_ALWAYS_INLINE int32_t numKeyColumns() const {
+    return static_cast<int32_t>(numKeyColumns_);
+  }
+
+  FOLLY_ALWAYS_INLINE const BmRowLayout& layout() const {
+    return layout_;
   }
 
   void extractColumnResident(
@@ -209,6 +221,11 @@ class BmRowContainer {
   SegmentId activeSegmentId(PartitionId partition = kDefaultPartition) const;
   RowNumber activeSegmentNextRowNumber(
       PartitionId partition = kDefaultPartition) const;
+  uint64_t activePinnedBlockCapacityBytes(
+      folly::Range<const PartitionId*> partitions) const;
+  uint64_t logicalUsedBytes(folly::Range<const SegmentId*> segments) const;
+  std::vector<ChunkInfo> chunkInfos(
+      folly::Range<const SegmentId*> segments) const;
   uint32_t rowSize() const;
 
   // Returns the estimated stored row width of the chunk containing rowNumber
@@ -296,8 +313,7 @@ class BmRowContainer {
   void storeStringColumnBatchRanges(
       const DecodedVector& decoded,
       folly::Range<const BatchAppendRange*> ranges,
-      const ColumnStorePlan& column,
-      BmBatchStringStoreMode stringStoreMode);
+      const ColumnStorePlan& column);
   void storeComplexColumnBatchRanges(
       const DecodedVector& decoded,
       folly::Range<const BatchAppendRange*> ranges,
@@ -342,6 +358,7 @@ class BmRowContainer {
   }
 
   std::vector<TypePtr> types_;
+  uint32_t numKeyColumns_{0};
   BmRowLayout layout_;
   std::shared_ptr<memory::bm::BufferManager> bufferManager_;
   std::shared_ptr<memory::MemoryPool> allocationPool_;
