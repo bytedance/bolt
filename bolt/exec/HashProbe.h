@@ -142,9 +142,14 @@ class HashProbe : public Operator {
   // for right join and full join.
   RowVectorPtr getBuildSideOutput();
 
-  // Applies 'filter_' to 'outputTableRows_' and updates 'outputRowMapping_'.
+  // Applies 'filter_' to 'numRows' joined rows and compacts the passing rows
+  // directly into the accumulation buffers starting at 'outputOffset'.
+  // 'maxOutputBatchRows' caps deferred semi-join tracker emission.
   // Returns the number of passing rows.
-  vector_size_t evalFilter(vector_size_t numRows);
+  vector_size_t evalFilter(
+      vector_size_t numRows,
+      vector_size_t outputOffset,
+      vector_size_t maxOutputBatchRows);
 
   inline bool filterPassed(vector_size_t row) {
     return filterInputRows_.isValid(row) &&
@@ -407,6 +412,14 @@ class HashProbe : public Operator {
   // Indicates probe-side rows which should produce a NULL in left semi project
   // with filter.
   SelectivityVector leftSemiProjectIsNull_;
+
+  // Accumulation buffers used to combine low-selectivity filter results across
+  // multiple listJoinResults iterations into a single dense output batch.
+  BufferPtr accumulatedRowMapping_;
+  std::vector<char*> accumulatedTableRows_;
+  // Accumulated null flags for the 'match' column of a null-aware left semi
+  // project join.
+  SelectivityVector accumulatedLeftSemiProjectIsNull_;
 
   // Tracks probe side rows which had one or more matches on the build side, but
   // didn't pass the filter.
