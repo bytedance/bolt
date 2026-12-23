@@ -51,6 +51,16 @@ class BmRangeFrameBounds {
       column_index_t framePhysicalColumn,
       const char* frameRow);
 
+  static void updateWindowReadBounds(
+      const BmWindowPartition& partition,
+      bool isStartBound,
+      bool isPreceding,
+      column_index_t frameColumn,
+      vector_size_t startRow,
+      vector_size_t numRows,
+      const vector_size_t* rawPeerBounds,
+      vector_size_t* rawFrameBounds);
+
   template <typename BoundTest>
   static void updateKRangeFrameBounds(
       const BmWindowPartition& partition,

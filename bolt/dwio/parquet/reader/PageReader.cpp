@@ -1559,7 +1559,7 @@ bool PageReader::loadNextStreamingRepDefPage() {
     const auto numValues = isDataPageV1
         ? pageHeader.data_page_header.num_values
         : pageHeader.data_page_header_v2.num_values;
-    BOLT_CHECK_GE(numValues, 0);
+    BOLT_CHECK_GE(numValues, 0, "Invalid Parquet page value count");
     state.levelsRemainingInPage = numValues;
     if (numValues == 0) {
       skipStreamingBytes(pageHeader.compressed_page_size);

@@ -68,6 +68,10 @@ DEFINE_uint32(
     bm_row_container_large_string_length,
     1024,
     "Fixed string length for variable_large BM row container benchmarks.");
+DEFINE_uint32(
+    bolt_benchmark_bm_dictionary_columns,
+    1,
+    "Number of VARCHAR columns in the dictionary batch-write benchmark.");
 DEFINE_uint64(
     bm_row_container_spill_write_buffer_bytes,
     4ULL << 20,
@@ -90,6 +94,11 @@ DEFINE_uint32(
     "Ready marker after input materialization and sleep for this many seconds "
     "before entering the measured path. This lets perf attach after benchmark "
     "setup is complete.");
+DEFINE_string(
+    bolt_benchmark_bm_zstd_strategy,
+    "default",
+    "Zstd compression strategy for BM row container benchmarks: default, "
+    "oneshot, or pooled.");
 
 namespace bytedance::bolt::exec::bm::benchmarks {
 namespace {
@@ -131,6 +140,9 @@ uint64_t logicalRowBytes(const BenchmarkOptions& options) {
     case DatasetKind::kVarcharLarge:
       return estimatedStringBytesPerRow(
           options.dataset, options.stringProfiles);
+    case DatasetKind::kVarcharDictionary:
+      return FLAGS_bolt_benchmark_bm_dictionary_columns *
+          estimatedStringBytesPerRow(options.dataset, options.stringProfiles);
     case DatasetKind::kArray:
       return 8 * sizeof(int64_t);
     case DatasetKind::kMap:
@@ -341,8 +353,18 @@ BenchmarkContext::BenchmarkContext(
   config.spillStoreConfig.compressionConfig.minCompressBytes = 1;
   config.spillStoreConfig.compressionConfig.lz4.strategy =
       memory::bm::compress::Lz4Strategy::kPooledContext;
-  config.spillStoreConfig.compressionConfig.zstd.strategy =
-      memory::bm::compress::ZstdStrategy::kPooledContext;
+  if (FLAGS_bolt_benchmark_bm_zstd_strategy == "oneshot") {
+    config.spillStoreConfig.compressionConfig.zstd.strategy =
+        memory::bm::compress::ZstdStrategy::kOneShot;
+  } else if (FLAGS_bolt_benchmark_bm_zstd_strategy == "pooled") {
+    config.spillStoreConfig.compressionConfig.zstd.strategy =
+        memory::bm::compress::ZstdStrategy::kPooledContext;
+  } else if (FLAGS_bolt_benchmark_bm_zstd_strategy != "default") {
+    BOLT_USER_FAIL(
+        "Unsupported --bolt_benchmark_bm_zstd_strategy '{}'; expected "
+        "default, oneshot, or pooled",
+        FLAGS_bolt_benchmark_bm_zstd_strategy);
+  }
   config.spillStoreConfig.compressionConfig.zstd.compressionLevel = 3;
   bufferManager =
       memory::bm::BufferManager::Create(*rootPool, std::move(config));
@@ -360,6 +382,7 @@ BenchmarkOptions options(
     DatasetKind dataset,
     uint64_t dataBytes,
     SpillCompressionKind compression) {
+  BOLT_CHECK_GT(FLAGS_bolt_benchmark_bm_dictionary_columns, 0);
   BOLT_CHECK_GT(
       FLAGS_bm_row_container_variable_max_string_length,
       0,
@@ -434,6 +457,9 @@ std::vector<TypePtr> columnTypes(DatasetKind dataset) {
     case DatasetKind::kVarcharSmall:
     case DatasetKind::kVarcharLarge:
       return {VARCHAR()};
+    case DatasetKind::kVarcharDictionary:
+      return std::vector<TypePtr>(
+          FLAGS_bolt_benchmark_bm_dictionary_columns, VARCHAR());
     case DatasetKind::kArray:
       return {kArrayType};
     case DatasetKind::kMap:
@@ -486,6 +512,27 @@ RowVectorPtr makeInputBatch(
           return static_cast<double>(splitMix64(startRow + row) % 1'000'000) /
               7.0;
         })});
+  }
+  if (options.dataset == DatasetKind::kVarcharDictionary) {
+    const auto columns = FLAGS_bolt_benchmark_bm_dictionary_columns;
+    const auto distinct = std::min<vector_size_t>(size, 64);
+    std::vector<VectorPtr> children(columns);
+    for (size_t column = 0; column < columns; ++column) {
+      auto values =
+          maker.flatVector<std::string>(distinct, [&](vector_size_t i) {
+            return randomString(
+                (startRow + i) * columns + column,
+                options.stringProfiles.largeStringLength);
+          });
+      auto indices = allocateIndices(size, pool);
+      auto* rawIndices = indices->asMutable<vector_size_t>();
+      for (vector_size_t row = 0; row < size; ++row) {
+        rawIndices[row] = row % distinct;
+      }
+      children[column] = BaseVector::wrapInDictionary(
+          nullptr, std::move(indices), size, std::move(values));
+    }
+    return maker.rowVector(std::move(children));
   }
   if (options.dataset == DatasetKind::kVarcharSmall ||
       options.dataset == DatasetKind::kVarcharLarge) {
@@ -651,9 +698,8 @@ void storeInputBatchOldBatch(
 void storeInputBatchBmBatch(
     BmRowContainer& container,
     const RowVectorPtr& batch,
-    std::vector<char*>* rows,
-    BmBatchStringStoreMode stringStoreMode) {
-  container.appendBatch(batch, kDefaultPartition, rows, stringStoreMode);
+    std::vector<char*>* rows) {
+  container.appendBatch(batch, kDefaultPartition, rows);
 }
 
 void storeReusableInputBatchesOld(
@@ -695,13 +741,12 @@ void storeReusableInputBatchesBmBatch(
     BmRowContainer& container,
     const ReusableInputBatches& input,
     const BenchmarkOptions& options,
-    std::vector<char*>* rows,
-    BmBatchStringStoreMode stringStoreMode) {
+    std::vector<char*>* rows) {
   if (rows != nullptr) {
     rows->reserve(rowCount(options));
   }
   storeReusableInputBatches(input, rowCount(options), [&](const auto& batch) {
-    storeInputBatchBmBatch(container, batch, rows, stringStoreMode);
+    storeInputBatchBmBatch(container, batch, rows);
   });
 }
 
@@ -729,7 +774,8 @@ std::unique_ptr<RowContainer> makeOldKeyRowContainer(
 
 std::unique_ptr<BmRowContainer> makeBmRowContainer(
     DatasetKind dataset,
-    const std::shared_ptr<memory::bm::BufferManager>& bufferManager) {
+    const std::shared_ptr<memory::bm::BufferManager>& bufferManager,
+    uint64_t chunkHeapTargetBytes) {
   auto types = columnTypes(dataset);
   std::vector<bool> nullable(types.size(), false);
   return std::make_unique<BmRowContainer>(
@@ -737,7 +783,13 @@ std::unique_ptr<BmRowContainer> makeBmRowContainer(
       std::move(nullable),
       0,
       bufferManager,
-      memory::bm::MemoryTag::kHashBuild);
+      memory::bm::MemoryTag::kHashBuild,
+      static_cast<uint32_t>(
+          memory::bm::allocateSizeBytes(memory::bm::AllocateSize::kLarge)),
+      static_cast<uint32_t>(
+          memory::bm::allocateSizeBytes(memory::bm::AllocateSize::kLarge)),
+      nullptr,
+      chunkHeapTargetBytes);
 }
 
 std::unique_ptr<BmRowContainer> makeBmKeyRowContainer(
@@ -1055,16 +1107,19 @@ void warmupStoreBatchOld(const BenchmarkOptions& options) {
   folly::doNotOptimizeAway(container->numRows());
 }
 
-void warmupStoreBatchBm(const BenchmarkOptions& options) {
+void warmupStoreBatchBm(
+    const BenchmarkOptions& options,
+    uint64_t chunkHeapTargetBytes) {
   if (!shouldWarmupBenchmarks()) {
     return;
   }
   auto warmup = makeWarmupOptions(options);
   BenchmarkContext context(
       "warmup-store-batch-bm", warmup.dataBytes, 0, warmup.compression);
-  auto container = makeBmRowContainer(warmup.dataset, context.bufferManager);
+  auto container = makeBmRowContainer(
+      warmup.dataset, context.bufferManager, chunkHeapTargetBytes);
   auto input = makeReusableInputBatches(context.pool.get(), warmup);
-  storeReusableInputBatchesBmBatch(*container, input, warmup);
+  storeReusableInputBatchesBmBatch(*container, input, warmup, nullptr);
   folly::doNotOptimizeAway(container->numRows());
 }
 

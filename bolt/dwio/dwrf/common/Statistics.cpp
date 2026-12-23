@@ -29,18 +29,26 @@
  */
 
 #include "bolt/dwio/dwrf/common/Statistics.h"
+
 namespace bytedance::bolt::dwrf {
 
 using namespace dwio::common;
 
-std::unique_ptr<ColumnStatistics> buildColumnStatisticsFromProto(
-    const proto::ColumnStatistics& s,
-    const StatsContext& statsContext) {
+namespace {
+
+enum class StringStats { kNone, kLengthOnly, kFull };
+
+template <typename Stats>
+std::unique_ptr<ColumnStatistics> buildColumnStatistics(
+    const Stats& s,
+    StringStats stringStats,
+    std::optional<uint64_t> rawSize,
+    std::optional<uint64_t> size) {
   ColumnStatistics colStats(
       s.has_numberofvalues() ? std::optional(s.numberofvalues()) : std::nullopt,
       s.has_hasnull() ? std::optional(s.hasnull()) : std::nullopt,
-      s.has_rawsize() ? std::optional(s.rawsize()) : std::nullopt,
-      s.has_size() ? std::optional(s.size()) : std::nullopt);
+      rawSize,
+      size);
 
   // detailed stats is only defined when has non-null value
   if (!s.has_numberofvalues() || s.numberofvalues() > 0) {
@@ -70,25 +78,17 @@ std::unique_ptr<ColumnStatistics> buildColumnStatisticsFromProto(
                                  : std::nullopt,
             dStats.has_sum() ? std::optional(dStats.sum()) : std::nullopt);
       }
-    } else if (s.has_stringstatistics()) {
-      // DWRF_5_0 is the first version that string stats are saved as UTF8
-      // bytes, hence only process string stats for version >= DWRF_5_0
-      if (statsContext.writerVersion >= WriterVersion::DWRF_5_0 ||
-          statsContext.writerName == kPrestoWriter ||
-          statsContext.writerName == kDwioWriter) {
-        const auto& strStats = s.stringstatistics();
-        return std::make_unique<StringColumnStatistics>(
-            colStats,
-            strStats.has_minimum() ? std::optional(strStats.minimum())
-                                   : std::nullopt,
-            strStats.has_maximum() ? std::optional(strStats.maximum())
-                                   : std::nullopt,
-            // In proto, length(sum) is defined as sint. We need to make sure
-            // length is not negative
-            (strStats.has_sum() && strStats.sum() >= 0)
-                ? std::optional(strStats.sum())
-                : std::nullopt);
-      }
+    } else if (s.has_stringstatistics() && stringStats != StringStats::kNone) {
+      const auto& str = s.stringstatistics();
+      const bool useBounds = stringStats == StringStats::kFull;
+      return std::make_unique<StringColumnStatistics>(
+          colStats,
+          useBounds && str.has_minimum() ? std::optional(str.minimum())
+                                         : std::nullopt,
+          useBounds && str.has_maximum() ? std::optional(str.maximum())
+                                         : std::nullopt,
+          str.has_sum() && str.sum() >= 0 ? std::optional(str.sum())
+                                          : std::nullopt);
     } else if (s.has_bucketstatistics()) {
       const auto& bucketStats = s.bucketstatistics();
       // Need to make sure there is at least one bucket. True count is saved in
@@ -111,4 +111,32 @@ std::unique_ptr<ColumnStatistics> buildColumnStatisticsFromProto(
   // for all other case, return only basic stats
   return std::make_unique<ColumnStatistics>(colStats);
 }
+
+} // namespace
+
+std::unique_ptr<ColumnStatistics> buildColumnStatisticsFromProto(
+    const proto::ColumnStatistics& s,
+    const StatsContext& statsContext) {
+  const bool utf8 = statsContext.writerVersion >= WriterVersion::DWRF_5_0 ||
+      statsContext.writerName == kPrestoWriter ||
+      statsContext.writerName == kDwioWriter;
+  return buildColumnStatistics(
+      s,
+      utf8 ? StringStats::kFull : StringStats::kNone,
+      s.has_rawsize() ? std::optional(s.rawsize()) : std::nullopt,
+      s.has_size() ? std::optional(s.size()) : std::nullopt);
+}
+
+std::unique_ptr<ColumnStatistics> buildColumnStatisticsFromProto(
+    const proto::orc::ColumnStatistics& s,
+    uint32_t writerVersion) {
+  // HIVE-8732 (ORC writer version 1) introduced UTF-8 string bounds.
+  // Earlier writers still record the total length in bytes.
+  return buildColumnStatistics(
+      s,
+      writerVersion >= 1 ? StringStats::kFull : StringStats::kLengthOnly,
+      std::nullopt,
+      std::nullopt);
+}
+
 } // namespace bytedance::bolt::dwrf

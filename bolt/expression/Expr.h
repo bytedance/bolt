@@ -473,7 +473,10 @@ class Expr {
   /// the results of prior evaluations. That logic is implemented in
   /// 'evaluateSharedSubexpr'.
   bool shouldEvaluateSharedSubexp() const {
-    return deterministic_ && isMultiplyReferenced_ && !inputs_.empty();
+    // The shared result cache uses vector copies to merge row selections.
+    // FunctionVector stores callables by row set and does not support copies.
+    return deterministic_ && isMultiplyReferenced_ && !inputs_.empty() &&
+        type_->kind() != TypeKind::FUNCTION;
   }
 
   /// Evaluate common sub-expression. Check if sharedSubexprValues_ already has

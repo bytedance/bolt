@@ -53,7 +53,12 @@ class BmRowContainer {
           memory::bm::allocateSizeBytes(memory::bm::AllocateSize::kLarge)),
       uint32_t heapBlockSize = static_cast<uint32_t>(
           memory::bm::allocateSizeBytes(memory::bm::AllocateSize::kLarge)),
-      std::shared_ptr<memory::MemoryPool> allocationPool = nullptr);
+      std::shared_ptr<memory::MemoryPool> allocationPool = nullptr,
+      uint64_t chunkHeapTargetBytes = 0);
+
+  uint64_t heapTargetSealedChunks() const {
+    return segments_.heapTargetSealedChunks();
+  }
 
   // Allocates one row in the active segment for partition. The caller must fill
   // columns with store() before treating the row as complete.
@@ -62,12 +67,12 @@ class BmRowContainer {
 
   // Appends all rows from input through a batch-only writer. This path reserves
   // contiguous row ranges and stores columns by range; appendRow() + store()
-  // keeps its separate row-wise path.
+  // keeps its separate row-wise path. String payloads are copied into storage
+  // owned by this container.
   void appendBatch(
       const RowVectorPtr& input,
       PartitionId partition = kDefaultPartition,
-      std::vector<char*>* rows = nullptr,
-      BmBatchStringStoreMode stringStoreMode = BmBatchStringStoreMode::kCopy);
+      std::vector<char*>* rows = nullptr);
 
   FOLLY_ALWAYS_INLINE void store(
       RowWriteContext& context,
@@ -108,6 +113,18 @@ class BmRowContainer {
     return layout_.isNull(row, column);
   }
 
+  FOLLY_ALWAYS_INLINE int32_t numColumns() const {
+    return static_cast<int32_t>(types_.size());
+  }
+
+  FOLLY_ALWAYS_INLINE int32_t numKeyColumns() const {
+    return static_cast<int32_t>(numKeyColumns_);
+  }
+
+  FOLLY_ALWAYS_INLINE const BmRowLayout& layout() const {
+    return layout_;
+  }
+
   void extractColumnResident(
       const char* const* rows,
       int32_t numRows,
@@ -141,6 +158,10 @@ class BmRowContainer {
 
   SegmentId spillActiveSegment();
   SegmentId spillActivePartitionSegment(PartitionId partition);
+  // Closes the active segment for writes and unpins its blocks so
+  // BufferManager can evict them on demand without spilling them upfront.
+  SegmentId finalizeActiveSegmentResident(
+      PartitionId partition = kDefaultPartition);
 
   // Materializes resident rows in the supplied order into a new
   // finalized/flushed segment. The returned SegmentId can be scanned through
@@ -165,6 +186,11 @@ class BmRowContainer {
   bool canBulkRead(
       folly::Range<const SegmentId*> segments,
       size_t admissionMultiplier = 2) const;
+
+  // Keep a multi-chunk segment pinned only if there is room for another
+  // copy of its live bytes. A single chunk is also the minimum read unit.
+  bool canKeepActiveSegmentResident(
+      PartitionId partition = kDefaultPartition) const;
 
   BulkReadSession beginBulkReadSegments(
       folly::Range<const SegmentId*> segments);
@@ -195,7 +221,19 @@ class BmRowContainer {
   SegmentId activeSegmentId(PartitionId partition = kDefaultPartition) const;
   RowNumber activeSegmentNextRowNumber(
       PartitionId partition = kDefaultPartition) const;
+  uint64_t activePinnedBlockCapacityBytes(
+      folly::Range<const PartitionId*> partitions) const;
+  uint64_t logicalUsedBytes(folly::Range<const SegmentId*> segments) const;
+  std::vector<ChunkInfo> chunkInfos(
+      folly::Range<const SegmentId*> segments) const;
   uint32_t rowSize() const;
+
+  // Returns the estimated stored row width of the chunk containing rowNumber
+  // when its identity or row count differs from lastChunk.
+  std::optional<uint64_t> estimateChunkRowSize(
+      SegmentId segment,
+      RowNumber rowNumber,
+      std::optional<std::pair<BlockId, uint32_t>>& lastChunk) const;
 
   /// Copies the fixed-width row into 'rowCopy' and deep-copies non-inline
   /// payloads for the selected variable-width columns into 'variableCopy',
@@ -275,8 +313,7 @@ class BmRowContainer {
   void storeStringColumnBatchRanges(
       const DecodedVector& decoded,
       folly::Range<const BatchAppendRange*> ranges,
-      const ColumnStorePlan& column,
-      BmBatchStringStoreMode stringStoreMode);
+      const ColumnStorePlan& column);
   void storeComplexColumnBatchRanges(
       const DecodedVector& decoded,
       folly::Range<const BatchAppendRange*> ranges,
@@ -321,12 +358,14 @@ class BmRowContainer {
   }
 
   std::vector<TypePtr> types_;
+  uint32_t numKeyColumns_{0};
   BmRowLayout layout_;
   std::shared_ptr<memory::bm::BufferManager> bufferManager_;
   std::shared_ptr<memory::MemoryPool> allocationPool_;
   BmSegmentCollection segments_;
   BmRowBlockLoader blockLoader_;
   BmRowCopier rowCopier_;
+  uint64_t chunkHeapTargetBytes_{0};
 };
 
 } // namespace bytedance::bolt::exec::bm

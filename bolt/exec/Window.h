@@ -359,6 +359,7 @@ class Window : public Operator {
   bool isSpillableWindowBuild_ = false;
 
   bool isBmStreamingWindowBuild_ = false;
+  bool needInitialVariableOutputSample_{false};
   bool isAggWindowFunc_ = false;
   std::vector<TypePtr> windowResultTypes_;
 

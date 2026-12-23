@@ -142,9 +142,14 @@ class HashProbe : public Operator {
   // for right join and full join.
   RowVectorPtr getBuildSideOutput();
 
-  // Applies 'filter_' to 'outputTableRows_' and updates 'outputRowMapping_'.
+  // Applies 'filter_' to 'numRows' joined rows and compacts the passing rows
+  // directly into the accumulation buffers starting at 'outputOffset'.
+  // 'maxOutputBatchRows' caps deferred semi-join tracker emission.
   // Returns the number of passing rows.
-  vector_size_t evalFilter(vector_size_t numRows);
+  vector_size_t evalFilter(
+      vector_size_t numRows,
+      vector_size_t outputOffset,
+      vector_size_t maxOutputBatchRows);
 
   inline bool filterPassed(vector_size_t row) {
     return filterInputRows_.isValid(row) &&
@@ -181,6 +186,14 @@ class HashProbe : public Operator {
   void ensureLoadedIfNotAtEnd(column_index_t channel);
 
   void ensureLoaded(column_index_t channel, bool forceLoaded = false);
+
+  // Returns true if any per-row tracker is carrying forward a pending input row
+  // that still needs to be emitted on a subsequent getOutput() call.
+  bool hasPendingInputRow() const {
+    return noMatchDetector_.hasLastMissedRow() ||
+        leftSemiFilterJoinTracker_.hasPendingRow() ||
+        leftSemiProjectJoinTracker_.hasPendingRow();
+  }
 
   // Indicates if the operator has more probe inputs from either the upstream
   // operator or the spill input reader.
@@ -400,6 +413,14 @@ class HashProbe : public Operator {
   // with filter.
   SelectivityVector leftSemiProjectIsNull_;
 
+  // Accumulation buffers used to combine low-selectivity filter results across
+  // multiple listJoinResults iterations into a single dense output batch.
+  BufferPtr accumulatedRowMapping_;
+  std::vector<char*> accumulatedTableRows_;
+  // Accumulated null flags for the 'match' column of a null-aware left semi
+  // project join.
+  SelectivityVector accumulatedLeftSemiProjectIsNull_;
+
   // Tracks probe side rows which had one or more matches on the build side, but
   // didn't pass the filter.
   class NoMatchDetector {
@@ -474,7 +495,7 @@ class HashProbe : public Operator {
 
     // Returns if we're carrying forward a missed input row. Notably, if this is
     // true, we're not yet done processing the input batch.
-    bool hasLastMissedRow() {
+    bool hasLastMissedRow() const {
       return lastMissedRow.has_value();
     }
 
@@ -521,6 +542,11 @@ class HashProbe : public Operator {
       currentRow = -1;
     }
 
+    // Returns true if there is a matched probe row waiting to be emitted.
+    bool hasPendingRow() const {
+      return currentRow != -1;
+    }
+
    private:
     // The last row number passed to advance for the current input batch.
     vector_size_t currentRow{-1};
@@ -563,6 +589,11 @@ class HashProbe : public Operator {
 
       currentRow = -1;
       currentRowPassed = std::nullopt;
+    }
+
+    // Returns true if there is a probe row waiting to be emitted.
+    bool hasPendingRow() const {
+      return currentRow != -1;
     }
 
    private:

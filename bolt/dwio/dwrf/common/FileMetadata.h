@@ -438,7 +438,6 @@ class FooterWrapper : public ProtoWrapperBase {
     return dwrfPtr()->stripecacheoffsets();
   }
 
-  // TODO: ORC has not supported column statistics yet
   int statisticsSize() const {
     return format_ == DwrfFormat::kDwrf ? dwrfPtr()->statistics_size()
                                         : orcPtr()->statistics_size();
@@ -447,14 +446,12 @@ class FooterWrapper : public ProtoWrapperBase {
   const ::google::protobuf::RepeatedPtrField<
       ::bytedance::bolt::dwrf::proto::ColumnStatistics>&
   statistics() const {
-    // BOLT_CHECK_EQ(format_, DwrfFormat::kDwrf);
-    return dwrfPtr()->statistics();
+    return getDwrfPtr()->statistics();
   }
 
   const ::bytedance::bolt::dwrf::proto::ColumnStatistics& statistics(
       int index) const {
-    // BOLT_CHECK_EQ(format_, DwrfFormat::kDwrf);
-    return dwrfPtr()->statistics(index);
+    return getDwrfPtr()->statistics(index);
   }
 
   // TODO: ORC has not supported encryption yet

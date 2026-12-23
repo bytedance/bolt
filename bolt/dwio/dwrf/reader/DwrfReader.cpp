@@ -687,6 +687,9 @@ std::optional<size_t> DwrfRowReader::estimatedRowSizeHelper(
     uint32_t nodeId) const {
   DWIO_ENSURE_LT(nodeId, fileFooter.typesSize(), "Types missing in footer");
 
+  if (nodeId >= stats.getNumberOfColumns()) {
+    return std::nullopt;
+  }
   const auto& s = stats.getColumnStatistics(nodeId);
   const auto& t = fileFooter.types(nodeId);
   if (!s.getNumberOfValues()) {

@@ -76,7 +76,7 @@ std::shared_ptr<const BmWindowPartitionSchema> makeBmWindowPartitionSchema(
     std::vector<TypePtr> logicalTypes,
     const std::vector<column_index_t>& inputMapping);
 
-class BmWindowPartition : public exec::WindowPartition {
+class BmWindowPartition final : public exec::WindowPartition {
  private:
   enum class RowAccessMode {
     kResidentRows,
@@ -171,6 +171,11 @@ class BmWindowPartition : public exec::WindowPartition {
   uint64_t reclaimReadChunks(
       uint64_t targetBytes = exec::bm::kUnlimitedBytes) const;
 
+  // Returns the stored row-width hint when partitionOffset enters an
+  // uncalibrated BM chunk.
+  std::optional<uint64_t> estimateInputRowSize(
+      vector_size_t partitionOffset) const;
+
  private:
   friend class BmRangeFrameBounds;
 
@@ -257,6 +262,8 @@ class BmWindowPartition : public exec::WindowPartition {
   mutable RowAccessMode rowAccessMode_{RowAccessMode::kUndecided};
   std::shared_ptr<BmWindowAccessStats> accessStats_;
   mutable bool accessModeRecorded_{false};
+  mutable std::optional<std::pair<exec::bm::BlockId, uint32_t>>
+      calibratedOutputChunk_;
   mutable std::optional<exec::bm::BulkReadSession> bulkSession_;
   mutable std::optional<exec::bm::ReadOnlyWindowReadSession> readSession_;
 };

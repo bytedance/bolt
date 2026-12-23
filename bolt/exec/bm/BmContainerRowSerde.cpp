@@ -68,11 +68,26 @@ class SerializeWriter {
   template <typename T>
   FOLLY_ALWAYS_INLINE void appendOne(const T& value) {
     static_assert(std::is_trivially_copyable_v<T>);
-    // Fixed-width leaf: sizeof(T) is a compile-time constant, so this inlined
-    // appendBytes lowers to a single (possibly unaligned) store with the
-    // zero-length branch folded away. Constant-size memcpy avoids the
-    // misaligned-store UB of a raw reinterpret_cast assignment.
-    appendBytes(&value, sizeof(T));
+    // Fixed-width leaf: sizeof(T) is a compile-time constant, so std::memcpy
+    // lowers to a single (possibly unaligned) store without triggering
+    // strict-aliasing UB from simd::memcpy's typed word casts.
+    if constexpr (TolerateOverflow) {
+      size_ += sizeof(T);
+      if (FOLLY_LIKELY(!overflowed_ && sizeof(T) <= remaining_)) {
+        std::memcpy(cursor_, &value, sizeof(T));
+        cursor_ += sizeof(T);
+        remaining_ -= sizeof(T);
+        return;
+      }
+      overflowed_ = true;
+    } else {
+      BOLT_CHECK_LE(
+          sizeof(T), remaining_, "ContainerRowSerde target range is too small");
+      size_ += sizeof(T);
+      std::memcpy(cursor_, &value, sizeof(T));
+      cursor_ += sizeof(T);
+      remaining_ -= sizeof(T);
+    }
   }
 
   void appendStringView(StringView value) {
@@ -139,21 +154,41 @@ void serializeDirectSwitch(
 // to a source row index; it is a gather ('indices[i]') for the sorted map-key
 // path and an offset ('offset + i') for the contiguous path. The lambda is
 // inlined, so both callers keep their original single-copy code.
-template <typename Writer, typename IndexOf>
+template <bool mayHaveNulls, typename Writer, typename IndexOf>
 void writeDirectNulls(
     const BaseVector& values,
     vector_size_t count,
     Writer& writer,
     IndexOf indexOf) {
-  for (vector_size_t i = 0; i < count; i += 64) {
+  for (vector_size_t i = 0; i < count;) {
     uint64_t flags = 0;
     const auto end = std::min<vector_size_t>(64, count - i);
-    for (vector_size_t bit = 0; bit < end; ++bit) {
-      if (values.isNullAt(indexOf(i + bit))) {
-        bits::setBit(&flags, bit);
+    if constexpr (mayHaveNulls) {
+      for (vector_size_t bit = 0; bit < end; ++bit) {
+        if (values.isNullAt(indexOf(i + bit))) {
+          bits::setBit(&flags, bit);
+        }
       }
     }
     writer.template appendOne<uint64_t>(flags);
+    i += end;
+  }
+}
+
+template <bool mayHaveNulls, typename Writer>
+void serializeDirectArrayImpl(
+    const BaseVector& elements,
+    folly::Range<const vector_size_t*> indices,
+    Writer& writer,
+    const ContainerRowSerdeOptions& options) {
+  writeDirectNulls<mayHaveNulls>(
+      elements, indices.size(), writer, [&](vector_size_t i) {
+        return indices[i];
+      });
+  for (auto index : indices) {
+    if (!mayHaveNulls || !elements.isNullAt(index)) {
+      serializeDirectSwitch(elements, index, writer, options);
+    }
   }
 }
 
@@ -165,13 +200,13 @@ void serializeDirectArray(
     const ContainerRowSerdeOptions& options) {
   BOLT_CHECK_LE(indices.size(), std::numeric_limits<int32_t>::max());
   writer.template appendOne<int32_t>(indices.size());
-  writeDirectNulls(elements, indices.size(), writer, [&](vector_size_t i) {
-    return indices[i];
-  });
-  for (auto index : indices) {
-    if (!elements.isNullAt(index)) {
-      serializeDirectSwitch(elements, index, writer, options);
-    }
+  if (indices.empty()) {
+    return;
+  }
+  if (elements.mayHaveNulls()) {
+    serializeDirectArrayImpl<true>(elements, indices, writer, options);
+  } else {
+    serializeDirectArrayImpl<false>(elements, indices, writer, options);
   }
 }
 
@@ -205,6 +240,7 @@ bool serializeDirectFixedWidthRange(
     const BaseVector& elements,
     vector_size_t offset,
     vector_size_t size,
+    bool mayHaveNulls,
     Writer& writer) {
   if constexpr (
       Kind == TypeKind::TINYINT || Kind == TypeKind::SMALLINT ||
@@ -217,7 +253,7 @@ bool serializeDirectFixedWidthRange(
     }
     const auto* flat = elements.asUnchecked<FlatVector<T>>();
     const auto* rawValues = flat->rawValues();
-    if (!flat->mayHaveNulls()) {
+    if (!mayHaveNulls) {
       appendFlatRun<T>(rawValues, offset, size, writer);
       return true;
     }
@@ -243,16 +279,14 @@ bool serializeDirectFixedWidthRange(
   }
 }
 
-template <typename Writer>
-void serializeDirectArray(
+template <bool mayHaveNulls, typename Writer>
+void serializeDirectArrayImpl(
     const BaseVector& elements,
     vector_size_t offset,
     vector_size_t size,
     Writer& writer,
     const ContainerRowSerdeOptions& options) {
-  BOLT_CHECK_GE(size, 0);
-  writer.template appendOne<int32_t>(size);
-  writeDirectNulls(
+  writeDirectNulls<mayHaveNulls>(
       elements, size, writer, [&](vector_size_t i) { return offset + i; });
   // Flat fixed-width elements copy in batched runs; other encodings and complex
   // element types fall back to per-element serialization.
@@ -262,14 +296,34 @@ void serializeDirectArray(
           elements,
           offset,
           size,
+          mayHaveNulls,
           writer)) {
     return;
   }
   for (vector_size_t i = 0; i < size; ++i) {
     const auto index = offset + i;
-    if (!elements.isNullAt(index)) {
+    if (!mayHaveNulls || !elements.isNullAt(index)) {
       serializeDirectSwitch(elements, index, writer, options);
     }
+  }
+}
+
+template <typename Writer>
+void serializeDirectArray(
+    const BaseVector& elements,
+    vector_size_t offset,
+    vector_size_t size,
+    Writer& writer,
+    const ContainerRowSerdeOptions& options) {
+  BOLT_CHECK_GE(size, 0);
+  writer.template appendOne<int32_t>(size);
+  if (size == 0) {
+    return;
+  }
+  if (elements.mayHaveNulls()) {
+    serializeDirectArrayImpl<true>(elements, offset, size, writer, options);
+  } else {
+    serializeDirectArrayImpl<false>(elements, offset, size, writer, options);
   }
 }
 

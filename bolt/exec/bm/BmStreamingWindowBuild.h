@@ -159,10 +159,10 @@ class BmStreamingWindowBuild : public exec::WindowBuild {
 
   void markAllDescriptorsSpilled();
 
-  bool descriptorContainsActiveSegment(
-      const BmWindowPartitionDescriptor& descriptor) const;
-
   void spillActiveRows();
+
+  void prepareActiveSegmentForRead(
+      const BmWindowPartitionDescriptor& descriptor);
 
   void flushReleasedRows(bool force);
 
