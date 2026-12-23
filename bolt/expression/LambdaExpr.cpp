@@ -30,12 +30,29 @@
 
 #include "bolt/expression/LambdaExpr.h"
 
+#include <unordered_set>
+
 #include "bolt/expression/FieldReference.h"
 #include "bolt/expression/ScopedVarSetter.h"
 #include "bolt/vector/FunctionVector.h"
 namespace bytedance::bolt::exec {
 
 namespace {
+
+void collectSharedExpressions(
+    Expr* expr,
+    std::unordered_set<Expr*>& visited,
+    std::vector<Expr*>& shared) {
+  if (!visited.insert(expr).second) {
+    return;
+  }
+  if (expr->isMultiplyReferenced()) {
+    shared.push_back(expr);
+  }
+  for (const auto& input : expr->inputs()) {
+    collectSharedExpressions(input.get(), visited, shared);
+  }
+}
 
 // Represents an interpreted lambda expression. 'signature' describes
 // the parameters passed by the caller. 'capture' is a row with a
@@ -46,10 +63,12 @@ class ExprCallable : public Callable {
   ExprCallable(
       RowTypePtr signature,
       RowVectorPtr capture,
-      std::shared_ptr<Expr> body)
+      ExprPtr body,
+      std::vector<Expr*> sharedExprsToReset)
       : signature_(std::move(signature)),
         capture_(std::move(capture)),
-        body_(std::move(body)) {}
+        body_(std::move(body)),
+        sharedExprsToReset_(std::move(sharedExprsToReset)) {}
 
   bool hasCapture() const override {
     return capture_->childrenSize() > signature_->size();
@@ -67,6 +86,7 @@ class ExprCallable : public Callable {
     EvalCtx lambdaCtx = createLambdaCtx(context, row, validRowsInReusedResult);
     ScopedVarSetter throwOnError(
         lambdaCtx.mutableThrowOnError(), context->throwOnError());
+    resetSharedExpressions();
     body_->eval(rows, lambdaCtx, *result);
     transformErrorVector(lambdaCtx, context, rows, elementToTopLevelRows);
   }
@@ -82,11 +102,20 @@ class ExprCallable : public Callable {
     auto row = createRowVector(context, wrapCapture, args, rows.end());
     EvalCtx lambdaCtx = createLambdaCtx(context, row, validRowsInReusedResult);
     ScopedVarSetter throwOnError(lambdaCtx.mutableThrowOnError(), false);
+    resetSharedExpressions();
     body_->eval(rows, lambdaCtx, *result);
     lambdaCtx.swapErrors(elementErrors);
   }
 
  private:
+  void resetSharedExpressions() {
+    // Each call has its own input batch. A temporary input vector can reuse
+    // the address of a vector from a previous call.
+    for (auto* expr : sharedExprsToReset_) {
+      expr->reset();
+    }
+  }
+
   EvalCtx createLambdaCtx(
       EvalCtx* context,
       std::shared_ptr<RowVector>& row,
@@ -142,10 +171,30 @@ class ExprCallable : public Callable {
 
   RowTypePtr signature_;
   RowVectorPtr capture_;
-  std::shared_ptr<Expr> body_;
+  ExprPtr body_;
+  std::vector<Expr*> sharedExprsToReset_;
 };
 
 } // namespace
+
+LambdaExpr::LambdaExpr(
+    TypePtr type,
+    RowTypePtr&& signature,
+    std::vector<std::shared_ptr<FieldReference>>&& capture,
+    ExprPtr&& body,
+    bool trackCpuUsage)
+    : SpecialForm(
+          std::move(type),
+          {},
+          "lambda",
+          false /* supportsFlatNoNullsFastPath */,
+          trackCpuUsage),
+      signature_(std::move(signature)),
+      body_(std::move(body)),
+      capture_(std::move(capture)) {
+  std::unordered_set<Expr*> visited;
+  collectSharedExpressions(body_.get(), visited, sharedExprsToReset_);
+}
 
 void LambdaExpr::computeDistinctFields() {
   SpecialForm::computeDistinctFields();
@@ -219,7 +268,8 @@ void LambdaExpr::evalSpecialForm(
       rows.end(),
       values,
       0);
-  auto callable = std::make_shared<ExprCallable>(signature_, capture, body_);
+  auto callable = std::make_shared<ExprCallable>(
+      signature_, capture, body_, sharedExprsToReset_);
   std::shared_ptr<FunctionVector> functions;
   if (!result) {
     functions = std::make_shared<FunctionVector>(context.pool(), type_);
