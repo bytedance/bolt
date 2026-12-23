@@ -31,7 +31,12 @@
 #pragma once
 
 #include <vector/TypeAliases.h>
+#include <cstdint>
+#include <cstring>
 #include <optional>
+#if defined(__riscv_zbb)
+#include <riscv_bitmanip.h>
+#endif
 #include <unordered_map>
 #include "bolt/common/base/Portability.h"
 #include "bolt/common/base/RuntimeMetrics.h"
@@ -173,6 +178,90 @@ class BaseHashTable {
   using TagVector = xsimd::batch<uint8_t, xsimd::sse2>;
 #elif XSIMD_WITH_NEON
   using TagVector = xsimd::batch<uint8_t, xsimd::neon>;
+#elif defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__) && \
+    (UINTPTR_MAX == UINT64_MAX)
+#define BOLT_HASHTABLE_USE_SWAR_TAG_VECTOR 1
+  /// Branchless 2x64-bit SWAR TagVector for non-SSE2/NEON 64-bit little-endian
+  /// CPUs (e.g. RISC-V RV64GCB without RVV). Replaces scalarized xsimd
+  /// batch<uint8_t> (16 sequential branches + heavy stack spills) with
+  /// register-resident 64-bit word operations + Zbb orc.b when available.
+  struct SwarTagVector {
+    static constexpr size_t size = 16;
+    static constexpr uint64_t kBroadcast = 0x0101010101010101ULL;
+    static constexpr uint64_t kHighBits = 0x8080808080808080ULL;
+    static constexpr uint64_t kLowBits = 0x7F7F7F7F7F7F7F7FULL;
+    static constexpr uint64_t kPackMagic = 0x0002040810204081ULL;
+
+    uint64_t lo;
+    uint64_t hi;
+
+    struct Mask {
+      uint16_t bits;
+    };
+
+    static FOLLY_ALWAYS_INLINE SwarTagVector broadcast(uint8_t tag) noexcept {
+      const uint64_t w = static_cast<uint64_t>(tag) * kBroadcast;
+      return {w, w};
+    }
+
+    static FOLLY_ALWAYS_INLINE uint64_t
+    eqByteHighBits(uint64_t a, uint64_t b) noexcept {
+      const uint64_t diff = a ^ b;
+#if defined(__riscv_zbb)
+      // Zbb orc.b maps 0x00 bytes -> 0x00 and non-zero bytes -> 0xFF.
+      return (~__riscv_orc_b_64(diff)) & kHighBits;
+#else
+      // Borrow-free across all 8 lanes simultaneously (unlike Mycroft sub).
+      return (~(((diff & kLowBits) + kLowBits) | diff)) & kHighBits;
+#endif
+    }
+
+    static FOLLY_ALWAYS_INLINE uint64_t
+    neByteHighBits(uint64_t a, uint64_t b) noexcept {
+      const uint64_t diff = a ^ b;
+#if defined(__riscv_zbb)
+      return __riscv_orc_b_64(diff) & kHighBits;
+#else
+      return (((diff & kLowBits) + kLowBits) | diff) & kHighBits;
+#endif
+    }
+
+    static FOLLY_ALWAYS_INLINE uint64_t
+    geByteHighBits(uint64_t a, uint64_t b) noexcept {
+      // Exact unsigned byte-wise (a >= b) in bit 7 of each byte, borrow-free.
+      // Constant-folds to (a & kHighBits) when b == broadcast(0x80).
+      return ((a & ~b) | (~(a ^ b) & ((a | kHighBits) - (b & kLowBits)))) &
+          kHighBits;
+    }
+
+    static FOLLY_ALWAYS_INLINE uint16_t
+    packHighBits(uint64_t mLo, uint64_t mHi) noexcept {
+      const uint16_t loBits = static_cast<uint16_t>((mLo * kPackMagic) >> 56);
+      const uint16_t hiBits = static_cast<uint16_t>((mHi * kPackMagic) >> 56);
+      return static_cast<uint16_t>(loBits | (hiBits << 8));
+    }
+
+    friend FOLLY_ALWAYS_INLINE Mask
+    operator==(SwarTagVector a, SwarTagVector b) noexcept {
+      return {
+          packHighBits(eqByteHighBits(a.lo, b.lo), eqByteHighBits(a.hi, b.hi))};
+    }
+
+    friend FOLLY_ALWAYS_INLINE Mask
+    operator!=(SwarTagVector a, SwarTagVector b) noexcept {
+      return {
+          packHighBits(neByteHighBits(a.lo, b.lo), neByteHighBits(a.hi, b.hi))};
+    }
+
+    friend FOLLY_ALWAYS_INLINE Mask
+    operator>=(SwarTagVector a, SwarTagVector b) noexcept {
+      return {
+          packHighBits(geByteHighBits(a.lo, b.lo), geByteHighBits(a.hi, b.hi))};
+    }
+  };
+  using TagVector = SwarTagVector;
+  static_assert(TagVector::size == 16);
+  static_assert(sizeof(TagVector) == 16);
 #else
   using TagVector = xsimd::batch<uint8_t>;
   static_assert(TagVector::size == 16);
@@ -471,6 +560,12 @@ class BaseHashTable {
     return TagVector(_mm_loadu_si128(reinterpret_cast<__m128i const*>(src)));
 #elif XSIMD_WITH_NEON
     return TagVector(vld1q_u8(src));
+#elif defined(BOLT_HASHTABLE_USE_SWAR_TAG_VECTOR)
+    uint64_t lo;
+    uint64_t hi;
+    std::memcpy(&lo, src, sizeof(lo));
+    std::memcpy(&hi, src + sizeof(lo), sizeof(hi));
+    return TagVector{lo, hi};
 #else
     return TagVector::load_unaligned(src);
 #endif
@@ -1469,7 +1564,16 @@ class HashTable : public BaseHashTable {
 #endif
 };
 
+
 } // namespace exec
+#if defined(BOLT_HASHTABLE_USE_SWAR_TAG_VECTOR)
+namespace simd {
+FOLLY_ALWAYS_INLINE uint16_t
+toBitMask(exec::BaseHashTable::TagVector::Mask mask) noexcept {
+  return mask.bits;
+}
+} // namespace simd
+#endif
 } // namespace bolt
 } // namespace bytedance
 

@@ -26,6 +26,9 @@
 
 #include <folly/Range.h>
 #include <folly/container/F14Set.h>
+#if !FOLLY_F14_VECTOR_INTRINSICS_AVAILABLE
+#include <boost/unordered/unordered_flat_set.hpp>
+#endif
 
 #include "bolt/common/base/BloomFilter.h"
 #include "bolt/common/base/Exceptions.h"
@@ -1202,7 +1205,7 @@ class BigintValuesUsingHashTable final : public Filter,
   }
 
   const std::vector<int64_t>& values() const final {
-    return values_;
+    return *values_;
   }
 
   bool isNegateFilter() const final {
@@ -1223,10 +1226,17 @@ class BigintValuesUsingHashTable final : public Filter,
   std::unique_ptr<Filter>
   mergeWith(int64_t min, int64_t max, const Filter* other) const;
 
+#if FOLLY_F14_VECTOR_INTRINSICS_AVAILABLE
+  using HashSet = folly::F14FastSet<int64_t>;
+#else
+  // Avoid Folly's std::unordered_set fallback on architectures without F14 SIMD.
+  using HashSet = boost::unordered_flat_set<int64_t>;
+#endif
+
   const int64_t min_;
   const int64_t max_;
-  folly::F14FastSet<int64_t> hashTable_;
-  std::vector<int64_t> values_;
+  std::shared_ptr<const HashSet> hashTable_;
+  std::shared_ptr<const std::vector<int64_t>> values_;
 };
 
 /// IN-list filter for int128_t data type, implemented as a hash table.
@@ -1336,9 +1346,14 @@ class BigintValuesUsingBitmask final : public Filter,
   std::unique_ptr<Filter>
   mergeWith(int64_t min, int64_t max, const Filter* other) const;
 
-  // We keep both bitmask and values_ to avoid recomputing values
-  std::vector<bool> bitmask_;
-  mutable std::vector<int64_t> values_; // Lazy initialized
+  inline bool testBit(size_t idx) const noexcept {
+    return ((*bitmask_)[idx >> 6] >> (idx & 63)) & 1ULL;
+  }
+
+  // Immutable shared word-packed bitmask and sorted values for O(1) zero-copy clone().
+  std::shared_ptr<const std::vector<uint64_t>> bitmask_;
+  size_t numBits_{0};
+  std::shared_ptr<const std::vector<int64_t>> values_;
   const int64_t min_;
   const int64_t max_;
 };
