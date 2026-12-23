@@ -1986,4 +1986,80 @@ TEST(HashTableTest, tableInsertPartitionInfo) {
     ASSERT_EQ(overflows[i], info.overflows[i]);
   }
 }
+
+TEST(HashTableTest, tagVectorOperationsContract) {
+  auto refEq = [](const uint8_t a[16], const uint8_t b[16]) -> uint16_t {
+    uint16_t m = 0;
+    for (int i = 0; i < 16; ++i) {
+      if (a[i] == b[i]) {
+        m |= static_cast<uint16_t>(1u << i);
+      }
+    }
+    return m;
+  };
+  auto refNe = [](const uint8_t a[16], const uint8_t b[16]) -> uint16_t {
+    uint16_t m = 0;
+    for (int i = 0; i < 16; ++i) {
+      if (a[i] != b[i]) {
+        m |= static_cast<uint16_t>(1u << i);
+      }
+    }
+    return m;
+  };
+  auto refGe = [](const uint8_t a[16], const uint8_t b[16]) -> uint16_t {
+    uint16_t m = 0;
+    for (int i = 0; i < 16; ++i) {
+      if (a[i] >= b[i]) {
+        m |= static_cast<uint16_t>(1u << i);
+      }
+    }
+    return m;
+  };
+
+  // Adversarial adjacent borrow/carry patterns (0x00/0x01, 0x7f/0x80, 0xff/0x00)
+  uint8_t baseA[16] = {
+      0x00, 0x01, 0x00, 0x01, 0x7f, 0x80, 0xff, 0x00,
+      0x01, 0x00, 0xfe, 0xff, 0x80, 0x7f, 0x00, 0x01};
+  uint8_t baseB[16] = {
+      0x00, 0x00, 0x01, 0x01, 0x80, 0x7f, 0x00, 0xff,
+      0x00, 0x01, 0xff, 0xfe, 0x80, 0x80, 0x00, 0x00};
+  for (int av = 0; av < 256; ++av) {
+    for (int bv = 0; bv < 256; ++bv) {
+      uint8_t a[16];
+      uint8_t b[16];
+      std::memcpy(a, baseA, 16);
+      std::memcpy(b, baseB, 16);
+      const int lane = (av + bv) & 15;
+      a[lane] = static_cast<uint8_t>(av);
+      b[lane] = static_cast<uint8_t>(bv);
+      auto va = BaseHashTable::loadTags(a, 0);
+      auto vb = BaseHashTable::loadTags(b, 0);
+      ASSERT_EQ(static_cast<uint16_t>(simd::toBitMask(va == vb)), refEq(a, b));
+      ASSERT_EQ(static_cast<uint16_t>(simd::toBitMask(va != vb)), refNe(a, b));
+      ASSERT_EQ(static_cast<uint16_t>(simd::toBitMask(va >= vb)), refGe(a, b));
+    }
+  }
+
+  // Unaligned offset loads + broadcast(0), broadcast(0x7f), broadcast(0x80)
+  uint8_t buf[32];
+  for (int i = 0; i < 32; ++i) {
+    buf[i] = static_cast<uint8_t>((i * 37) & 0xff);
+  }
+  buf[3] = 0x00;
+  buf[4] = 0x01;
+  buf[5] = 0x7f;
+  buf[6] = 0x80;
+  buf[7] = 0xff;
+  for (int off = 0; off < 16; ++off) {
+    auto v = BaseHashTable::loadTags(buf, off);
+    for (uint8_t tag : {uint8_t{0x00}, uint8_t{0x01}, uint8_t{0x7f}, uint8_t{0x80}, uint8_t{0xff}}) {
+      uint8_t bc[16];
+      std::memset(bc, tag, 16);
+      auto vt = BaseHashTable::TagVector::broadcast(tag);
+      ASSERT_EQ(static_cast<uint16_t>(simd::toBitMask(v == vt)), refEq(buf + off, bc));
+      ASSERT_EQ(static_cast<uint16_t>(simd::toBitMask(v != vt)), refNe(buf + off, bc));
+      ASSERT_EQ(static_cast<uint16_t>(simd::toBitMask(v >= vt)), refGe(buf + off, bc));
+    }
+  }
+}
 } // namespace bytedance::bolt::exec::test

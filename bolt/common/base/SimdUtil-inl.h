@@ -1529,6 +1529,19 @@ template <typename A>
 struct Crc32<uint64_t, A> {
   static uint32_t
   apply(uint32_t checksum, uint64_t value, const xsimd::common&) {
+#if defined(__riscv) && (__riscv_xlen == 64) && (defined(__riscv_zbc) || defined(__riscv_zbkc))
+    // Bit-exact reflected CRC-32C (poly 0x82f63b78 => P_ref = 0x105ec76f1)
+    // via 2-instruction GF(2) Barrett reduction using RISC-V Zbc/Zbkc clmul/clmulh.
+    // P_ref * kInv == 1 (mod u^64) => q = clmul(x, kInv), r = clmulh(q, P_ref).
+    constexpr uint64_t kPolyRef = 0x105ec76f1ULL;
+    constexpr uint64_t kPolyInv = 0x4869ec38dea713f1ULL;
+    uint64_t x = value ^ static_cast<uint64_t>(checksum);
+    uint64_t q;
+    uint64_t r;
+    __asm__("clmul %0, %1, %2" : "=r"(q) : "r"(x), "r"(kPolyInv));
+    __asm__("clmulh %0, %1, %2" : "=r"(r) : "r"(q), "r"(kPolyRef));
+    return static_cast<uint32_t>(r);
+#else
     // Match the running CRC-32C of the hardware instructions (no final XOR).
     static constexpr auto kTable = [] {
       std::array<uint32_t, 256> table{};
@@ -1548,6 +1561,7 @@ struct Crc32<uint64_t, A> {
       value >>= 8;
     }
     return checksum;
+#endif
   }
 
 #if XSIMD_WITH_SSE4_2

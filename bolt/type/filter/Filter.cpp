@@ -747,7 +747,7 @@ folly::dynamic BigintValuesUsingHashTable::serialize() const {
   obj["max"] = max_;
 
   folly::dynamic values = folly::dynamic::array;
-  for (auto v : values_) {
+  for (auto v : *values_) {
     values.push_back(v);
   }
   obj["values"] = values;
@@ -770,20 +770,14 @@ bool BigintValuesUsingHashTable::testingEquals(const Filter& other) const {
       dynamic_cast<const BigintValuesUsingHashTable*>(&other);
   bool res = otherBigintValues != nullptr && Filter::testingBaseEquals(other) &&
       min_ == otherBigintValues->min_ && max_ == otherBigintValues->max_ &&
-      values_.size() == otherBigintValues->values_.size();
+      values_->size() == otherBigintValues->values_->size();
 
   if (!res) {
     return false;
   }
 
-  // values_ can be compared pair-wise since they are sorted.
-  for (size_t i = 0; i < values_.size(); ++i) {
-    if (values_.at(i) != otherBigintValues->values_.at(i)) {
-      return false;
-    }
-  }
-
-  return true;
+  return values_ == otherBigintValues->values_ ||
+      *values_ == *otherBigintValues->values_;
 }
 
 folly::dynamic BigintValuesUsingBitmask::serialize() const {
@@ -792,10 +786,8 @@ folly::dynamic BigintValuesUsingBitmask::serialize() const {
   obj["max"] = max_;
 
   folly::dynamic values = folly::dynamic::array;
-  for (size_t i = 0; i < bitmask_.size(); ++i) {
-    if (bitmask_[i]) {
-      values.push_back(i + min_);
-    }
+  for (int64_t v : *values_) {
+    values.push_back(v);
   }
   obj["values"] = values;
 
@@ -817,19 +809,14 @@ bool BigintValuesUsingBitmask::testingEquals(const Filter& other) const {
       dynamic_cast<const BigintValuesUsingBitmask*>(&other);
   bool res = otherBigintValues != nullptr && Filter::testingBaseEquals(other) &&
       min_ == otherBigintValues->min_ && max_ == otherBigintValues->max_ &&
-      bitmask_.size() == otherBigintValues->bitmask_.size();
+      numBits_ == otherBigintValues->numBits_;
 
   if (!res) {
     return false;
   }
 
-  for (size_t i = 0; i < bitmask_.size(); ++i) {
-    if (bitmask_.at(i) != otherBigintValues->bitmask_.at(i)) {
-      return false;
-    }
-  }
-
-  return true;
+  return bitmask_ == otherBigintValues->bitmask_ ||
+      *bitmask_ == *otherBigintValues->bitmask_;
 }
 
 folly::dynamic NegatedBigintValuesUsingHashTable::serialize() const {
@@ -1274,8 +1261,19 @@ BigintValuesUsingBitmask::BigintValuesUsingBitmask(
   BOLT_CHECK(min < max, "min must be less than max");
   BOLT_CHECK(values.size() > 1, "values must contain at least 2 entries");
 
-  const auto range = static_cast<size_t>(max - min + 1);
-  bitmask_.resize(range);
+  const uint64_t span =
+      static_cast<uint64_t>(max) - static_cast<uint64_t>(min);
+  BOLT_CHECK_LT(
+      span,
+      static_cast<uint64_t>(std::numeric_limits<size_t>::max()),
+      "Bitmask range overflow: [{}, {}]",
+      min,
+      max);
+  const size_t range = static_cast<size_t>(span) + 1;
+  numBits_ = range;
+  const size_t numWords = ((range - 1) >> 6) + 1;
+  auto bm = std::make_shared<std::vector<uint64_t>>(numWords, 0ULL);
+  auto* words = bm->data();
 
   // Validate and set values
   for (int64_t value : values) {
@@ -1287,14 +1285,25 @@ BigintValuesUsingBitmask::BigintValuesUsingBitmask(
         "Value {} is greater than specified maximum {}",
         value,
         max_);
-    bitmask_[value - min] = true;
+    const auto idx = static_cast<size_t>(
+        static_cast<uint64_t>(value) - static_cast<uint64_t>(min_));
+    words[idx >> 6] |= (1ULL << (idx & 63));
   }
 
-  for (int i = 0; i < bitmask_.size(); i++) {
-    if (bitmask_[i]) {
-      values_.push_back(min_ + i);
+  auto vals = std::make_shared<std::vector<int64_t>>();
+  vals->reserve(values.size());
+  for (size_t wIdx = 0; wIdx < numWords; ++wIdx) {
+    uint64_t w = words[wIdx];
+    const uint64_t baseU =
+        static_cast<uint64_t>(min_) + (static_cast<uint64_t>(wIdx) << 6);
+    while (w) {
+      vals->push_back(static_cast<int64_t>(
+          baseU + static_cast<uint64_t>(__builtin_ctzll(w))));
+      w &= (w - 1);
     }
   }
+  bitmask_ = std::move(bm);
+  values_ = std::move(vals);
 }
 
 BigintValuesUsingBitmask::BigintValuesUsingBitmask(
@@ -1302,6 +1311,7 @@ BigintValuesUsingBitmask::BigintValuesUsingBitmask(
     bool nullAllowed)
     : Filter(true, nullAllowed, FilterKind::kBigintValuesUsingBitmask),
       bitmask_(other.bitmask_),
+      numBits_(other.numBits_),
       values_(other.values_),
       min_(other.min_),
       max_(other.max_) {}
@@ -1310,11 +1320,12 @@ bool BigintValuesUsingBitmask::testInt64(int64_t value) const {
   if (value < min_ || value > max_) {
     return false;
   }
-  return bitmask_[value - min_];
+  return testBit(static_cast<size_t>(
+      static_cast<uint64_t>(value) - static_cast<uint64_t>(min_)));
 }
 
 const std::vector<int64_t>& BigintValuesUsingBitmask::values() const {
-  return values_;
+  return *values_;
 }
 
 bool BigintValuesUsingBitmask::testInt64Range(
@@ -1349,22 +1360,26 @@ BigintValuesUsingHashTable::BigintValuesUsingHashTable(
     bool nullAllowed)
     : Filter(true, nullAllowed, FilterKind::kBigintValuesUsingHashTable),
       min_(min),
-      max_(max),
-      values_(values) {
+      max_(max) {
   BOLT_CHECK(min < max, "min must be less than max");
   BOLT_CHECK(values.size() > 1, "values must contain at least 2 entries");
 
+  auto ht = std::make_shared<HashSet>();
+  ht->reserve(values.size());
   for (auto value : values) {
-    hashTable_.insert(value);
+    ht->insert(value);
   }
-  boost::sort::pdqsort(values_.begin(), values_.end());
+  auto vals = std::make_shared<std::vector<int64_t>>(values);
+  boost::sort::pdqsort(vals->begin(), vals->end());
+  hashTable_ = std::move(ht);
+  values_ = std::move(vals);
 }
 
 bool BigintValuesUsingHashTable::testInt64(int64_t value) const {
   if (value < min_ || value > max_) {
     return false;
   }
-  return hashTable_.contains(value);
+  return hashTable_->contains(value);
 }
 
 xsimd::batch_bool<int64_t> BigintValuesUsingHashTable::testValues(
@@ -1391,7 +1406,7 @@ xsimd::batch_bool<int64_t> BigintValuesUsingHashTable::testValues(
   return std::apply(
       [this](auto... args) {
         return xsimd::batch_bool<int64_t>{
-            (args >= min_ && args <= max_ && hashTable_.contains(args))...};
+            (args >= min_ && args <= max_ && hashTable_->contains(args))...};
       },
       values);
 }
@@ -1422,8 +1437,8 @@ bool BigintValuesUsingHashTable::testInt64Range(
   if (min > max_ || max < min_) {
     return false;
   }
-  auto it = std::lower_bound(values_.begin(), values_.end(), min);
-  assert(it != values_.end()); // min is already tested to be <= max_.
+  auto it = std::lower_bound(values_->begin(), values_->end(), min);
+  assert(it != values_->end()); // min is already tested to be <= max_.
   if (min == *it) {
     return true;
   }
@@ -2460,7 +2475,7 @@ std::unique_ptr<Filter> BigintValuesUsingHashTable::mergeWith(
         auto max = std::min(max_, range->upper());
 
         if (min <= max) {
-          for (int64_t v : values_) {
+          for (int64_t v : *values_) {
             if (range->testInt64(v)) {
               valuesToKeep.emplace_back(v);
             }
@@ -2500,9 +2515,9 @@ std::unique_ptr<Filter> BigintValuesUsingHashTable::mergeWith(
   }
 
   std::vector<int64_t> valuesToKeep;
-  valuesToKeep.reserve(values_.size());
+  valuesToKeep.reserve(values_->size());
 
-  for (int64_t v : hashTable_) {
+  for (int64_t v : *hashTable_) {
     if (other->testInt64(v)) {
       valuesToKeep.emplace_back(v);
     }
@@ -2552,9 +2567,12 @@ std::unique_ptr<Filter> BigintValuesUsingBitmask::mergeWith(
       for (const auto& range : otherMultiRange->ranges()) {
         auto min = std::max(min_, range->lower());
         auto max = std::min(max_, range->upper());
-        for (auto i = min; i <= max; ++i) {
-          if (bitmask_[i - min_] && range->testInt64(i)) {
-            valuesToKeep.push_back(i);
+        if (min <= max) {
+          auto it = std::lower_bound(values_->begin(), values_->end(), min);
+          for (; it != values_->end() && *it <= max; ++it) {
+            if (range->testInt64(*it)) {
+              valuesToKeep.push_back(*it);
+            }
           }
         }
       }
@@ -2579,9 +2597,12 @@ std::unique_ptr<Filter> BigintValuesUsingBitmask::mergeWith(
   bool bothNullAllowed = nullAllowed_ && other->testNull();
 
   std::vector<int64_t> valuesToKeep;
-  for (auto i = min; i <= max; ++i) {
-    if (bitmask_[i - min_] && other->testInt64(i)) {
-      valuesToKeep.push_back(i);
+  if (min <= max) {
+    auto it = std::lower_bound(values_->begin(), values_->end(), min);
+    for (; it != values_->end() && *it <= max; ++it) {
+      if (other->testInt64(*it)) {
+        valuesToKeep.push_back(*it);
+      }
     }
   }
   return createBigintValues(valuesToKeep, bothNullAllowed);
