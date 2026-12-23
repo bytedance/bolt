@@ -9933,4 +9933,417 @@ TEST_F(HashJoinTest, nullAwareSemiJoinWithLazyFilterInput) {
   }
 }
 
+TEST_F(HashJoinTest, combineSmallVectorsAfterFilter) {
+  auto probeVectors = makeBatches(3, [&](auto /*unused*/) {
+    return makeRowVector(
+        {"t0", "t1"},
+        {
+            makeFlatVector<int32_t>(
+                1'000, [](auto row) { return row; }, nullEvery(400)),
+            makeFlatVector<int64_t>(
+                1'000, [](auto row) { return row * 10; }, nullEvery(400)),
+        });
+  });
+
+  auto buildVectors = makeBatches(3, [&](auto /*unused*/) {
+    return makeRowVector(
+        {"u0", "u1"},
+        {
+            makeFlatVector<int32_t>(
+                1'000,
+                [](auto row) { return -100 + (row / 5); },
+                nullEvery(300)),
+            makeFlatVector<int64_t>(
+                1'000,
+                [](auto row) { return -1000 + (row / 5) * 10; },
+                nullEvery(300)),
+        });
+  });
+
+  std::shared_ptr<TempFilePath> probeFile = TempFilePath::create();
+  writeToFile(probeFile->getPath(), probeVectors);
+
+  std::shared_ptr<TempFilePath> buildFile = TempFilePath::create();
+  writeToFile(buildFile->getPath(), buildVectors);
+
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", buildVectors);
+  core::PlanNodeId probeScanId;
+  core::PlanNodeId buildScanId;
+  core::PlanNodeId joinNodeId;
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+
+  auto verifyJoin = [&](int maxExpectedVectors,
+                        core::JoinType joinType,
+                        const std::string& refQuery,
+                        bool nullAware = false,
+                        bool flipJoinSide = false) {
+    std::vector<std::string> output = {"t0", "t1"};
+    if (joinType == core::JoinType::kLeftSemiProject) {
+      output.emplace_back("match");
+    }
+    auto plan = PlanBuilder(planNodeIdGenerator)
+                    .tableScan(asRowType(probeVectors[0]->type()))
+                    .capturePlanNodeId(probeScanId)
+                    .hashJoin(
+                        {"t0"},
+                        {"u0"},
+                        PlanBuilder(planNodeIdGenerator)
+                            .tableScan(asRowType(buildVectors[0]->type()))
+                            .capturePlanNodeId(buildScanId)
+                            .planNode(),
+                        "(t1 + u1) % 3 = 0",
+                        output,
+                        joinType,
+                        nullAware)
+                    .capturePlanNodeId(joinNodeId)
+                    .planNode();
+
+    SplitInput splitInput = {
+        {probeScanId,
+         {exec::Split(makeHiveConnectorSplit(probeFile->getPath()))}},
+        {buildScanId,
+         {exec::Split(makeHiveConnectorSplit(buildFile->getPath()))}},
+    };
+    if (flipJoinSide) {
+      plan = flipJoinSides(plan);
+    }
+    HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
+        .numDrivers(numDrivers_)
+        .planNode(plan)
+        .inputSplits(splitInput)
+        .checkSpillStats(false)
+        .config(core::QueryConfig::kPreferredOutputBatchRows, "1000")
+        .referenceQuery(refQuery)
+        .verifier([&](const std::shared_ptr<Task>& task, bool /*unused*/) {
+          EXPECT_LE(
+              toPlanStats(task->taskStats()).at(joinNodeId).outputVectors,
+              maxExpectedVectors);
+        })
+        .run();
+  };
+
+  {
+    SCOPED_TRACE("inner join");
+    verifyJoin(
+        3,
+        core::JoinType::kInner,
+        "SELECT t0, t1 FROM t, u WHERE t0 = u0 AND (t1 + u1) % 3 = 0");
+  }
+  {
+    SCOPED_TRACE("full join");
+    verifyJoin(
+        8,
+        core::JoinType::kFull,
+        "SELECT t0, t1 FROM t FULL OUTER JOIN u ON t0 = u0 AND (t1 + u1) % 3 = 0");
+  }
+  {
+    SCOPED_TRACE("left join");
+    verifyJoin(
+        5,
+        core::JoinType::kLeft,
+        "SELECT t0, t1 FROM t LEFT JOIN u ON t0 = u0 AND (t1 + u1) % 3 = 0");
+  }
+  {
+    SCOPED_TRACE("semi project join");
+    verifyJoin(
+        3,
+        core::JoinType::kLeftSemiProject,
+        "SELECT t0, t1, EXISTS (SELECT u0 FROM u WHERE t0 = u0 AND (t1 + u1) % 3 = 0) FROM t");
+    verifyJoin(
+        3,
+        core::JoinType::kLeftSemiProject,
+        "SELECT t0, t1, t0 IN (SELECT u0 FROM u WHERE (t1 + u1) % 3 = 0) FROM t",
+        true);
+    verifyJoin(
+        3,
+        core::JoinType::kLeftSemiProject,
+        "SELECT t0, t1, EXISTS (SELECT u0 FROM u WHERE t0 = u0 AND (t1 + u1) % 3 = 0) FROM t",
+        false,
+        true);
+  }
+  {
+    SCOPED_TRACE("semi filter join");
+    verifyJoin(
+        3,
+        core::JoinType::kLeftSemiFilter,
+        "SELECT t0, t1 FROM t WHERE EXISTS (SELECT u0 FROM u WHERE t0 = u0 AND (t1 + u1) % 3 = 0)");
+    verifyJoin(
+        3,
+        core::JoinType::kLeftSemiFilter,
+        "SELECT t0, t1 FROM t WHERE EXISTS (SELECT u0 FROM u WHERE t0 = u0 AND (t1 + u1) % 3 = 0)",
+        false,
+        true);
+  }
+  {
+    SCOPED_TRACE("anti join");
+    verifyJoin(
+        3,
+        core::JoinType::kAnti,
+        "SELECT t0, t1 FROM t WHERE NOT EXISTS (SELECT * FROM u WHERE t0 = u0 AND (t1 + u1) % 3 = 0)");
+    verifyJoin(
+        3,
+        core::JoinType::kAnti,
+        "SELECT t0, t1 FROM t WHERE t0 NOT IN (SELECT u0 FROM u WHERE (t1 + u1) % 3 = 0)",
+        true);
+  }
+}
+
+/// Regression test for the dictionary vector corruption bug that caused
+/// Velox PR #12711 to revert PR #11739. Exercises RIGHT/LEFT/FULL/INNER JOIN
+/// with dictionary-encoded probe columns (including StringView and reversed
+/// bool filter column), duplicate build keys, small batch size to force
+/// multiple accumulation iterations, and a bare probe bool filter to exercise
+/// filterResult_[0] aliasing outputRowMapping_.
+TEST_F(HashJoinTest, outputBatchCombineWithDictionary) {
+  std::vector<RowVectorPtr> buildVectors = makeBatches(1, [&](auto) {
+    return makeRowVector(
+        {"u0", "u1", "u2"},
+        {
+            makeFlatVector<int32_t>(2'000, [](auto row) { return row % 500; }),
+            makeFlatVector<StringView>(
+                2'000,
+                [](auto row) {
+                  return StringView::makeInline(fmt::format("bv{}", row % 100));
+                }),
+            makeFlatVector<int64_t>(
+                2'000, [](auto row) { return row * 10; }, nullEvery(50)),
+        });
+  });
+
+  std::vector<RowVectorPtr> probeVectors = makeBatches(1, [&](auto) {
+    auto indices = makeIndices(3'000, [](auto row) { return row; });
+    auto reversedIndices =
+        makeIndices(3'000, [](auto row) { return 2'999 - row; });
+    return makeRowVector(
+        {"t0", "t1", "t2", "t3"},
+        {
+            wrapInDictionary(
+                indices,
+                3'000,
+                makeFlatVector<int32_t>(
+                    3'000, [](auto row) { return row % 700; })),
+            wrapInDictionary(
+                indices,
+                3'000,
+                makeFlatVector<StringView>(
+                    3'000,
+                    [](auto row) {
+                      return StringView::makeInline(
+                          fmt::format("pv{}", row % 200));
+                    })),
+            wrapInDictionary(
+                reversedIndices,
+                3'000,
+                makeFlatVector<int64_t>(
+                    3'000, [](auto row) { return row * 7; }, nullEvery(30))),
+            wrapInDictionary(
+                reversedIndices,
+                3'000,
+                makeFlatVector<bool>(
+                    3'000, [](auto row) { return row % 5 != 0; })),
+        });
+  });
+
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", buildVectors);
+
+  auto runTest = [&](core::JoinType joinType,
+                     const std::string& filter,
+                     const std::string& refQuery) {
+    HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
+        .numDrivers(numDrivers_)
+        .probeVectors(std::vector<RowVectorPtr>(probeVectors))
+        .buildVectors(std::vector<RowVectorPtr>(buildVectors))
+        .probeKeys({"t0"})
+        .buildKeys({"u0"})
+        .joinType(joinType)
+        .joinFilter(filter)
+        .joinOutputLayout({"t0", "t1", "u1"})
+        .config(core::QueryConfig::kPreferredOutputBatchRows, "100")
+        .referenceQuery(refQuery)
+        .checkSpillStats(false)
+        .run();
+  };
+
+  {
+    SCOPED_TRACE("right join with filter and string columns");
+    runTest(
+        core::JoinType::kRight,
+        "t3 AND (t2 + u2) % 7 = 0",
+        "SELECT t0, t1, u1 FROM t RIGHT JOIN u ON t0 = u0 AND t3 AND (t2 + u2) % 7 = 0");
+  }
+  {
+    SCOPED_TRACE("left join with filter and string columns");
+    runTest(
+        core::JoinType::kLeft,
+        "t3 AND (t2 + u2) % 7 = 0",
+        "SELECT t0, t1, u1 FROM t LEFT JOIN u ON t0 = u0 AND t3 AND (t2 + u2) % 7 = 0");
+  }
+  {
+    SCOPED_TRACE("full join with filter and string columns");
+    runTest(
+        core::JoinType::kFull,
+        "t3 AND (t2 + u2) % 7 = 0",
+        "SELECT t0, t1, u1 FROM t FULL OUTER JOIN u ON t0 = u0 AND t3 AND (t2 + u2) % 7 = 0");
+  }
+  {
+    SCOPED_TRACE("inner join with filter and string columns");
+    runTest(
+        core::JoinType::kInner,
+        "t3 AND (t2 + u2) % 7 = 0",
+        "SELECT t0, t1, u1 FROM t, u WHERE t0 = u0 AND t3 AND (t2 + u2) % 7 = 0");
+  }
+  {
+    SCOPED_TRACE("inner join with bare bool probe filter");
+    runTest(
+        core::JoinType::kInner,
+        "t3",
+        "SELECT t0, t1, u1 FROM t, u WHERE t0 = u0 AND t3");
+  }
+  {
+    SCOPED_TRACE("left join with bare bool probe filter");
+    runTest(
+        core::JoinType::kLeft,
+        "t3",
+        "SELECT t0, t1, u1 FROM t LEFT JOIN u ON t0 = u0 AND t3");
+  }
+}
+
+TEST_F(HashJoinTest, outputBatchCombineWithNullAwareLeftSemiProject) {
+  auto buildVectors = makeBatches(1, [&](auto) {
+    return makeRowVector(
+        {"u0", "u1"},
+        {
+            makeFlatVector<int32_t>(
+                2'000, [](auto row) { return row % 500; }, nullEvery(50)),
+            makeFlatVector<int64_t>(
+                2'000, [](auto row) { return row * 3; }, nullEvery(70)),
+        });
+  });
+
+  auto probeVectors = makeBatches(1, [&](auto) {
+    auto indices = makeIndices(3'000, [](auto row) { return row; });
+    return makeRowVector(
+        {"t0", "t1"},
+        {
+            wrapInDictionary(
+                indices,
+                3'000,
+                makeFlatVector<int32_t>(
+                    3'000, [](auto row) { return row % 700; })),
+            makeFlatVector<int64_t>(
+                3'000, [](auto row) { return row * 7; }, nullEvery(30)),
+        });
+  });
+
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", buildVectors);
+
+  HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
+      .numDrivers(numDrivers_)
+      .probeVectors(std::vector<RowVectorPtr>(probeVectors))
+      .buildVectors(std::vector<RowVectorPtr>(buildVectors))
+      .probeKeys({"t0"})
+      .buildKeys({"u0"})
+      .joinType(core::JoinType::kLeftSemiProject)
+      .nullAware(true)
+      .joinFilter("u0 IS NULL OR (t1 + u1) % 7 = 0")
+      .joinOutputLayout({"t0", "t1", "match"})
+      .config(core::QueryConfig::kPreferredOutputBatchRows, "100")
+      .referenceQuery(
+          "SELECT t0, t1, CASE WHEN EXISTS (SELECT 1 FROM u WHERE u0 = t0 AND "
+          "(u0 IS NULL OR (t1 + u1) % 7 = 0)) THEN true "
+          "WHEN EXISTS (SELECT 1 FROM u WHERE u0 IS NULL) THEN NULL "
+          "ELSE false END FROM t")
+      .checkSpillStats(false)
+      .run();
+}
+
+TEST_F(HashJoinTest, outputBatchCombineCarryoverBoundary) {
+  auto probeVectors = makeBatches(1, [&](auto) {
+    return makeRowVector(
+        {"t0", "t1"},
+        {
+            makeFlatVector<int32_t>(
+                60, [](auto row) { return row % 15; }, nullEvery(11)),
+            makeFlatVector<int64_t>(
+                60, [](auto row) { return row * 5; }, nullEvery(13)),
+        });
+  });
+
+  auto buildVectors = makeBatches(1, [&](auto) {
+    return makeRowVector(
+        {"u0", "u1"},
+        {
+            makeFlatVector<int32_t>(
+                60, [](auto row) { return row % 12; }, nullEvery(9)),
+            makeFlatVector<int64_t>(
+                60, [](auto row) { return row * 3; }, nullEvery(7)),
+        });
+  });
+
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", buildVectors);
+
+  for (const auto& batchRows : {"1", "2", "3", "7"}) {
+    SCOPED_TRACE(fmt::format("preferredOutputBatchRows={}", batchRows));
+    auto runCase = [&](core::JoinType joinType,
+                       bool nullAware,
+                       std::vector<std::string> outputLayout,
+                       const std::string& refQuery) {
+      HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
+          .numDrivers(numDrivers_)
+          .probeVectors(std::vector<RowVectorPtr>(probeVectors))
+          .buildVectors(std::vector<RowVectorPtr>(buildVectors))
+          .probeKeys({"t0"})
+          .buildKeys({"u0"})
+          .joinType(joinType)
+          .nullAware(nullAware)
+          .joinFilter("(t1 + u1) % 3 = 0")
+          .joinOutputLayout(std::move(outputLayout))
+          .config(core::QueryConfig::kPreferredOutputBatchRows, batchRows)
+          .referenceQuery(refQuery)
+          .checkSpillStats(false)
+          .run();
+    };
+
+    runCase(
+        core::JoinType::kLeft,
+        false,
+        {"t0", "t1"},
+        "SELECT t0, t1 FROM t LEFT JOIN u ON t0 = u0 AND (t1 + u1) % 3 = 0");
+    runCase(
+        core::JoinType::kFull,
+        false,
+        {"t0", "t1"},
+        "SELECT t0, t1 FROM t FULL OUTER JOIN u ON t0 = u0 AND (t1 + u1) % 3 = 0");
+    runCase(
+        core::JoinType::kAnti,
+        false,
+        {"t0", "t1"},
+        "SELECT t0, t1 FROM t WHERE NOT EXISTS (SELECT * FROM u WHERE t0 = u0 AND (t1 + u1) % 3 = 0)");
+    runCase(
+        core::JoinType::kAnti,
+        true,
+        {"t0", "t1"},
+        "SELECT t0, t1 FROM t WHERE t0 NOT IN (SELECT u0 FROM u WHERE (t1 + u1) % 3 = 0)");
+    runCase(
+        core::JoinType::kLeftSemiFilter,
+        false,
+        {"t0", "t1"},
+        "SELECT t0, t1 FROM t WHERE EXISTS (SELECT u0 FROM u WHERE t0 = u0 AND (t1 + u1) % 3 = 0)");
+    runCase(
+        core::JoinType::kLeftSemiProject,
+        false,
+        {"t0", "t1", "match"},
+        "SELECT t0, t1, EXISTS (SELECT u0 FROM u WHERE t0 = u0 AND (t1 + u1) % 3 = 0) FROM t");
+    runCase(
+        core::JoinType::kLeftSemiProject,
+        true,
+        {"t0", "t1", "match"},
+        "SELECT t0, t1, t0 IN (SELECT u0 FROM u WHERE (t1 + u1) % 3 = 0) FROM t");
+  }
+}
+
 } // namespace
