@@ -35,6 +35,9 @@
 #include "bolt/common/base/SimdUtil.h"
 #include "bolt/vector/TypeAliases.h"
 
+#include <algorithm>
+#include <cstring>
+#include <type_traits>
 #include <folly/Range.h>
 
 namespace bytedance::bolt::dwio::common {
@@ -96,12 +99,13 @@ static const uint32_t BITPACK_MASKS[] = {
 
 /// Copies bit fields starting at 'bitOffset'th bit of 'bits' into
 /// 'result'.  The indices of the fields are in 'rows' and their
-/// bit-width is 'bitWidth'.  'rowBias' is subtracted from each
-/// index in 'rows' before calculating the bit field's position. The
-/// bit fields are considered little endian. 'bufferEnd' is the address of the
-/// first undefined byte after the buffer containing the bits. If non-null,
-/// extra-wide memory accesses will not be used at thee end of the range to
-/// stay under 'bufferEnd'.
+/// bit-width is 'bitWidth'.  'rows' must satisfy the RowSet contract
+/// (non-negative, strictly increasing row indices without duplicates).
+/// 'rowBias' is subtracted from each index in 'rows' before calculating the
+/// bit field's position. The bit fields are considered little endian.
+/// 'bufferEnd' is the address of the first undefined byte after the buffer
+/// containing the bits. If non-null, extra-wide memory accesses will not be
+/// used at the end of the range to stay under 'bufferEnd'.
 template <typename T>
 void unpack(
     const uint64_t* FOLLY_NULLABLE bits,
@@ -174,29 +178,54 @@ static inline uint32_t unpackNaive(
     uint64_t numValues,
     uint8_t bitWidth,
     T* FOLLY_NONNULL& result) {
-  BOLT_CHECK(bitWidth >= 1 && bitWidth <= sizeof(T) * 8);
-  BOLT_CHECK(inputBufferLen * 8 >= bitWidth * numValues);
-
-  auto mask = BITPACK_MASKS[bitWidth];
-
-  uint64_t bitPosition = 0;
-  for (uint32_t i = 0; i < numValues; i++) {
-    T val = (*inputBits >> bitPosition) & mask;
-    bitPosition += bitWidth;
-    while (bitPosition > 8) {
-      inputBits++;
-      val |= (*inputBits << (8 - (bitPosition - bitWidth))) & mask;
-      bitPosition -= 8;
+  static_assert(
+      std::is_arithmetic_v<T> &&
+          !std::is_same_v<std::remove_cv_t<T>, bool> &&
+          sizeof(T) <= sizeof(uint64_t),
+      "unpackNaive supports non-bool arithmetic output types up to 64 bits");
+  BOLT_CHECK_LE(
+      static_cast<size_t>(bitWidth),
+      sizeof(T) * 8,
+      "bitWidth exceeds output element width");
+  if (bitWidth == 0) {
+    if (numValues > 0) {
+      std::fill_n(result, numValues, static_cast<T>(0));
+      result += numValues;
     }
-    result[i] = val;
+    return static_cast<uint32_t>(numValues);
   }
-  return numValues;
+  const uint64_t totalBits = static_cast<uint64_t>(bitWidth) * numValues;
+  BOLT_CHECK_GE(inputBufferLen, (totalBits + 7) >> 3);
+
+  const uint64_t mask = (bitWidth == 64) ? ~0ULL : bits::lowMask(bitWidth);
+  uint64_t bitPos = 0;
+  for (uint64_t i = 0; i < numValues; ++i) {
+    const size_t byteIdx = static_cast<size_t>(bitPos >> 3);
+    const uint32_t bitOff = static_cast<uint32_t>(bitPos & 7);
+    const size_t byteCount =
+        static_cast<size_t>((bitOff + static_cast<uint32_t>(bitWidth) + 7U) >> 3);
+    uint64_t lo = 0;
+    std::memcpy(
+        &lo,
+        inputBits + byteIdx,
+        std::min<size_t>(sizeof(uint64_t), byteCount));
+    uint64_t val = lo >> bitOff;
+    if (byteCount > sizeof(uint64_t)) {
+      // bitOff is in [1, 7] whenever bitWidth <= 64 and bitOff + bitWidth > 64.
+      const uint8_t hi = inputBits[byteIdx + sizeof(uint64_t)];
+      val |= static_cast<uint64_t>(hi) << (64 - bitOff);
+    }
+    result[i] = static_cast<T>(val & mask);
+    bitPos += bitWidth;
+  }
+  inputBits += (totalBits + 7) >> 3;
+  result += numValues;
+  return static_cast<uint32_t>(numValues);
 }
 
 #if XSIMD_WITH_AVX2
 
-// numValues number of uint16_t values with bitWidth in
-//  [1, 4] range.
+// numValues number of uint16_t values with bitWidth in [1, 4] range.
 static inline void unpack1to4(
     uint8_t bitWidth,
     const uint8_t* FOLLY_NONNULL& inputBuffer,
@@ -207,11 +236,11 @@ static inline void unpack1to4(
   uint64_t numBytesPerTime = (bitWidth * 16 + 7) / 8;
   uint64_t shift = bitWidth * 8;
   alignas(16) uint64_t intermediateValues[2];
-  auto writeEndOffset = outputBuffer + numValues;
 
-  // Process 2 * bitWidth bytes (16 values) a time.
-  while (outputBuffer + 16 <= writeEndOffset) {
-    uint64_t val = *reinterpret_cast<const uint64_t*>(inputBuffer);
+  // Process 2 * bitWidth bytes (16 values) at a time.
+  while (numValues >= 16) {
+    uint64_t val = 0;
+    std::memcpy(&val, inputBuffer, numBytesPerTime);
 
     intermediateValues[0] = _pdep_u64(val, pdepMask);
     intermediateValues[1] = _pdep_u64(val >> shift, pdepMask);
@@ -221,23 +250,24 @@ static inline void unpack1to4(
 
     inputBuffer += numBytesPerTime;
     outputBuffer += 16;
+    numValues -= 16;
   }
 
-  // Finish the last batch which has < 8 bytes. Now Process 8 values a time.
+  // Finish the remaining 8-value group without overflowing 16-byte output.
   uint64_t val = 0;
-  while (outputBuffer + 8 <= writeEndOffset) {
+  while (numValues >= 8) {
     std::memcpy(&val, inputBuffer, bitWidth);
 
     uint64_t intermediateValue = _pdep_u64(val, pdepMask);
-    __m256i result = _mm256_cvtepu8_epi16(_mm_loadl_epi64(
-        (reinterpret_cast<const __m128i*>(&intermediateValue))));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(outputBuffer), result);
+    __m128i result = _mm_cvtepu8_epi16(_mm_loadl_epi64(
+        reinterpret_cast<const __m128i*>(&intermediateValue)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(outputBuffer), result);
 
     inputBuffer += bitWidth;
     outputBuffer += 8;
+    numValues -= 8;
   }
 
-  numValues = writeEndOffset - outputBuffer;
   unpackNaive(
       inputBuffer,
       (bitWidth * numValues + 7) / 8,
@@ -247,9 +277,6 @@ static inline void unpack1to4(
 }
 
 // Unpack numValues number of uint16_t values with bitWidth in [5, 8] range.
-// Note that for bitWidth = 8, this solution is about the same as the simple
-// 8->16 lane width conversion solution without pdep on Intel i9 compiled by
-// clang.
 static inline void unpack5to8(
     const uint8_t bitWidth,
     const uint8_t* FOLLY_NONNULL& inputBuffer,
@@ -257,11 +284,10 @@ static inline void unpack5to8(
     uint16_t* FOLLY_NONNULL& outputBuffer) {
   uint64_t pdepMask = kPdepMask8[bitWidth];
 
-  auto writeEndOffset = outputBuffer + numValues;
   alignas(16) uint64_t intermediateValues[2];
 
-  // Process 2 * bitWidth bytes (16 values) a time.
-  while (outputBuffer + 16 <= writeEndOffset) {
+  // Process 2 * bitWidth bytes (16 values) at a time.
+  while (numValues >= 16) {
     uint64_t value1 = 0;
     std::memcpy(&value1, inputBuffer, bitWidth);
     intermediateValues[0] = _pdep_u64(value1, pdepMask);
@@ -276,24 +302,24 @@ static inline void unpack5to8(
 
     inputBuffer += bitWidth * 2;
     outputBuffer += 16;
+    numValues -= 16;
   }
 
-  // Finish the last batch which has < 16 bytes. Now Process bitWidth
-  // bytes (8 values) a time.
-  while (outputBuffer + 8 <= writeEndOffset) {
+  // Finish the remaining 8-value group without overflowing 16-byte output.
+  while (numValues >= 8) {
     uint64_t value = 0;
     std::memcpy(&value, inputBuffer, bitWidth);
     uint64_t intermediateValue = _pdep_u64(value, pdepMask);
 
-    __m256i result = _mm256_cvtepu8_epi16(_mm_loadl_epi64(
-        (reinterpret_cast<const __m128i*>(&intermediateValue))));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(outputBuffer), result);
+    __m128i result = _mm_cvtepu8_epi16(_mm_loadl_epi64(
+        reinterpret_cast<const __m128i*>(&intermediateValue)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(outputBuffer), result);
 
     inputBuffer += bitWidth;
     outputBuffer += 8;
+    numValues -= 8;
   }
 
-  numValues = writeEndOffset - outputBuffer;
   unpackNaive(
       inputBuffer,
       (bitWidth * numValues + 7) / 8,
@@ -307,42 +333,39 @@ static inline void unpack8_cast(
     const uint8_t* FOLLY_NONNULL& inputBuffer,
     uint64_t numValues,
     uint16_t* FOLLY_NONNULL& outputBuffer) {
-  auto writeEndOffset = outputBuffer + numValues;
-
   alignas(16) uint64_t vals[2];
 
-  // Process bitWidth bytes (16 values) a time.
-  while (outputBuffer + 16 <= writeEndOffset) {
-    vals[0] = *reinterpret_cast<const uint64_t*>(inputBuffer);
-    vals[1] = *reinterpret_cast<const uint64_t*>(inputBuffer + 8);
+  // Process 16 bytes (16 values) at a time.
+  while (numValues >= 16) {
+    std::memcpy(vals, inputBuffer, 16);
 
-    __m256i result = _mm256_cvtepu8_epi16(*((const __m128i*)vals));
+    __m256i result = _mm256_cvtepu8_epi16(
+        _mm_load_si128(reinterpret_cast<const __m128i*>(vals)));
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(outputBuffer), result);
 
     inputBuffer += 16;
     outputBuffer += 16;
+    numValues -= 16;
   }
 
-  // Finish the last batch which has < 16 bytes. Now process 8
-  // bytes (8 values) a time.
+  // Finish the remaining 8-value group without overflowing 16-byte output.
   uint64_t val = 0;
-  while (outputBuffer + 8 <= writeEndOffset) {
+  while (numValues >= 8) {
     std::memcpy(&val, inputBuffer, 8);
 
-    __m256i result =
-        _mm256_cvtepu8_epi16(_mm_loadl_epi64((const __m128i*)&val));
-    _mm256_storeu_si256(reinterpret_cast<__m256i*>(outputBuffer), result);
+    __m128i result =
+        _mm_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(&val)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(outputBuffer), result);
 
     inputBuffer += 8;
     outputBuffer += 8;
+    numValues -= 8;
   }
 
-  numValues = writeEndOffset - outputBuffer;
   unpackNaive(inputBuffer, numValues, numValues, 8, outputBuffer);
 }
 
-// Unpack numValues number of uint16_t values with bitWidth in {9, 11, 13,
-// 15}.
+// Unpack numValues number of uint16_t values with bitWidth in [9, 15].
 static inline void unpack9to15(
     const uint8_t bitWidth,
     const uint8_t* FOLLY_NONNULL& inputBuffer,
@@ -355,28 +378,25 @@ static inline void unpack9to15(
 
   uint8_t shift1 = bitWidth * 4;
   uint8_t shift2 = bytes1 * 8 - shift1;
-  uint64_t valueMask = (1L << shift1) - 1;
+  uint64_t valueMask = (1ULL << shift1) - 1ULL;
 
-  // Process bitWidth bytes (2 * 4 values) a time.
-  auto writeEndOffset = outputBuffer + numValues;
-  while (outputBuffer + 8 <= writeEndOffset) {
-    // Process the first part of bytes1 bytes.
+  // Process bitWidth bytes (2 * 4 values) at a time.
+  while (numValues >= 8) {
     uint64_t value1 = 0;
     std::memcpy(&value1, inputBuffer, bytes1);
-    *reinterpret_cast<uint64_t*>(outputBuffer) =
-        _pdep_u64(value1 & valueMask, pdepMask);
+    uint64_t out0 = _pdep_u64(value1 & valueMask, pdepMask);
+    std::memcpy(outputBuffer, &out0, sizeof(out0));
 
-    // Process the second part of bytes2 bytes.
     uint64_t value2 = 0;
     std::memcpy(&value2, inputBuffer + bytes1, bytes2);
-    *reinterpret_cast<uint64_t*>(outputBuffer + 4) =
-        _pdep_u64((value1 >> shift1) | (value2 << shift2), pdepMask);
+    uint64_t out1 = _pdep_u64((value1 >> shift1) | (value2 << shift2), pdepMask);
+    std::memcpy(outputBuffer + 4, &out1, sizeof(out1));
 
     inputBuffer += bitWidth;
     outputBuffer += 8;
+    numValues -= 8;
   }
 
-  numValues = writeEndOffset - outputBuffer;
   unpackNaive(
       inputBuffer,
       (bitWidth * numValues + 7) / 8,
@@ -385,19 +405,21 @@ static inline void unpack9to15(
       outputBuffer);
 }
 
-// Unpack numValues number of uint16_t values with bitWidth = 16
+// Unpack numValues number of uint16_t values with bitWidth = 16.
 static inline void unpack16(
     const uint8_t* FOLLY_NONNULL& inputBuffer,
     uint64_t numValues,
     uint16_t* FOLLY_NONNULL& outputBuffer) {
   uint64_t numBytes = numValues * 2;
-  std::memcpy(outputBuffer, inputBuffer, numBytes);
+  if (numBytes > 0) {
+    std::memcpy(outputBuffer, inputBuffer, numBytes);
+  }
 
   inputBuffer += numBytes;
-  outputBuffer += numBytes;
+  outputBuffer += numValues;
 }
 
-// Unpack numValues number of uint32_t values with bitWidth in [5, 8] range.
+// Unpack numValues number of uint32_t values with bitWidth in [1, 7] range.
 static inline void unpack1to7(
     uint8_t bitWidth,
     const uint8_t* FOLLY_NONNULL& inputBuffer,
@@ -405,11 +427,10 @@ static inline void unpack1to7(
     uint32_t* FOLLY_NONNULL& outputBuffer) {
   uint64_t pdepMask = kPdepMask8[bitWidth];
 
-  auto writeEndOffset = outputBuffer + numValues;
-
-  // Process bitWidth bytes (8 values) a time.
-  while (outputBuffer + 8 <= writeEndOffset) {
-    uint64_t val = *reinterpret_cast<const uint64_t*>(inputBuffer);
+  // Process bitWidth bytes (8 values) at a time.
+  while (numValues >= 8) {
+    uint64_t val = 0;
+    std::memcpy(&val, inputBuffer, bitWidth);
 
     uint64_t intermediateVal = _pdep_u64(val, pdepMask);
     __m256i result = _mm256_cvtepu8_epi32(
@@ -418,9 +439,9 @@ static inline void unpack1to7(
 
     inputBuffer += bitWidth;
     outputBuffer += 8;
+    numValues -= 8;
   }
 
-  numValues = writeEndOffset - outputBuffer;
   unpackNaive(
       inputBuffer,
       (bitWidth * numValues + 7) / 8,
@@ -429,20 +450,19 @@ static inline void unpack1to7(
       outputBuffer);
 }
 
-// Unpack numValues number of uint32_t values with bitWidth in [5, 8] range.
+// Unpack numValues number of uint32_t values with bitWidth in [1, 7] range.
 static inline void unpack1to7_shuffle(
     uint8_t bitWidth,
     const uint8_t* FOLLY_NONNULL& inputBuffer,
     uint64_t numValues,
     uint32_t* FOLLY_NONNULL& outputBuffer) {
   uint64_t pdepMask = kPdepMask8[bitWidth];
-
-  auto writeEndOffset = outputBuffer + numValues;
   __m256i mask = _mm256_set_epi32(0, 1, 2, 3, 0, 1, 2, 3);
 
-  // Process bitWidth bytes (8 values) a time.
-  while (outputBuffer + 8 <= writeEndOffset) {
-    uint64_t val = *reinterpret_cast<const uint64_t*>(inputBuffer);
+  // Process bitWidth bytes (8 values) at a time.
+  while (numValues >= 8) {
+    uint64_t val = 0;
+    std::memcpy(&val, inputBuffer, bitWidth);
 
     uint64_t intermediateVal = _pdep_u64(val, pdepMask);
 
@@ -452,9 +472,9 @@ static inline void unpack1to7_shuffle(
 
     inputBuffer += bitWidth;
     outputBuffer += 8;
+    numValues -= 8;
   }
 
-  numValues = writeEndOffset - outputBuffer;
   unpackNaive(
       inputBuffer,
       (bitWidth * numValues + 7) / 8,
@@ -468,20 +488,19 @@ static inline void unpack8(
     const uint8_t* FOLLY_NONNULL& inputBuffer,
     uint64_t numValues,
     uint32_t* FOLLY_NONNULL& outputBuffer) {
-  auto writeEndOffset = outputBuffer + numValues;
-
-  // Process 8 bytes (8 values) a time.
-  while (outputBuffer + 8 <= writeEndOffset) {
-    uint64_t value = *(reinterpret_cast<const uint64_t*>(inputBuffer));
+  // Process 8 bytes (8 values) at a time.
+  while (numValues >= 8) {
+    uint64_t value;
+    std::memcpy(&value, inputBuffer, sizeof(value));
     __m128i packed = _mm_set_epi64x(0, value);
     __m256i result = _mm256_cvtepu8_epi32(packed);
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(outputBuffer), result);
 
     inputBuffer += 8;
     outputBuffer += 8;
+    numValues -= 8;
   }
 
-  numValues = writeEndOffset - outputBuffer;
   unpackNaive(inputBuffer, numValues, numValues, 8, outputBuffer);
 }
 
@@ -499,10 +518,8 @@ static inline void unpack9to15(
   alignas(16) uint64_t values[2] = {0, 0};
   alignas(16) uint64_t intermediateValues[2];
 
-  auto writeEndOffset = outputBuffer + numValues;
-
-  // Process bitWidth bytes (8 values) a time.
-  while (outputBuffer + 8 <= writeEndOffset) {
+  // Process bitWidth bytes (8 values) at a time.
+  while (numValues >= 8) {
     std::memcpy(values, inputBuffer, bitWidth);
 
     intermediateValues[0] = _pdep_u64(values[0], pdepMask);
@@ -515,9 +532,9 @@ static inline void unpack9to15(
 
     inputBuffer += bitWidth;
     outputBuffer += 8;
+    numValues -= 8;
   }
 
-  numValues = writeEndOffset - outputBuffer;
   unpackNaive(
       inputBuffer,
       (bitWidth * numValues + 7) / 8,
@@ -531,19 +548,17 @@ static inline void unpack16(
     const uint8_t* FOLLY_NONNULL& inputBuffer,
     uint64_t numValues,
     uint32_t* FOLLY_NONNULL& outputBuffer) {
-  auto writeEndOffset = outputBuffer + numValues;
-
-  // Process 16 bytes (8 values) a time.
-  while (outputBuffer + 8 <= writeEndOffset) {
+  // Process 16 bytes (8 values) at a time.
+  while (numValues >= 8) {
     __m256i result = _mm256_cvtepu16_epi32(
         _mm_loadu_si128(reinterpret_cast<const __m128i*>(inputBuffer)));
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(outputBuffer), result);
 
     inputBuffer += 16;
     outputBuffer += 8;
+    numValues -= 8;
   }
 
-  numValues = writeEndOffset - outputBuffer;
   unpackNaive(inputBuffer, 2 * numValues, numValues, 16, outputBuffer);
 }
 
@@ -563,25 +578,26 @@ static inline void unpack17to21(
 
   alignas(16) uint64_t values[4] = {0, 0, 0, 0};
 
-  auto writeEndOffset = outputBuffer + numValues;
-
-  // Process bitWidth bytes (8 values) a time.
-  while (outputBuffer + 8 <= writeEndOffset) {
+  // Process bitWidth bytes (8 values) at a time.
+  while (numValues >= 8) {
     std::memcpy(values, inputBuffer, bitWidth);
 
-    *reinterpret_cast<uint64_t*>(outputBuffer) = _pdep_u64(values[0], pdepMask);
-    *(reinterpret_cast<uint64_t*>(outputBuffer) + 1) = _pdep_u64(
+    uint64_t out0 = _pdep_u64(values[0], pdepMask);
+    uint64_t out1 = _pdep_u64(
         (values[0] >> rightShift1) | (values[1] << leftShift1), pdepMask);
-    *(reinterpret_cast<uint64_t*>(outputBuffer) + 2) =
-        _pdep_u64(values[1] >> rightShift2, pdepMask);
-    *(reinterpret_cast<uint64_t*>(outputBuffer) + 3) = _pdep_u64(
+    uint64_t out2 = _pdep_u64(values[1] >> rightShift2, pdepMask);
+    uint64_t out3 = _pdep_u64(
         (values[1] >> rightShift3) | (values[2] << leftShift3), pdepMask);
+    std::memcpy(outputBuffer + 0, &out0, sizeof(out0));
+    std::memcpy(outputBuffer + 2, &out1, sizeof(out1));
+    std::memcpy(outputBuffer + 4, &out2, sizeof(out2));
+    std::memcpy(outputBuffer + 6, &out3, sizeof(out3));
 
     inputBuffer += bitWidth;
     outputBuffer += 8;
+    numValues -= 8;
   }
 
-  numValues = writeEndOffset - outputBuffer;
   unpackNaive(
       inputBuffer,
       (bitWidth * numValues + 7) / 8,
@@ -607,25 +623,27 @@ static inline void unpack22to31(
 
   alignas(16) uint64_t values[4] = {0, 0, 0, 0};
 
-  auto writeEndOffset = outputBuffer + numValues;
-
-  // Process bitWidth bytes (8 values) a time.
-  while (outputBuffer + 8 <= writeEndOffset) {
+  // Process bitWidth bytes (8 values) at a time.
+  while (numValues >= 8) {
     std::memcpy(values, inputBuffer, bitWidth);
 
-    *reinterpret_cast<uint64_t*>(outputBuffer) = _pdep_u64(values[0], pdepMask);
-    *(reinterpret_cast<uint64_t*>(outputBuffer) + 1) = _pdep_u64(
+    uint64_t out0 = _pdep_u64(values[0], pdepMask);
+    uint64_t out1 = _pdep_u64(
         (values[1] << leftShift1) | (values[0] >> rightShift1), pdepMask);
-    *(reinterpret_cast<uint64_t*>(outputBuffer) + 2) = _pdep_u64(
+    uint64_t out2 = _pdep_u64(
         (values[2] << leftShift2) | (values[1] >> rightShift2), pdepMask);
-    *(reinterpret_cast<uint64_t*>(outputBuffer) + 3) = _pdep_u64(
+    uint64_t out3 = _pdep_u64(
         (values[3] << leftShift3) | (values[2] >> rightShift3), pdepMask);
+    std::memcpy(outputBuffer + 0, &out0, sizeof(out0));
+    std::memcpy(outputBuffer + 2, &out1, sizeof(out1));
+    std::memcpy(outputBuffer + 4, &out2, sizeof(out2));
+    std::memcpy(outputBuffer + 6, &out3, sizeof(out3));
 
     inputBuffer += bitWidth;
     outputBuffer += 8;
+    numValues -= 8;
   }
 
-  numValues = writeEndOffset - outputBuffer;
   unpackNaive(
       inputBuffer,
       (bitWidth * numValues + 7) / 8,
@@ -634,13 +652,15 @@ static inline void unpack22to31(
       outputBuffer);
 }
 
-// Unpack numValues number of uint16_t values with bitWidth = 16
+// Unpack numValues number of uint32_t values with bitWidth = 32.
 static inline void unpack32(
     const uint8_t* FOLLY_NONNULL& inputBuffer,
     uint64_t numValues,
     uint32_t* FOLLY_NONNULL& outputBuffer) {
   uint64_t numBytes = numValues * 4;
-  std::memcpy(outputBuffer, inputBuffer, numBytes);
+  if (numBytes > 0) {
+    std::memcpy(outputBuffer, inputBuffer, numBytes);
+  }
 
   inputBuffer += numBytes;
   outputBuffer += numValues;
@@ -655,25 +675,29 @@ inline void unpack<uint8_t>(
     uint64_t numValues,
     uint8_t bitWidth,
     uint8_t* FOLLY_NONNULL& result) {
-  BOLT_CHECK(bitWidth >= 1 && bitWidth <= 8);
-  BOLT_CHECK(inputBufferLen * 8 >= bitWidth * numValues);
+  BOLT_CHECK_LE(bitWidth, 8);
+  if (bitWidth == 0) {
+    unpackNaive<uint8_t>(inputBits, inputBufferLen, numValues, 0, result);
+    return;
+  }
+  const uint64_t totalBits = static_cast<uint64_t>(bitWidth) * numValues;
+  BOLT_CHECK_GE(inputBufferLen, (totalBits + 7) >> 3);
 
 #if XSIMD_WITH_AVX2
 
   uint64_t mask = kPdepMask8[bitWidth];
-  auto writeEndOffset = result + numValues;
 
-  // Process bitWidth bytes (8 values) a time. Note that for bitWidth 8, the
-  // performance of direct memcpy is about the same as this solution.
-  while (result + 8 <= writeEndOffset) {
-    // Using memcpy() here may result in non-optimized loops by clong.
-    uint64_t val = *reinterpret_cast<const uint64_t*>(inputBits);
-    *(reinterpret_cast<uint64_t*>(result)) = _pdep_u64(val, mask);
+  // Process bitWidth bytes (8 values) at a time.
+  while (numValues >= 8) {
+    uint64_t val = 0;
+    std::memcpy(&val, inputBits, bitWidth);
+    uint64_t unpacked = _pdep_u64(val, mask);
+    std::memcpy(result, &unpacked, sizeof(unpacked));
     inputBits += bitWidth;
     result += 8;
+    numValues -= 8;
   }
 
-  numValues = writeEndOffset - result;
   unpackNaive(
       inputBits, (bitWidth * numValues + 7) / 8, numValues, bitWidth, result);
 
@@ -691,8 +715,13 @@ inline void unpack<uint16_t>(
     uint64_t numValues,
     uint8_t bitWidth,
     uint16_t* FOLLY_NONNULL& result) {
-  BOLT_CHECK(bitWidth >= 1 && bitWidth <= 16);
-  BOLT_CHECK(inputBufferLen * 8 >= bitWidth * numValues);
+  BOLT_CHECK_LE(bitWidth, 16);
+  if (bitWidth == 0) {
+    unpackNaive<uint16_t>(inputBits, inputBufferLen, numValues, 0, result);
+    return;
+  }
+  const uint64_t totalBits = static_cast<uint64_t>(bitWidth) * numValues;
+  BOLT_CHECK_GE(inputBufferLen, (totalBits + 7) >> 3);
 
 #if XSIMD_WITH_AVX2
 
@@ -740,8 +769,13 @@ inline void unpack<uint32_t>(
     uint64_t numValues,
     uint8_t bitWidth,
     uint32_t* FOLLY_NONNULL& result) {
-  BOLT_CHECK(bitWidth >= 1 && bitWidth <= 32);
-  BOLT_CHECK(inputBufferLen * 8 >= bitWidth * numValues);
+  BOLT_CHECK_LE(bitWidth, 32);
+  if (bitWidth == 0) {
+    unpackNaive<uint32_t>(inputBits, inputBufferLen, numValues, 0, result);
+    return;
+  }
+  const uint64_t totalBits = static_cast<uint64_t>(bitWidth) * numValues;
+  BOLT_CHECK_GE(inputBufferLen, (totalBits + 7) >> 3);
 
 #if XSIMD_WITH_AVX2
 
@@ -806,6 +840,30 @@ inline void unpack<uint32_t>(
 // Loads a bit field from 'ptr' + bitOffset for up to 'bitWidth' bits. makes
 // sure not to access bytes past lastSafeWord + 7. The definition is put here
 // because it's inlined.
+inline uint64_t safeLoadBitsFromEnd(
+    const char* FOLLY_NONNULL ptr,
+    int32_t bitOffset,
+    uint8_t bitWidth,
+    const char* FOLLY_NONNULL bufferEnd) {
+  BOLT_DCHECK_GE(7, bitOffset);
+  BOLT_DCHECK_GE(56, bitWidth);
+  const size_t avail = ptr < bufferEnd
+      ? static_cast<size_t>(bufferEnd - ptr)
+      : 0;
+  if (FOLLY_LIKELY(avail >= sizeof(uint64_t))) {
+    uint64_t word;
+    std::memcpy(&word, ptr, sizeof(word));
+    return word >> bitOffset;
+  }
+  const size_t byteWidth = static_cast<size_t>(
+      bytedance::bolt::bits::roundUp(bitOffset + bitWidth, 8) / 8);
+  uint64_t word = 0;
+  if (byteWidth > 0) {
+    std::memcpy(&word, ptr, byteWidth);
+  }
+  return word >> bitOffset;
+}
+
 inline uint64_t safeLoadBits(
     const char* FOLLY_NONNULL ptr,
     int32_t bitOffset,
@@ -813,14 +871,18 @@ inline uint64_t safeLoadBits(
     const char* FOLLY_NONNULL lastSafeWord) {
   BOLT_DCHECK_GE(7, bitOffset);
   BOLT_DCHECK_GE(56, bitWidth);
-  if (ptr < lastSafeWord) {
-    return *reinterpret_cast<const uint64_t*>(ptr) >> bitOffset;
+  if (ptr <= lastSafeWord) {
+    uint64_t word;
+    std::memcpy(&word, ptr, sizeof(word));
+    return word >> bitOffset;
   }
-  int32_t byteWidth =
-      bytedance::bolt::bits::roundUp(bitOffset + bitWidth, 8) / 8;
-  return bytedance::bolt::bits::loadPartialWord(
-             reinterpret_cast<const uint8_t*>(ptr), byteWidth) >>
-      bitOffset;
+  const size_t byteWidth = static_cast<size_t>(
+      bytedance::bolt::bits::roundUp(bitOffset + bitWidth, 8) / 8);
+  uint64_t word = 0;
+  if (byteWidth > 0) {
+    std::memcpy(&word, ptr, byteWidth);
+  }
+  return word >> bitOffset;
 }
 
 } // namespace bytedance::bolt::dwio::common

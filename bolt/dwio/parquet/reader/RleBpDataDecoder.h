@@ -68,6 +68,10 @@ class RleBpDataDecoder : public bytedance::bolt::parquet::RleBpDecoder {
 
   template <bool hasNulls, typename Visitor>
   void readWithVisitor(const uint64_t* FOLLY_NULLABLE nulls, Visitor visitor) {
+    BOLT_CHECK_EQ(
+        numRemainingUnpackedValues_,
+        0,
+        "RleBpDataDecoder::readWithVisitor() cannot be interleaved with buffered next() state");
     if (dwio::common::useFastPath<Visitor, hasNulls>(visitor)) {
       fastPath<hasNulls>(nulls, visitor);
       return;
@@ -114,7 +118,7 @@ class RleBpDataDecoder : public bytedance::bolt::parquet::RleBpDecoder {
     }
   }
 
- private:
+ protected:
   template <bool hasNulls, typename Visitor>
   void fastPath(const uint64_t* FOLLY_NULLABLE nulls, Visitor& visitor) {
     constexpr bool hasFilter =
@@ -187,8 +191,10 @@ class RleBpDataDecoder : public bytedance::bolt::parquet::RleBpDecoder {
       typename Visitor::DataType* FOLLY_NONNULL values,
       int32_t& numValues,
       Visitor& visitor) {
-    auto numBits = bitOffset_ +
-        (rows[rowIndex + numRows - 1] + 1 - currentRow) * bitWidth_;
+    const uint64_t numBits = static_cast<uint64_t>(bitOffset_) +
+        static_cast<uint64_t>(rows[rowIndex + numRows - 1] + 1 - currentRow) *
+            static_cast<uint64_t>(bitWidth_);
+    checkBitPackedBytesAvailable(numBits);
 
     using TValues = typename std::remove_reference<decltype(values[0])>::type;
     using TIndex = typename std::make_signed_t<
@@ -202,7 +208,7 @@ class RleBpDataDecoder : public bytedance::bolt::parquet::RleBpDecoder {
         super::bufferEnd_,
         reinterpret_cast<TIndex*>(values) + numValues);
     super::bufferStart_ += numBits >> 3;
-    bitOffset_ = numBits & 7;
+    bitOffset_ = static_cast<int8_t>(numBits & 7);
     visitor.template processRun<hasFilter, hasHook, scatter>(
         values + numValues,
         numRows,
@@ -222,20 +228,27 @@ class RleBpDataDecoder : public bytedance::bolt::parquet::RleBpDecoder {
       int32_t numRows,
       int32_t currentRow) {
     DCHECK_LT(rowIndex, numRows);
+    const uint64_t rowsLeft = static_cast<uint64_t>(numRows - rowIndex);
     if (dense) {
-      auto left = std::min<int32_t>(remainingValues_, numRows - rowIndex);
+      const int32_t left =
+          static_cast<int32_t>(std::min<uint64_t>(remainingValues_, rowsLeft));
       return std::make_pair(left, left);
     }
-    if (rows[rowIndex] - currentRow >= remainingValues_) {
+    if (static_cast<uint64_t>(rows[rowIndex] - currentRow) >=
+        remainingValues_) {
       return std::make_pair(0, 0);
     }
-    if (rows[numRows - 1] - currentRow < remainingValues_) {
+    if (static_cast<uint64_t>(rows[numRows - 1] - currentRow) <
+        remainingValues_) {
       return std::pair(numRows - rowIndex, rows[numRows - 1] - currentRow + 1);
     }
-    auto range = folly::Range<const int32_t*>(
-        rows + rowIndex,
-        std::min<int32_t>(remainingValues_, numRows - rowIndex));
-    auto endOfRun = currentRow + remainingValues_;
+    const size_t rangeLen =
+        static_cast<size_t>(std::min<uint64_t>(remainingValues_, rowsLeft));
+    auto range = folly::Range<const int32_t*>(rows + rowIndex, rangeLen);
+    const uint64_t endOfRun64 =
+        static_cast<uint64_t>(currentRow) + remainingValues_;
+    const int32_t endOfRun = static_cast<int32_t>(std::min<uint64_t>(
+        endOfRun64, static_cast<uint64_t>(std::numeric_limits<int32_t>::max())));
     auto bound = std::lower_bound(range.begin(), range.end(), endOfRun);
     return std::make_pair(bound - range.begin(), bound[-1] - currentRow + 1);
   }
@@ -299,34 +312,44 @@ class RleBpDataDecoder : public bytedance::bolt::parquet::RleBpDecoder {
     }
   }
 
-  // Loads a bit field from 'ptr' + bitOffset for up to 'bitWidth' bits. makes
-  // sure not to access bytes past lastSafeWord + 7.
+ protected:
+  // Loads a bit field from 'ptr' + bitOffset for up to 'bitWidth' bits,
+  // checking remaining bytes against bufferEnd and avoiding unaligned loads.
   static inline uint64_t safeLoadBits(
       const char* FOLLY_NONNULL ptr,
       int32_t bitOffset,
       uint8_t bitWidth,
-      const char* FOLLY_NONNULL lastSafeWord) {
+      const char* FOLLY_NONNULL bufferEnd) {
     BOLT_DCHECK_GE(7, bitOffset);
     BOLT_DCHECK_GE(56, bitWidth);
-    if (ptr < lastSafeWord) {
-      return *reinterpret_cast<const uint64_t*>(ptr) >> bitOffset;
+    const size_t avail = ptr < bufferEnd
+        ? static_cast<size_t>(bufferEnd - ptr)
+        : 0;
+    const size_t byteWidth =
+        static_cast<size_t>(bits::roundUp(bitOffset + bitWidth, 8) / 8);
+    BOLT_CHECK_GE(avail, byteWidth);
+    if (FOLLY_LIKELY(avail >= sizeof(uint64_t))) {
+      uint64_t word;
+      std::memcpy(&word, ptr, sizeof(word));
+      return word >> bitOffset;
     }
-    const int32_t byteWidth = bits::roundUp(bitOffset + bitWidth, 8) / 8;
-    return bits::loadPartialWord(
-               reinterpret_cast<const uint8_t*>(ptr), byteWidth) >>
-        bitOffset;
+    uint64_t word = 0;
+    if (byteWidth > 0) {
+      std::memcpy(&word, ptr, byteWidth);
+    }
+    return word >> bitOffset;
   }
 
-  // Reads one value of 'bitWithd_' bits and advances the position.
+  // Reads one value of 'bitWidth_' bits and advances the position.
   int64_t readBitField() {
-    auto value =
+    const uint64_t value =
         safeLoadBits(
-            super::bufferStart_, bitOffset_, bitWidth_, lastSafeWord_) &
+            super::bufferStart_, bitOffset_, bitWidth_, super::bufferEnd_) &
         bitMask_;
     bitOffset_ += bitWidth_;
     super::bufferStart_ += bitOffset_ >> 3;
     bitOffset_ &= 7;
-    return value;
+    return static_cast<int64_t>(value);
   }
 };
 
