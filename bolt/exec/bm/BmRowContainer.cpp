@@ -18,6 +18,10 @@
 
 #include "bolt/common/base/Exceptions.h"
 
+#include <folly/Likely.h>
+
+#include <cstring>
+
 namespace bytedance::bolt::exec::bm {
 namespace {
 
@@ -38,10 +42,20 @@ BmRowContainer::BmRowContainer(
     uint32_t rowBlockSize,
     uint32_t heapBlockSize,
     std::shared_ptr<memory::MemoryPool> allocationPool,
-    uint64_t chunkHeapTargetBytes)
+    uint64_t chunkHeapTargetBytes,
+    bool hasNextRowPointer,
+    bool hasProbedFlag,
+    bool hasCachedHash)
     : types_(std::move(types)),
       numKeyColumns_(numKeyColumns),
-      layout_(types_, nullable, numKeyColumns, rowBlockSize),
+      layout_(
+          types_,
+          nullable,
+          numKeyColumns,
+          rowBlockSize,
+          {.nextRowPointer = hasNextRowPointer,
+           .probedFlag = hasProbedFlag,
+           .cachedHash = hasCachedHash}),
       bufferManager_(std::move(bufferManager)),
       allocationPool_(
           allocationPool != nullptr ? std::move(allocationPool)
@@ -78,6 +92,39 @@ RowWriteContext BmRowContainer::appendRow(PartitionId partition) {
     context.recordedHeapBlock_ = heap.id;
   }
   return context;
+}
+
+void BmRowContainer::appendResidentRows(
+    folly::Range<const char* const*> rows,
+    PartitionId partition) {
+  if (rows.empty()) {
+    return;
+  }
+  auto& segment = segments_.activeSegment(partition);
+  const bool hasNext = layout_.hasNextRowPointer();
+  const auto nextOffset = hasNext ? layout_.nextRowPointerOffset() : 0;
+  const bool hasProbed = layout_.hasProbedFlag();
+  const auto probedByte = hasProbed ? layout_.probedFlagByteOffset() : 0;
+  const auto probedClearMask =
+      hasProbed ? static_cast<char>(~layout_.probedFlagMask()) : char{0};
+  const bool checkHeapSeal =
+      chunkHeapTargetBytes_ != 0 && !layout_.variableColumns().empty();
+  for (const auto* source : rows) {
+    BOLT_CHECK_NOT_NULL(source);
+    auto* target = rowCopier_.copyRowToSegment(segment, source);
+    if (hasNext) {
+      char* next = nullptr;
+      std::memcpy(target + nextOffset, &next, sizeof(next));
+    }
+    if (hasProbed) {
+      target[probedByte] &= probedClearMask;
+    }
+    if (FOLLY_UNLIKELY(
+            checkHeapSeal && segment.writeCursor.chunk->sealRequested)) {
+      segments_.sealChunkAtBatchBoundary(segment);
+    }
+  }
+  segments_.sealChunkAtBatchBoundary(segment);
 }
 
 } // namespace bytedance::bolt::exec::bm
