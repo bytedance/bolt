@@ -26,6 +26,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -91,6 +92,12 @@ struct ColumnStorePlan {
   StoreValueFn storeFn{nullptr};
 };
 
+struct BmJoinMetadataOptions {
+  bool nextRowPointer{false};
+  bool probedFlag{false};
+  bool cachedHash{false};
+};
+
 // Computes the fixed row layout used by BmRowContainer. This class owns no row
 // memory; it only describes offsets, widths, and null-bit placement.
 class BmRowLayout {
@@ -101,7 +108,8 @@ class BmRowLayout {
       const std::vector<TypePtr>& types,
       const std::vector<bool>& nullable,
       uint32_t numKeyColumns,
-      uint32_t rowBlockSize);
+      uint32_t rowBlockSize,
+      BmJoinMetadataOptions joinMetadata = {});
 
   FOLLY_ALWAYS_INLINE const ColumnLayout& column(int32_t column) const {
     return columns_[column];
@@ -124,6 +132,40 @@ class BmRowLayout {
     return fixedRowSize_;
   }
 
+  FOLLY_ALWAYS_INLINE bool hasNextRowPointer() const {
+    return joinMetadata_.nextRowPointerOffset !=
+        JoinMetadataLayout::kAbsentOffset;
+  }
+
+  FOLLY_ALWAYS_INLINE bool hasProbedFlag() const {
+    return joinMetadata_.probedFlagBitOffset !=
+        JoinMetadataLayout::kAbsentOffset;
+  }
+
+  FOLLY_ALWAYS_INLINE bool hasCachedHash() const {
+    return joinMetadata_.cachedHashOffset != JoinMetadataLayout::kAbsentOffset;
+  }
+
+  FOLLY_ALWAYS_INLINE uint32_t nextRowPointerOffset() const {
+    BOLT_DCHECK(hasNextRowPointer());
+    return joinMetadata_.nextRowPointerOffset;
+  }
+
+  FOLLY_ALWAYS_INLINE uint32_t probedFlagByteOffset() const {
+    BOLT_DCHECK(hasProbedFlag());
+    return joinMetadata_.probedFlagBitOffset / 8;
+  }
+
+  FOLLY_ALWAYS_INLINE uint8_t probedFlagMask() const {
+    BOLT_DCHECK(hasProbedFlag());
+    return static_cast<uint8_t>(1u << (joinMetadata_.probedFlagBitOffset & 7));
+  }
+
+  FOLLY_ALWAYS_INLINE uint32_t cachedHashOffset() const {
+    BOLT_DCHECK(hasCachedHash());
+    return joinMetadata_.cachedHashOffset;
+  }
+
   std::shared_ptr<const memory::bm::BlockDescriptor> makeBlockDescriptor(
       uint32_t elementCount) const;
 
@@ -133,31 +175,58 @@ class BmRowLayout {
   FOLLY_ALWAYS_INLINE void initializeNulls(char* row) const {
     if (FOLLY_LIKELY(nullBytes_ == 1)) {
       *row = 0;
+    } else if (nullBytes_ != 0) {
+      std::memset(row, 0, nullBytes_);
+    } else if (!hasTailMetadata()) {
       return;
     }
-    if (nullBytes_ == 0) {
-      return;
-    }
-    std::memset(row, 0, nullBytes_);
+    initializeMetadata(row);
   }
 
   FOLLY_ALWAYS_INLINE void initializeNullsRange(
       char* rowBegin,
       vector_size_t count,
       uint32_t rowStride) const {
-    if (nullBytes_ == 0) {
+    const auto nullBytes = nullBytes_;
+    const bool hasTail = hasTailMetadata();
+    if (nullBytes == 0 && !hasTail) {
       return;
     }
+    const auto tailOffset = joinMetadata_.tailInitOffset;
+    const auto tailBytes = hasTail ? fixedRowSize_ - tailOffset : 0;
     auto* row = rowBegin;
-    if (FOLLY_LIKELY(nullBytes_ == 1)) {
+    if (FOLLY_LIKELY(nullBytes == 1 && !hasTail)) {
       for (vector_size_t i = 0; i < count; ++i) {
         *row = 0;
         row += rowStride;
       }
       return;
     }
+    if (nullBytes == 1 && hasTail) {
+      for (vector_size_t i = 0; i < count; ++i) {
+        *row = 0;
+        std::memset(row + tailOffset, 0, tailBytes);
+        row += rowStride;
+      }
+      return;
+    }
+    if (nullBytes == 0) {
+      for (vector_size_t i = 0; i < count; ++i) {
+        std::memset(row + tailOffset, 0, tailBytes);
+        row += rowStride;
+      }
+      return;
+    }
+    if (!hasTail) {
+      for (vector_size_t i = 0; i < count; ++i) {
+        std::memset(row, 0, nullBytes);
+        row += rowStride;
+      }
+      return;
+    }
     for (vector_size_t i = 0; i < count; ++i) {
-      std::memset(row, 0, nullBytes_);
+      std::memset(row, 0, nullBytes);
+      std::memset(row + tailOffset, 0, tailBytes);
       row += rowStride;
     }
   }
@@ -198,11 +267,40 @@ class BmRowLayout {
   }
 
  private:
+  struct JoinMetadataLayout {
+    static constexpr uint32_t kAbsentOffset =
+        std::numeric_limits<uint32_t>::max();
+
+    uint32_t tailInitOffset{kAbsentOffset};
+    uint32_t nextRowPointerOffset{kAbsentOffset};
+    uint32_t probedFlagBitOffset{kAbsentOffset};
+    uint32_t cachedHashOffset{kAbsentOffset};
+
+    FOLLY_ALWAYS_INLINE uint32_t metadataOffset() const {
+      return nextRowPointerOffset != kAbsentOffset ? nextRowPointerOffset
+                                                   : cachedHashOffset;
+    }
+  };
+
+  FOLLY_ALWAYS_INLINE bool hasTailMetadata() const {
+    return joinMetadata_.tailInitOffset != JoinMetadataLayout::kAbsentOffset;
+  }
+
+  FOLLY_ALWAYS_INLINE void initializeMetadata(char* row) const {
+    if (hasTailMetadata()) {
+      std::memset(
+          row + joinMetadata_.tailInitOffset,
+          0,
+          fixedRowSize_ - joinMetadata_.tailInitOffset);
+    }
+  }
+
   std::vector<ColumnLayout> columns_;
   std::vector<VariableColumnLayout> variableColumns_;
   std::vector<ColumnStorePlan> storePlans_;
   uint32_t nullBytes_{0};
   uint32_t fixedRowSize_{0};
+  JoinMetadataLayout joinMetadata_;
 };
 
 } // namespace bytedance::bolt::exec::bm

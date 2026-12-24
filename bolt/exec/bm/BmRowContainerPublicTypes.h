@@ -47,7 +47,7 @@ using ChunkId = uint32_t;
 constexpr BlockId kNoBlock = std::numeric_limits<BlockId>::max();
 constexpr SegmentId kNoSegment = 0;
 constexpr PartitionId kDefaultPartition = 0;
-constexpr uint32_t kMaxPartitions = 256;
+constexpr uint32_t kMaxPartitions = 4096;
 constexpr uint64_t kUnlimitedBytes = std::numeric_limits<uint64_t>::max();
 
 enum class SegmentState {

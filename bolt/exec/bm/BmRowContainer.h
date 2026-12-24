@@ -54,7 +54,10 @@ class BmRowContainer {
       uint32_t heapBlockSize = static_cast<uint32_t>(
           memory::bm::allocateSizeBytes(memory::bm::AllocateSize::kLarge)),
       std::shared_ptr<memory::MemoryPool> allocationPool = nullptr,
-      uint64_t chunkHeapTargetBytes = 0);
+      uint64_t chunkHeapTargetBytes = 0,
+      bool hasNextRowPointer = false,
+      bool hasProbedFlag = false,
+      bool hasCachedHash = false);
 
   uint64_t heapTargetSealedChunks() const {
     return segments_.heapTargetSealedChunks();
@@ -72,7 +75,21 @@ class BmRowContainer {
   void appendBatch(
       const RowVectorPtr& input,
       PartitionId partition = kDefaultPartition,
-      std::vector<char*>* rows = nullptr);
+      std::vector<char*>* rows = nullptr,
+      folly::Range<const uint64_t*> fullHashes = {});
+
+  /// Used during hash join restore/repartition to append loaded BM rows to
+  /// child partitions without materializing a RowVector and reserializing
+  /// complex values. Multiple batches can be appended before finalizing a
+  /// child partition.
+  /// Deep-copies resident rows with this exact layout. The caller retains
+  /// source pins and excludes target reclamation until the batch completes.
+  /// Serialized complex values are copied verbatim. Cached hashes survive;
+  /// table links and probed flags are reset. On failure, discard the target
+  /// round: its private segment may contain partially copied rows.
+  void appendResidentRows(
+      folly::Range<const char* const*> rows,
+      PartitionId partition = kDefaultPartition);
 
   FOLLY_ALWAYS_INLINE void store(
       RowWriteContext& context,
@@ -310,6 +327,7 @@ class BmRowContainer {
       const DecodedVector& decoded,
       folly::Range<const BatchAppendRange*> ranges,
       const ColumnStorePlan& column);
+  template <bool mayHaveNulls>
   void storeStringColumnBatchRanges(
       const DecodedVector& decoded,
       folly::Range<const BatchAppendRange*> ranges,
@@ -318,6 +336,9 @@ class BmRowContainer {
       const DecodedVector& decoded,
       folly::Range<const BatchAppendRange*> ranges,
       const ColumnStorePlan& column);
+  void storeCachedHashesBatchRanges(
+      folly::Range<const BatchAppendRange*> ranges,
+      folly::Range<const uint64_t*> fullHashes);
   template <TypeKind Kind>
   void extractColumnTyped(
       const char* const* rows,
