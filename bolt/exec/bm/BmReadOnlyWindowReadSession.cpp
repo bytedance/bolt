@@ -17,6 +17,7 @@
 #include "bolt/exec/bm/BmRowContainer.h"
 
 #include "bolt/common/base/Exceptions.h"
+#include "bolt/exec/bm/BmReadSessionInternal.h"
 
 #include <algorithm>
 #include <utility>
@@ -27,18 +28,6 @@ namespace {
 
 uint64_t chunkKey(SegmentId segment, ChunkId chunk) {
   return (static_cast<uint64_t>(segment) << 32) | chunk;
-}
-
-bool chunkHasPinnedBlocks(const ChunkData& chunkData) {
-  if (chunkData.rowBlock.handle.valid()) {
-    return true;
-  }
-  for (const auto& block : chunkData.heapBlocks) {
-    if (block.handle.valid()) {
-      return true;
-    }
-  }
-  return false;
 }
 
 bool chunkIsSpilled(
@@ -53,35 +42,6 @@ bool chunkIsSpilled(
     }
   }
   return true;
-}
-
-bool isPartiallySpilled(
-    const ChunkData& chunk,
-    const memory::bm::BufferManager& bufferManager) {
-  const bool rowSpilled = bufferManager.IsSpilled(chunk.rowBlock.block);
-  return std::any_of(
-      chunk.heapBlocks.begin(), chunk.heapBlocks.end(), [&](const auto& heap) {
-        return bufferManager.IsSpilled(heap.block) != rowSpilled;
-      });
-}
-
-uint64_t releaseLoadedBlock(BlockRef& block) {
-  if (!block.handle.valid()) {
-    return 0;
-  }
-
-  const auto bytes = block.size;
-  block.handle = memory::bm::BufferHandle{};
-  block.ptr = nullptr;
-  return bytes;
-}
-
-uint64_t releaseLoadedChunk(ChunkData& chunkData) {
-  uint64_t bytes = releaseLoadedBlock(chunkData.rowBlock);
-  for (auto& block : chunkData.heapBlocks) {
-    bytes += releaseLoadedBlock(block);
-  }
-  return bytes;
 }
 
 } // namespace
@@ -207,7 +167,7 @@ ScopedLoadedRows ReadOnlyWindowReadSession::loadRowsScoped(
             chunk,
             0,
             segment.meta.state != SegmentState::kActiveResident &&
-                !chunkHasPinnedBlocks(*chunk)});
+                !detail::chunkHasPinnedBlocks(*chunk)});
     ++it->second.count;
     // Capacity is reserved before acquiring leases, so recording a lease
     // cannot throw. The result unwinds all acquired leases if loading fails.
@@ -225,7 +185,8 @@ ScopedLoadedRows ReadOnlyWindowReadSession::loadRowsScoped(
   }
 
   if (chunks.size() == 1 &&
-      isPartiallySpilled(*chunks.front(), *container_->bufferManager_)) {
+      detail::isPartiallySpilled(
+          *chunks.front(), *container_->bufferManager_)) {
     // Reserving first can evict the rest of this chunk. Let BatchPin pin
     // the resident blocks before allocating space for the missing ones.
     container_->blockLoader_.loadChunk(*chunks.front());
@@ -302,7 +263,7 @@ void ReadOnlyWindowReadSession::releaseConsumedChunk(
   auto& chunk = container_->segments_.chunkForRow(segment, end - 1);
   const auto key = chunkKey(range.segment, chunk.meta.id);
   if (end != chunk.meta.firstRowNumber + chunk.meta.rowCount ||
-      activeLeases_.count(key) != 0 || chunkHasPinnedBlocks(chunk)) {
+      activeLeases_.count(key) != 0 || detail::chunkHasPinnedBlocks(chunk)) {
     return;
   }
   container_->releaseChunk(range.segment, chunk.meta.id);
@@ -316,7 +277,7 @@ void ReadOnlyWindowReadSession::releaseRowLeases(
     CHECK_GT(it->second.count, 0);
     if (--it->second.count == 0) {
       if (it->second.releasePins) {
-        releaseLoadedChunk(*it->second.chunk);
+        detail::releaseChunkPins(*it->second.chunk);
       }
       activeLeases_.erase(it);
     }
@@ -373,7 +334,7 @@ uint64_t ReadOnlyWindowReadSession::evictLoadedChunks(uint64_t targetBytes) {
     const auto& segment = container_->segments_.segmentData(chunk.first);
     BOLT_CHECK_LT(chunk.second, segment.chunks.size());
     const auto& data = *segment.chunks[chunk.second];
-    if (!data.consumed && !chunkHasPinnedBlocks(data)) {
+    if (!data.consumed && !detail::chunkHasPinnedBlocks(data)) {
       evictable.push_back(chunk);
     }
   }
@@ -389,7 +350,8 @@ uint64_t ReadOnlyWindowReadSession::evictLoadedChunks(uint64_t targetBytes) {
     const auto& chunkData = *segmentData.chunks[chunk];
     const auto key = chunkKey(segment, chunk);
     if (!chunkData.consumed &&
-        (activeLeases_.count(key) != 0 || chunkHasPinnedBlocks(chunkData) ||
+        (activeLeases_.count(key) != 0 ||
+         detail::chunkHasPinnedBlocks(chunkData) ||
          !chunkIsSpilled(chunkData, *container_->bufferManager_))) {
       loadedChunks_[retained++] = {segment, chunk};
     } else {
