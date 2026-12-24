@@ -33,9 +33,10 @@ namespace bytedance::bolt::exec::bm {
 class BmRowContainer;
 struct ChunkData;
 
-// Full segment reader. It keeps all bound segments loaded and does not provide
-// loaded-block eviction. Use ReadOnlyWindowReadSession when the working set
-// should be released between windows.
+// Bulk segment reader. load() and loadRows() keep all bound segments loaded
+// until explicitly released; loadMutableRows(ranges) loads only the chunks
+// touched by ranges. Use ReadOnlyWindowReadSession when the working set should
+// be released automatically between read-only windows.
 class BulkReadSession {
  public:
   BulkReadSession() = default;
@@ -45,9 +46,28 @@ class BulkReadSession {
   // longer readable by callers.
   void load();
 
+  // Does not mark row blocks dirty. Callers that mutate rows before calling
+  // releaseLoadedChunks() must use loadMutableRows(ranges) instead so updates
+  // are not discarded by reclaim.
   std::vector<char*> loadRows();
   std::vector<const char*> loadRows(
       folly::Range<const SegmentRowRange*> ranges);
+
+  // Loads only the chunks touched by ranges and marks every touched fixed-width
+  // row block dirty (variable-width heap blocks remain immutable) so updates to
+  // join metadata (duplicate links, probed flags) survive unpinning,
+  // reclamation, and reload. Callers release pins with releaseLoadedChunks().
+  std::vector<char*> loadMutableRows(
+      folly::Range<const SegmentRowRange*> ranges);
+
+  // Pins are shared through the container; callers must coordinate overlapping
+  // sessions (and must not have active ReadOnlyWindowReadSession leases on the
+  // same segments) before releasing chunks whose row pointers are still in use.
+  // Releases whole non-active chunks up to targetBytes (possibly exceeding it).
+  // Further calls can release remaining chunks; load(), loadRows(), and
+  // loadMutableRows() reload released chunks. Previously returned row pointers
+  // must not be used after releasing their pins.
+  uint64_t releaseLoadedChunks(uint64_t targetBytes = kUnlimitedBytes);
 
  private:
   BulkReadSession(BmRowContainer* container, std::vector<SegmentId> segments);
@@ -55,7 +75,12 @@ class BulkReadSession {
   BmRowContainer* container_{nullptr};
   std::vector<SegmentId> segmentOrder_;
   std::unordered_set<SegmentId> segments_;
-  bool loaded_{false};
+  enum class LoadState {
+    kNotLoaded,
+    kPartiallyLoaded,
+    kFullyLoaded,
+  };
+  LoadState loadState_{LoadState::kNotLoaded};
 
   friend class BmRowContainer;
 };

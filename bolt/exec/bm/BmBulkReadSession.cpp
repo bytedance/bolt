@@ -17,7 +17,10 @@
 #include "bolt/exec/bm/BmRowContainer.h"
 
 #include "bolt/common/base/Exceptions.h"
+#include "bolt/exec/bm/BmReadSessionInternal.h"
 
+#include <algorithm>
+#include <unordered_set>
 #include <utility>
 
 namespace bytedance::bolt::exec::bm {
@@ -31,12 +34,12 @@ BulkReadSession::BulkReadSession(
 
 void BulkReadSession::load() {
   BOLT_CHECK_NOT_NULL(container_);
-  if (loaded_) {
+  if (loadState_ == LoadState::kFullyLoaded) {
     return;
   }
   container_->ensureSegmentsLoaded(
       {segmentOrder_.data(), segmentOrder_.size()});
-  loaded_ = true;
+  loadState_ = LoadState::kFullyLoaded;
 }
 
 std::vector<char*> BulkReadSession::loadRows() {
@@ -88,6 +91,130 @@ std::vector<const char*> BulkReadSession::loadRows(
     }
   }
   return rows;
+}
+
+std::vector<char*> BulkReadSession::loadMutableRows(
+    folly::Range<const SegmentRowRange*> ranges) {
+  BOLT_CHECK_NOT_NULL(container_);
+
+  uint64_t numRows = 0;
+  for (const auto& range : ranges) {
+    BOLT_CHECK(
+        segments_.count(range.segment) != 0,
+        "Range segment {} is not covered by this bulk read session",
+        range.segment);
+    if (range.count == 0) {
+      continue;
+    }
+    const auto& segment = container_->segments_.segmentData(range.segment);
+    const uint64_t rangeEnd = static_cast<uint64_t>(range.begin) + range.count;
+    BOLT_CHECK_LE(
+        rangeEnd,
+        segment.nextRowNumber,
+        "Row range [{}, {}) exceeds segment {} row count {}",
+        range.begin,
+        rangeEnd,
+        range.segment,
+        segment.nextRowNumber);
+    numRows += range.count;
+  }
+  if (numRows == 0) {
+    return {};
+  }
+
+  std::vector<ChunkData*> chunks;
+  std::unordered_set<uint64_t> seenChunks;
+  for (const auto& range : ranges) {
+    if (range.count == 0) {
+      continue;
+    }
+    auto& segment = container_->segments_.segmentData(range.segment);
+    const uint64_t rangeEnd = static_cast<uint64_t>(range.begin) + range.count;
+    for (uint64_t rowNumber = range.begin; rowNumber < rangeEnd;) {
+      auto& chunk = container_->segments_.chunkForRow(
+          segment, static_cast<RowNumber>(rowNumber));
+      BOLT_CHECK(
+          !chunk.consumed,
+          "Cannot load consumed chunk {} in segment {}",
+          chunk.meta.id,
+          range.segment);
+      const auto key =
+          (static_cast<uint64_t>(range.segment) << 32) | chunk.meta.id;
+      if (seenChunks.insert(key).second) {
+        chunks.push_back(&chunk);
+      }
+      const uint64_t chunkEnd =
+          static_cast<uint64_t>(chunk.meta.firstRowNumber) +
+          chunk.meta.rowCount;
+      rowNumber = std::min(rangeEnd, chunkEnd);
+    }
+  }
+
+  if (chunks.size() == 1 &&
+      detail::isPartiallySpilled(
+          *chunks.front(), *container_->bufferManager_)) {
+    // Reserving first can evict the rest of this chunk. Let BatchPin pin the
+    // resident blocks before allocating space for the missing ones.
+    container_->blockLoader_.loadChunk(*chunks.front());
+  } else {
+    container_->ensureChunksLoaded({chunks.data(), chunks.size()});
+  }
+  // Join hash-table build and probe mutate hidden next-row/probed fields in
+  // these rows. Mark every touched row block dirty so eviction cannot discard
+  // the updates before reload. Variable-width heap blocks remain immutable.
+  for (const auto* chunk : chunks) {
+    container_->bufferManager_->MarkDirty(chunk->rowBlock.block);
+  }
+  if (loadState_ == LoadState::kNotLoaded && !chunks.empty()) {
+    loadState_ = LoadState::kPartiallyLoaded;
+  }
+
+  std::vector<char*> rows;
+  rows.reserve(numRows);
+  for (const auto& range : ranges) {
+    if (range.count == 0) {
+      continue;
+    }
+    auto& segment = container_->segments_.segmentData(range.segment);
+    for (RowNumber offset = 0; offset < range.count; ++offset) {
+      const auto rowNumber = range.begin + offset;
+      rows.push_back(container_->segments_.rowPointer(
+          container_->segments_.rowIdForRowNumber(segment, rowNumber)));
+    }
+  }
+  return rows;
+}
+
+uint64_t BulkReadSession::releaseLoadedChunks(uint64_t targetBytes) {
+  BOLT_CHECK_NOT_NULL(container_);
+  if (loadState_ == LoadState::kNotLoaded || targetBytes == 0) {
+    return 0;
+  }
+
+  uint64_t released = 0;
+  bool hasRemainingPins = false;
+  for (const auto segmentId : segmentOrder_) {
+    auto& segment = container_->segments_.segmentData(segmentId);
+    if (segment.meta.state == SegmentState::kActiveResident) {
+      continue;
+    }
+    for (const auto& chunkPtr : segment.chunks) {
+      auto& chunk = *chunkPtr;
+      if (chunk.consumed) {
+        continue;
+      }
+      if (released < targetBytes) {
+        released += detail::releaseChunkPins(chunk);
+      }
+      // Check actual handles even when the target exactly covers the last
+      // chunk.
+      hasRemainingPins =
+          hasRemainingPins || detail::chunkHasPinnedBlocks(chunk);
+    }
+  }
+  loadState_ =
+      hasRemainingPins ? LoadState::kPartiallyLoaded : LoadState::kNotLoaded;
+  return released;
 }
 
 } // namespace bytedance::bolt::exec::bm
