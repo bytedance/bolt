@@ -3941,6 +3941,51 @@ TEST_P(TestColumnReader, testDecimal64) {
   }
 }
 
+TEST_P(TestColumnReader, decimalIsNotNullWithProjectedValues) {
+  if (!useSelectiveReader()) {
+    GTEST_SKIP() << "Scan filters require the selective reader";
+  }
+  streams_.setFormat(DwrfFormat::kOrc);
+  proto::ColumnEncoding direct;
+  direct.set_kind(proto::ColumnEncoding_Kind_DIRECT);
+  proto::ColumnEncoding directV2;
+  directV2.set_kind(proto::ColumnEncoding_Kind_DIRECT_V2);
+  EXPECT_CALL(streams_, getEncodingProxy(0)).WillRepeatedly(Return(&direct));
+  EXPECT_CALL(streams_, getEncodingProxy(1)).WillRepeatedly(Return(&directV2));
+  EXPECT_CALL(streams_, getStreamProxy(_, proto::Stream_Kind_ROW_INDEX, false))
+      .WillRepeatedly(Return(nullptr));
+  EXPECT_CALL(streams_, getStreamProxy(0, proto::Stream_Kind_PRESENT, false))
+      .WillRepeatedly(Return(nullptr));
+
+  // Four rows: 0.10, null, -0.20, 0.30. The scale stream contains a
+  // short repeat of three 2s, one per non-null value.
+  const unsigned char present[] = {0xff, 0xb0};
+  const unsigned char data[] = {20, 39, 60};
+  const unsigned char scales[] = {0x00, 0x04};
+  EXPECT_CALL(streams_, getStreamProxy(1, proto::Stream_Kind_PRESENT, false))
+      .WillOnce(Return(new SeekableArrayInputStream(present, sizeof(present))));
+  EXPECT_CALL(streams_, getStreamProxy(1, proto::Stream_Kind_DATA, true))
+      .WillOnce(Return(new SeekableArrayInputStream(data, sizeof(data))));
+  EXPECT_CALL(streams_, getStreamProxy(1, proto::Stream_Kind_NANO_DATA, true))
+      .WillOnce(Return(new SeekableArrayInputStream(scales, sizeof(scales))));
+
+  auto rowType = ROW({"col_0"}, {DECIMAL(7, 2)});
+  common::ScanSpec spec("root");
+  spec.addAllChildFields(*rowType);
+  spec.childByName("col_0")->setFilter(std::make_unique<common::IsNotNull>());
+  buildReader(rowType, nullptr, {}, &spec);
+  auto batch = newBatch(rowType);
+  next(4, batch);
+
+  ASSERT_EQ(batch->size(), 3);
+  auto values = getOnlyChild<FlatVector<int64_t>>(batch);
+  ASSERT_EQ(values->size(), 3);
+  EXPECT_EQ(getNullCount(values), 0);
+  EXPECT_EQ(values->valueAt(0), 10);
+  EXPECT_EQ(values->valueAt(1), -20);
+  EXPECT_EQ(values->valueAt(2), 30);
+}
+
 TEST_P(TestColumnReader, testDecimal64WithSkip) {
   // set getEncoding
   proto::ColumnEncoding directEncoding;
