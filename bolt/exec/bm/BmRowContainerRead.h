@@ -33,9 +33,9 @@ namespace bytedance::bolt::exec::bm {
 class BmRowContainer;
 struct ChunkData;
 
-// Full segment reader. It keeps all bound segments loaded and does not provide
-// loaded-block eviction. Use ReadOnlyWindowReadSession when the working set
-// should be released between windows.
+// Full segment reader. It keeps all bound segments loaded until explicitly
+// released. Use ReadOnlyWindowReadSession when the working set should be
+// released between windows.
 class BulkReadSession {
  public:
   BulkReadSession() = default;
@@ -49,13 +49,27 @@ class BulkReadSession {
   std::vector<const char*> loadRows(
       folly::Range<const SegmentRowRange*> ranges);
 
+  // Pins are shared through the container; callers must coordinate overlapping
+  // sessions (and must not have active ReadOnlyWindowReadSession leases on the
+  // same segments) before releasing chunks whose row pointers are still in use.
+  // Releases whole non-active chunks up to targetBytes (possibly exceeding it).
+  // Further calls can release remaining chunks; load() and loadRows() reload
+  // released chunks. Previously returned row pointers must not be used after
+  // releasing their pins.
+  uint64_t releaseLoadedChunks(uint64_t targetBytes = kUnlimitedBytes);
+
  private:
   BulkReadSession(BmRowContainer* container, std::vector<SegmentId> segments);
 
   BmRowContainer* container_{nullptr};
   std::vector<SegmentId> segmentOrder_;
   std::unordered_set<SegmentId> segments_;
-  bool loaded_{false};
+  enum class LoadState {
+    kNotLoaded,
+    kPartiallyLoaded,
+    kFullyLoaded,
+  };
+  LoadState loadState_{LoadState::kNotLoaded};
 
   friend class BmRowContainer;
 };

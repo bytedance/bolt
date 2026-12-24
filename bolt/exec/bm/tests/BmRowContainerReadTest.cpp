@@ -212,6 +212,100 @@ TEST_F(
   EXPECT_EQ("bravo", flat->valueAt(3).str());
 }
 
+TEST_F(BmRowContainerTest, BulkReadActiveSegmentRetainsPinsWithoutSpill) {
+  BmRowContainer container(
+      {BIGINT(), VARCHAR()},
+      {false, false},
+      0,
+      bufferManager_,
+      MemoryTag::kTesting,
+      1024,
+      1024);
+  const std::vector<std::string> strings{
+      std::string(256, 'a'), std::string(64, 'b')};
+  auto input = makeRowVector({
+      makeFlatVector<int64_t>({10, 20}),
+      makeFlatVector<std::string>(strings),
+  });
+  auto originalRows = storeAll(container, input);
+  const auto segment = container.activeSegmentId();
+  const auto pinnedBytes = bufferManager_->stats().pinnedResidentBytes;
+  ASSERT_GT(pinnedBytes, 0);
+  ASSERT_EQ(SegmentState::kActiveResident, container.segmentState(segment));
+
+  ASSERT_TRUE(container.canBulkRead({&segment, 1}));
+  {
+    auto session = container.beginBulkReadSegments({&segment, 1});
+    const auto rows = session.loadRows();
+    EXPECT_EQ(originalRows, rows);
+  }
+  EXPECT_EQ(segment, container.activeSegmentId());
+  EXPECT_EQ(SegmentState::kActiveResident, container.segmentState(segment));
+  EXPECT_EQ(pinnedBytes, bufferManager_->stats().pinnedResidentBytes);
+  EXPECT_EQ(0, bufferManager_->Reclaim(pinnedBytes));
+
+  auto numbers = BaseVector::create(BIGINT(), input->size(), pool());
+  auto text = BaseVector::create(VARCHAR(), input->size(), pool());
+  container.extractColumnResident(
+      originalRows.data(), originalRows.size(), 0, numbers);
+  container.extractColumnResident(
+      originalRows.data(), originalRows.size(), 1, text);
+  EXPECT_EQ(10, numbers->asFlatVector<int64_t>()->valueAt(0));
+  EXPECT_EQ(20, numbers->asFlatVector<int64_t>()->valueAt(1));
+  EXPECT_EQ(strings[0], text->asFlatVector<StringView>()->valueAt(0).str());
+  EXPECT_EQ(strings[1], text->asFlatVector<StringView>()->valueAt(1).str());
+
+  const auto stats = bufferManager_->stats();
+  EXPECT_EQ(pinnedBytes, stats.pinnedResidentBytes);
+  EXPECT_EQ(0, stats.spillWriteCount);
+  EXPECT_EQ(0, stats.spillReadCount);
+  EXPECT_EQ(0, stats.spillPhysicalWriteBytes);
+  EXPECT_EQ(0, stats.spillPhysicalReadBytes);
+}
+
+TEST_F(
+    BmRowContainerDiskIoTest,
+    BulkReadSessionReleasesAndReloadsSpilledChunks) {
+  BmRowContainer container(
+      {BIGINT(), VARCHAR()},
+      {false, false},
+      0,
+      bufferManager_,
+      MemoryTag::kTesting,
+      1024,
+      1024);
+  auto input = makeRowVector({
+      makeFlatVector<int64_t>({10, 20}),
+      makeFlatVector<std::string>(
+          {std::string(256, 'a'), std::string(64, 'b')}),
+  });
+  storeAll(container, input);
+
+  const auto activeSegment = container.activeSegmentId();
+  {
+    auto activeSession = container.beginBulkReadSegments({&activeSegment, 1});
+    activeSession.load();
+    EXPECT_EQ(0, activeSession.releaseLoadedChunks());
+  }
+
+  const auto segment = container.spillActiveSegment();
+  auto session = container.beginBulkReadSegments({&segment, 1});
+  auto rows = session.loadRows();
+  ASSERT_EQ(input->size(), rows.size());
+  EXPECT_EQ(0, session.releaseLoadedChunks(0));
+  EXPECT_GT(session.releaseLoadedChunks(), 0);
+  EXPECT_EQ(0, session.releaseLoadedChunks());
+
+  rows = session.loadRows();
+  ASSERT_EQ(input->size(), rows.size());
+  auto result = BaseVector::create(VARCHAR(), rows.size(), pool());
+  container.extractColumnResident(rows.data(), rows.size(), 1, result);
+  auto flat = result->asFlatVector<StringView>();
+  ASSERT_NE(nullptr, flat);
+  EXPECT_EQ(std::string(256, 'a'), flat->valueAt(0).str());
+  EXPECT_EQ(std::string(64, 'b'), flat->valueAt(1).str());
+}
+
 TEST_F(BmRowContainerTest, ExtractColumnResidentWritesAtResultOffset) {
   BmRowContainer container(
       {BIGINT(), VARCHAR()},
@@ -1491,6 +1585,122 @@ TEST_F(BmRowContainerDiskIoTest, WindowReadRebasesMultipleStringColumns) {
   EXPECT_EQ("right-string-value-0017", rightFlat->valueAt(17).str());
   EXPECT_EQ("left-string-value-0031", leftFlat->valueAt(31).str());
   EXPECT_EQ("right-string-value-0031", rightFlat->valueAt(31).str());
+}
+
+TEST_F(
+    BmRowContainerDiskIoTest,
+    BulkReadCanContinueReleasingAfterPartialRelease) {
+  BmRowContainer container(
+      {BIGINT()},
+      {false},
+      0,
+      bufferManager_,
+      MemoryTag::kTesting,
+      64 << 10,
+      64 << 10);
+  constexpr vector_size_t kRows = 32768;
+  auto input = makeRowVector(
+      {makeFlatVector<int64_t>(kRows, [](auto row) { return row; })});
+  storeAll(container, input);
+  const auto segment = container.spillActiveSegment();
+  auto session = container.beginBulkReadSegments({&segment, 1});
+  ASSERT_EQ(kRows, session.loadRows().size());
+  const auto pinnedBefore = bufferManager_->stats().pinnedResidentBytes;
+  ASSERT_GT(pinnedBefore, 64 << 10);
+  const auto firstReleased = session.releaseLoadedChunks(1);
+  ASSERT_GT(firstReleased, 0);
+  ASSERT_LT(firstReleased, pinnedBefore);
+  const auto pinnedAfterFirst = bufferManager_->stats().pinnedResidentBytes;
+  ASSERT_GT(pinnedAfterFirst, 0);
+  const auto remainingReleased = session.releaseLoadedChunks();
+  EXPECT_GT(remainingReleased, 0);
+  EXPECT_EQ(0, bufferManager_->stats().pinnedResidentBytes);
+  const auto reloaded = session.loadRows();
+  ASSERT_EQ(kRows, reloaded.size());
+  auto result = BaseVector::create(BIGINT(), kRows, pool());
+  container.extractColumnResident(reloaded.data(), kRows, 0, result);
+  test::assertEqualVectors(input->childAt(0), result);
+}
+
+TEST_F(BmRowContainerDiskIoTest, UnloadedBulkSessionPreservesOtherSessionPins) {
+  BmRowContainer container(
+      {BIGINT()},
+      {false},
+      0,
+      bufferManager_,
+      MemoryTag::kTesting,
+      64 << 10,
+      64 << 10);
+  storeAll(container, makeRowVector({makeFlatVector<int64_t>({42})}));
+  const auto segment = container.spillActiveSegment();
+  auto loaded = container.beginBulkReadSegments({&segment, 1});
+  ASSERT_EQ(1, loaded.loadRows().size());
+  const auto before = bufferManager_->stats().pinnedResidentBytes;
+  ASSERT_GT(before, 0);
+  auto neverLoaded = container.beginBulkReadSegments({&segment, 1});
+  EXPECT_EQ(0, neverLoaded.releaseLoadedChunks());
+  EXPECT_EQ(before, bufferManager_->stats().pinnedResidentBytes);
+}
+
+TEST_F(BmRowContainerDiskIoTest, BulkReadReloadsRangesAfterPartialRelease) {
+  BmRowContainer container(
+      {BIGINT()},
+      {false},
+      0,
+      bufferManager_,
+      MemoryTag::kTesting,
+      64 << 10,
+      64 << 10);
+  constexpr vector_size_t kRows = 32768;
+  auto input = makeRowVector(
+      {makeFlatVector<int64_t>(kRows, [](auto row) { return row; })});
+  storeAll(container, input);
+  const auto segment = container.spillActiveSegment();
+  auto session = container.beginBulkReadSegments({&segment, 1});
+  session.load();
+  const auto pinnedBefore = bufferManager_->stats().pinnedResidentBytes;
+  ASSERT_GT(session.releaseLoadedChunks(1), 0);
+  ASSERT_LT(bufferManager_->stats().pinnedResidentBytes, pinnedBefore);
+  const SegmentRowRange range{segment, 0, kRows};
+  const auto rows = session.loadRows({&range, 1});
+  ASSERT_EQ(kRows, rows.size());
+  EXPECT_EQ(pinnedBefore, bufferManager_->stats().pinnedResidentBytes);
+  auto result = BaseVector::create(BIGINT(), kRows, pool());
+  container.extractColumnResident(rows.data(), kRows, 0, result);
+  test::assertEqualVectors(input->childAt(0), result);
+}
+
+TEST_F(
+    BmRowContainerDiskIoTest,
+    FullyReleasedBulkSessionPreservesOtherSessionPins) {
+  for (const bool exactTarget : {false, true}) {
+    SCOPED_TRACE(exactTarget);
+    BmRowContainer container(
+        {BIGINT()},
+        {false},
+        0,
+        bufferManager_,
+        MemoryTag::kTesting,
+        64 << 10,
+        64 << 10);
+    storeAll(container, makeRowVector({makeFlatVector<int64_t>({42})}));
+    const auto segment = container.spillActiveSegment();
+    auto first = container.beginBulkReadSegments({&segment, 1});
+    first.load();
+    const auto pinned = bufferManager_->stats().pinnedResidentBytes;
+    ASSERT_GT(pinned, 0);
+    EXPECT_EQ(0, first.releaseLoadedChunks(0));
+    EXPECT_EQ(pinned, bufferManager_->stats().pinnedResidentBytes);
+    EXPECT_EQ(
+        pinned,
+        first.releaseLoadedChunks(exactTarget ? pinned : kUnlimitedBytes));
+    EXPECT_EQ(0, bufferManager_->stats().pinnedResidentBytes);
+    auto second = container.beginBulkReadSegments({&segment, 1});
+    second.load();
+    ASSERT_EQ(pinned, bufferManager_->stats().pinnedResidentBytes);
+    EXPECT_EQ(0, first.releaseLoadedChunks());
+    EXPECT_EQ(pinned, bufferManager_->stats().pinnedResidentBytes);
+  }
 }
 
 } // namespace
