@@ -118,9 +118,21 @@ because reclaim may change their state during the `MaybeReserve()` probe.
 `loadRows()` performs the real reserve and pin operation and can still throw if
 memory state changes.
 
-Returned pointers are backed by resident blocks held by the container. Bulk
-read has no partial eviction; use a read-only window session when the working
-set must be released incrementally.
+Returned pointers are backed by resident blocks held by the container. Call
+`releaseLoadedChunks(targetBytes)` to release pinned non-active chunks once the
+returned pointers are no longer in use; subsequent `load()`, `loadRows()`, or
+`loadMutableRows()` calls reload any released chunks. Because chunk pins are
+shared through the container, callers must coordinate overlapping sessions and
+must not hold active `ReadOnlyWindowReadSession` leases on the same segments
+when calling `releaseLoadedChunks()`.
+
+`loadRows()` returns `char*` without marking row blocks dirty, so callers that
+mutate rows before calling `releaseLoadedChunks()` must use
+`loadMutableRows(ranges)` instead. `loadMutableRows(ranges)` loads only the
+chunks touched by `ranges` and marks every touched fixed-width row block dirty
+(variable-width heap blocks remain immutable) so updates survive unpinning,
+reclamation, and reload. Use `ReadOnlyWindowReadSession` for read-only scoped
+window scans that release pins automatically.
 
 ## Window Read
 
