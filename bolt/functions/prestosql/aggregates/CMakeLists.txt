@@ -132,3 +132,12 @@ endif()
 if(${BOLT_BUILD_BENCHMARKS})
   add_subdirectory(benchmarks)
 endif()
+
+if(BOLT_BUILD_BENCHMARKS_BASIC OR BOLT_BUILD_BENCHMARKS)
+  add_executable(bolt_sum_update_bm benchmarks/SumUpdate.cpp)
+  target_link_libraries(
+    bolt_sum_update_bm
+    bolt_testutils
+    Folly::folly
+  )
+endif()

@@ -30,6 +30,8 @@
 
 #pragma once
 
+#include <folly/ScopeGuard.h>
+
 #include "bolt/expression/FunctionSignature.h"
 #include "bolt/functions/lib/CheckedArithmeticImpl.h"
 #include "bolt/functions/lib/aggregates/AggregateToIntermediate.h"
@@ -121,14 +123,7 @@ class SumAggregateBase
       const SelectivityVector& rows,
       const std::vector<VectorPtr>& args,
       bool mayPushdown) override {
-    BaseAggregate::template updateOneGroup<TAccumulator>(
-        group,
-        rows,
-        args[0],
-        &updateSingleValue<TAccumulator>,
-        &updateDuplicateValues<TAccumulator>,
-        mayPushdown,
-        TAccumulator(0));
+    updateSingleGroup<TInput>(group, rows, args[0], mayPushdown);
   }
 
   FLATTEN void addSingleGroupIntermediateResults(
@@ -136,14 +131,7 @@ class SumAggregateBase
       const SelectivityVector& rows,
       const std::vector<VectorPtr>& args,
       bool mayPushdown) override {
-    BaseAggregate::template updateOneGroup<TAccumulator, TAccumulator>(
-        group,
-        rows,
-        args[0],
-        &updateSingleValue<TAccumulator>,
-        &updateDuplicateValues<TAccumulator>,
-        mayPushdown,
-        TAccumulator(0));
+    updateSingleGroup<TAccumulator>(group, rows, args[0], mayPushdown);
   }
 
  protected:
@@ -173,24 +161,92 @@ class SumAggregateBase
       return;
     }
 
+    auto update = [](TData& result, TData value) {
+      updateSingleValue(result, value);
+    };
     if (exec::Aggregate::numNulls_) {
       BaseAggregate::template updateGroups<true, TData, TValue>(
-          groups, rows, arg, &updateSingleValue<TData>, false);
+          groups, rows, arg, update, false);
     } else {
       BaseAggregate::template updateGroups<false, TData, TValue>(
-          groups, rows, arg, &updateSingleValue<TData>, false);
+          groups, rows, arg, update, false);
     }
   }
 
  private:
+  template <typename TValue>
+  void updateSingleGroup(
+      char* group,
+      const SelectivityVector& rows,
+      const VectorPtr& arg,
+      bool mayPushdown) {
+    auto* accumulator = exec::Aggregate::value<TAccumulator>(group);
+    auto result = *accumulator;
+    // Keep the running sum separate from group null metadata in the row loop.
+    // Also publish the updated state if an overflow throws, as before.
+    auto saveResult = folly::makeGuard([&] { *accumulator = result; });
+    if (arg->isFlatEncoding() && !arg->mayHaveNulls() && rows.isAllSelected()) {
+      // Keep this loop in the same function as its local accumulator. Passing
+      // it through the generic callback can make it alias group null metadata.
+      if (rows.begin() < rows.end()) {
+        exec::Aggregate::clearNull(group);
+      }
+      const auto* values = arg->as<FlatVector<TValue>>()->rawValues();
+      if (Overflow) {
+        for (auto i = rows.begin(); i < rows.end(); ++i) {
+          result += TAccumulator(values[i]);
+        }
+      } else {
+        for (auto i = rows.begin(); i < rows.end(); ++i) {
+          updateSingleValue(result, TAccumulator(values[i]));
+        }
+      }
+      return;
+    }
+    auto update = [&](auto updateValue) {
+      BaseAggregate::template updateOneGroup<TAccumulator, TValue>(
+          group,
+          rows,
+          arg,
+          updateValue,
+          &updateDuplicateValues<TAccumulator>,
+          mayPushdown,
+          TAccumulator(0));
+    };
+    // The overflow policy is configured before aggregation. Select the
+    // unchecked loop once per batch so the running sum can stay in registers.
+    if (Overflow) {
+      update([&](TAccumulator&, TAccumulator value) { result += value; });
+    } else {
+      update([&](TAccumulator&, TAccumulator value) {
+        updateSingleValue(result, value);
+      });
+    }
+  }
+
+  // Keep formatting and exception construction out of the per-row update.
+  template <typename TData>
+  [[noreturn]] FOLLY_NOINLINE static void throwSumOverflow(
+      TData result,
+      TData value) {
+    BOLT_ARITHMETIC_ERROR("integer overflow: {} + {}", result, value);
+  }
+
   /// Update functions that check for overflows for integer types.
   /// For floating points, an overflow results in +/- infinity which is a
   /// valid output.
   template <typename TData>
-  static FLATTEN inline void updateSingleValue(TData& result, TData value) {
+  static FOLLY_ALWAYS_INLINE void updateSingleValue(
+      TData& result,
+      TData value) {
     if (Overflow || std::is_same_v<TData, double> ||
         std::is_same_v<TData, float>) {
       result += value;
+    } else if constexpr (
+        std::is_integral_v<TData> || std::is_same_v<TData, int128_t>) {
+      if (UNLIKELY(__builtin_add_overflow(result, value, &result))) {
+        throwSumOverflow(result, value);
+      }
     } else {
       CHECK_ADD(result, value);
     }
