@@ -185,3 +185,110 @@ TEST_F(BitPackDecoderTest, uint32AllRows) {
     testUnpack<uint32_t>(width);
   }
 }
+
+namespace {
+
+template <typename T>
+void checkRowSet(
+    uint8_t width,
+    int32_t offset,
+    RowSet rows,
+    int32_t bias,
+    bool padded) {
+  const auto numBits = offset + (rows.back() - bias + 1) * width;
+  // Padding makes every row eligible for a full batch. An exact end forces
+  // the decoder to hand the last few rows to safeLoadBits.
+  std::vector<uint8_t> input((numBits + 7) / 8 + (padded ? 8 : 0));
+  for (size_t i = 0; i < input.size(); ++i) {
+    input[i] = static_cast<uint8_t>(0x9d + 73 * i);
+  }
+  constexpr T kSentinel = -1;
+  std::vector<T> result(rows.size() + 2, kSentinel);
+  unpack(
+      reinterpret_cast<const uint64_t*>(input.data()),
+      offset,
+      rows,
+      bias,
+      width,
+      reinterpret_cast<const char*>(input.data() + input.size()),
+      result.data() + 1);
+  ASSERT_EQ(result.front(), kSentinel);
+  ASSERT_EQ(result.back(), kSentinel);
+  for (size_t i = 0; i < rows.size(); ++i) {
+    uint64_t expected = 0;
+    const auto start = offset + (rows[i] - bias) * width;
+    for (int j = 0; j < width; ++j) {
+      const auto bit = start + j;
+      expected |= uint64_t((input[bit / 8] >> (bit % 8)) & 1) << j;
+    }
+    ASSERT_EQ(result[i + 1], static_cast<T>(expected))
+        << "width=" << static_cast<int>(width) << " offset=" << offset
+        << " row=" << rows[i] << " count=" << rows.size()
+        << " padded=" << padded;
+  }
+}
+
+TEST(BitPackRowSetTest, mixedBatchesAndTail) {
+  // One consecutive batch followed by a sparse batch and a single row.
+  const int32_t rows[] = {
+      3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 15, 19, 20, 22, 24, 27, 29};
+  for (int width = 0; width <= 25; ++width) {
+    for (int offset = 0; offset < 8; ++offset) {
+#if XSIMD_WITH_AVX2
+      // The AVX2 gather assumes byte alignment for whole-byte widths.
+      if (width % 8 == 0 && offset != 0) {
+        continue;
+      }
+#endif
+      for (int count : {7, 8, 9, 15, 16, 17}) {
+        const RowSet batch(rows, count);
+        checkRowSet<int32_t>(width, offset, batch, 3, true);
+        checkRowSet<int64_t>(width, offset, batch, 3, true);
+#if !XSIMD_WITH_AVX2
+        checkRowSet<int16_t>(width, offset, batch, 3, true);
+        checkRowSet<__int128_t>(width, offset, batch, 3, true);
+#endif
+      }
+      if (width > 0) {
+        checkRowSet<int32_t>(width, offset, RowSet(rows, 17), 3, false);
+      }
+    }
+  }
+  for (int width : {56, 57}) {
+    checkRowSet<int64_t>(width, 7, RowSet(rows, 17), 3, true);
+  }
+}
+
+#if !XSIMD_WITH_AVX2
+TEST(BitPackRowSetTest, narrowInLaneOrder) {
+  const uint16_t input[] = {1,     2, 3,  4,  5,  6,  7, 8, 32767, 32768,
+                            65535, 9, 10, 11, 12, 13, 0, 0, 0,     0};
+  int32_t rows[16];
+  std::iota(rows, rows + 16, 0);
+  int16_t result[16];
+  unpack(
+      reinterpret_cast<const uint64_t*>(input),
+      0,
+      RowSet(rows, 16),
+      0,
+      16,
+      reinterpret_cast<const char*>(input) + sizeof(input),
+      result);
+  for (int i = 0; i < 16; ++i) {
+    ASSERT_EQ(static_cast<uint16_t>(result[i]), input[i]) << "lane=" << i;
+  }
+}
+
+TEST(BitPackRowSetTest, largeRowBias) {
+  constexpr int32_t kBias = 1 << 29;
+  int32_t rows[17];
+  for (int i = 0; i < 17; ++i) {
+    rows[i] = kBias + 2 * i;
+  }
+  for (bool padded : {true, false}) {
+    checkRowSet<int32_t>(24, 5, RowSet(rows, 17), kBias, padded);
+  }
+}
+#endif
+
+} // namespace
