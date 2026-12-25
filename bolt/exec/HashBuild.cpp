@@ -333,6 +333,10 @@ void HashBuild::setReusableHashTable(
 
   auto reusableHashTable =
       std::reinterpret_pointer_cast<exec::BaseHashTable>(opaqueHashTable);
+  BOLT_USER_CHECK_NOT_NULL(reusableHashTable);
+  BOLT_USER_CHECK(
+      reusableHashTable->supportsReusableHashTable(),
+      "Reusable hash table is not supported for this hash table implementation");
 
   joinBridge_->setHashTable(
       std::move(reusableHashTable), {}, joinNode_->joinHasNullKeys(), nullptr);
