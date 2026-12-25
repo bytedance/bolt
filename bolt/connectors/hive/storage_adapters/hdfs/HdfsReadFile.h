@@ -54,6 +54,12 @@ class HdfsReadFile final : public ReadFile {
 
   std::string pread(uint64_t offset, uint64_t length) const final;
 
+  using ReadFile::preadv;
+
+  uint64_t preadv(
+      uint64_t offset,
+      const std::vector<folly::Range<char*>>& buffers) const final;
+
   uint64_t size() const final;
 
   uint64_t memoryUsage() const final;
