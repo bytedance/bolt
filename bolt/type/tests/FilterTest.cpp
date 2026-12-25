@@ -2079,5 +2079,82 @@ TEST(FilterTest, timestampRange) {
       Timestamp(5, 123000000), Timestamp(30, 123000000), true));
 }
 
+TEST(FilterTest, bigintValuesBitmaskAndHashTableEdgeCases) {
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+
+  // 1. Extreme INT64_MIN and INT64_MAX neighborhoods (no signed overflow).
+  {
+    std::vector<int64_t> minVals = {kMin, kMin + 1, kMin + 64, kMin + 129};
+    auto bmMin = std::make_unique<BigintValuesUsingBitmask>(
+        kMin, kMin + 129, minVals, false);
+    EXPECT_EQ(bmMin->values(), minVals);
+    for (int64_t v : minVals) {
+      EXPECT_TRUE(bmMin->testInt64(v));
+    }
+    EXPECT_FALSE(bmMin->testInt64(kMin + 2));
+    EXPECT_FALSE(bmMin->testInt64(kMin + 130));
+
+    std::vector<int64_t> maxVals = {kMax - 129, kMax - 64, kMax - 1, kMax};
+    auto bmMax = std::make_unique<BigintValuesUsingBitmask>(
+        kMax - 129, kMax, maxVals, true);
+    EXPECT_EQ(bmMax->values(), maxVals);
+    for (int64_t v : maxVals) {
+      EXPECT_TRUE(bmMax->testInt64(v));
+    }
+    EXPECT_FALSE(bmMax->testInt64(kMax - 2));
+
+    // mergeWith reaching INT64_MAX must not overflow loop counter.
+    auto rangeToMax = std::make_unique<BigintRange>(kMax - 64, kMax, false);
+    auto merged = bmMax->mergeWith(rangeToMax.get());
+    ASSERT_NE(merged, nullptr);
+    EXPECT_FALSE(merged->testNull());
+    EXPECT_FALSE(merged->testInt64(kMax - 129));
+    EXPECT_TRUE(merged->testInt64(kMax - 64));
+    EXPECT_TRUE(merged->testInt64(kMax - 1));
+    EXPECT_TRUE(merged->testInt64(kMax));
+
+    std::vector<std::unique_ptr<BigintRange>> multiRanges;
+    multiRanges.push_back(
+        std::make_unique<BigintRange>(kMax - 110, kMax - 100, false));
+    multiRanges.push_back(std::make_unique<BigintRange>(kMax - 64, kMax, false));
+    auto multi = std::make_unique<BigintMultiRange>(std::move(multiRanges), false);
+    auto mergedMulti = bmMax->mergeWith(multi.get());
+    ASSERT_NE(mergedMulti, nullptr);
+    EXPECT_TRUE(mergedMulti->testInt64(kMax));
+    EXPECT_FALSE(mergedMulti->testInt64(kMax - 129));
+  }
+
+  // 2. Full [INT64_MIN, INT64_MAX] range overflow must throw cleanly.
+  {
+    std::vector<int64_t> extreme = {kMin, kMax};
+    EXPECT_THROW(
+        BigintValuesUsingBitmask(kMin, kMax, extreme, false), BoltException);
+  }
+
+  // 3. Zero-copy clone() null override, serialize/create, and testingEquals.
+  {
+    std::vector<int64_t> vals = {-70, -1, 0, 1, 63, 64, 70};
+    auto bm = std::make_unique<BigintValuesUsingBitmask>(-70, 70, vals, false);
+    auto clonedNull = bm->clone(true);
+    EXPECT_FALSE(bm->testNull());
+    EXPECT_TRUE(clonedNull->testNull());
+    EXPECT_FALSE(bm->testingEquals(*clonedNull));
+    EXPECT_TRUE(bm->testingEquals(*bm->clone(false)));
+
+    auto roundtrip = BigintValuesUsingBitmask::create(bm->serialize());
+    EXPECT_TRUE(bm->testingEquals(*roundtrip));
+
+    auto ht =
+        std::make_unique<BigintValuesUsingHashTable>(-70, 70, vals, false);
+    auto htClone = ht->clone(true);
+    EXPECT_FALSE(ht->testNull());
+    EXPECT_TRUE(htClone->testNull());
+    EXPECT_TRUE(ht->testingEquals(*ht->clone(false)));
+    auto htRoundtrip = BigintValuesUsingHashTable::create(ht->serialize());
+    EXPECT_TRUE(ht->testingEquals(*htRoundtrip));
+  }
+}
+
 } // namespace
 } // namespace bytedance::bolt

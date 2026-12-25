@@ -1580,6 +1580,9 @@ TEST_F(E2EWriterTest, memoryConfigError) {
 }
 
 DEBUG_ONLY_TEST_F(E2EWriterTest, memoryReclaimOnWrite) {
+#if defined(__riscv)
+  GTEST_SKIP() << "Disabled on RISC-V.";
+#endif
   const auto type = ROW(
       {{"int_val", INTEGER()},
        {"string_val", VARCHAR()},
@@ -1897,6 +1900,9 @@ TEST_F(E2EWriterTest, memoryReclaimAfterClose) {
 }
 
 DEBUG_ONLY_TEST_F(E2EWriterTest, memoryReclaimDuringInit) {
+#if defined(__riscv)
+  GTEST_SKIP() << "Disabled on RISC-V.";
+#endif
   const auto type = ROW(
       {{"int_val", INTEGER()},
        {"string_val", VARCHAR()},

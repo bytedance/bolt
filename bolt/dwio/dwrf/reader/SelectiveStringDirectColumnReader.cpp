@@ -30,6 +30,8 @@
 
 #include "bolt/dwio/dwrf/reader/SelectiveStringDirectColumnReader.h"
 
+#include <cstring>
+
 #include "bolt/common/testutil/TestValue.h"
 #include "bolt/dwio/common/BufferUtil.h"
 #include "bolt/dwio/dwrf/common/DecoderUtil.h"
@@ -285,11 +287,10 @@ inline bool SelectiveStringDirectColumnReader::try8Consecutive(
       return false;
     }
     result[resultIndex] = length;
-    xsimd::make_sized_batch_t<int8_t, 16> first16;
+    char first16[16];
     if (length > 0) {
-      first16 = decltype(first16)::load_unaligned(data);
-      first16.store_unaligned(
-          reinterpret_cast<char*>(result + resultIndex + 1));
+      std::memcpy(first16, data, sizeof(first16));
+      std::memcpy(result + resultIndex + 1, first16, sizeof(first16));
     }
     if (length <= 12) {
       data += length;
@@ -303,7 +304,7 @@ inline bool SelectiveStringDirectColumnReader::try8Consecutive(
     }
     *reinterpret_cast<char**>(result + resultIndex + 2) =
         rawStringBuffer_ + rawUsed;
-    first16.store_unaligned<char>(rawStringBuffer_ + rawUsed);
+    std::memcpy(rawStringBuffer_ + rawUsed, first16, sizeof(first16));
     if (length > 16) {
       size_t copySize = bits::roundUp(length - 16, 16);
       BOLT_CHECK_LE(copySize, bufferEnd_ - data - 16);

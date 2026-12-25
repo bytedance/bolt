@@ -56,6 +56,20 @@ class ThrustJITv2 {
       return codeSize;
     }
 
+    void transfer(
+        llvm::orc::ResourceKey dstKey,
+        llvm::orc::ResourceKey srcKey) {
+      std::lock_guard lock(mutex_);
+      auto it = resourceSizes_.find(srcKey);
+      if (it == resourceSizes_.end()) {
+        return;
+      }
+      // Inserting the destination can rehash the map and invalidate it.
+      const auto size = it->second;
+      resourceSizes_.erase(it);
+      resourceSizes_[dstKey] += size;
+    }
+
    private:
     std::mutex mutex_;
     std::unordered_map<llvm::orc::ResourceKey, size_t> resourceSizes_;
@@ -115,11 +129,13 @@ class ThrustJITv2 {
       return entries_.size();
     }
 
-    std::optional<std::string> oldestKey() const {
-      if (lru_.empty()) {
-        return std::nullopt;
+    std::optional<std::string> oldestEvictableKey() const {
+      for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
+        if (entries_.at(*it).first.use_count() == 1) {
+          return *it;
+        }
       }
-      return lru_.back();
+      return std::nullopt;
     }
 
     CompiledModuleSP erase(const std::string& key) {
@@ -156,8 +172,9 @@ class ThrustJITv2 {
   void decreaseMemoryUsage(size_t size);
 
  private:
-  std::unique_ptr<llvm::orc::LLJIT> jit_;
+  // LLJIT's plugin uses the tracker during teardown, so it must outlive jit_.
   CodeSizeTracker codeSizeTracker_;
+  std::unique_ptr<llvm::orc::LLJIT> jit_;
   mutable std::mutex mutex_;
 
   // in case compiling the same function

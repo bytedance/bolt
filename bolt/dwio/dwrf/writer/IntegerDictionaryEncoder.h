@@ -30,6 +30,8 @@
 
 #pragma once
 
+#include <unordered_set>
+
 #include <boost/sort/pdqsort/pdqsort.hpp>
 #include <folly/container/F14Set.h>
 #include "bolt/common/base/GTestMacros.h"
@@ -52,14 +54,8 @@ class IntegerDictionaryEncoder;
 
 namespace {
 
-// Each new integer inserted into set is assigned an incrementing id.
-// A set is maintained with all of the DictIntegerId created. Using
-// Heterogeneous lookup techniques, incoming integer is first looked for
-// a match in the set. If no match exists a new id is generated and inserted
-// into the set. What is Heterogeneous lookup ?
-// http://www.open-std.org/jtc1/sc22/wg21/docs/papers/2018/p0919r1.html
-// Heterogeneous lookup is not available in standard CPP and proposed for CPP20.
-// Follys:F14* variant supports it, so leveraging folly for now.
+// Probe with the incoming value before allocating space for a new dictionary
+// entry. The set stores only IDs, which refer to the encoder's key buffers.
 template <typename Integer>
 struct IntegerLookupKey {
   IntegerLookupKey(Integer val, uint32_t index) : val{val}, index{index} {}
@@ -108,6 +104,11 @@ struct DictIntegerEquality {
   bool operator()(IntegerLookupKey<Integer> key, DictIntegerId<Integer> lhs)
       const;
 
+  bool operator()(DictIntegerId<Integer> lhs, IntegerLookupKey<Integer> key)
+      const {
+    return (*this)(key, lhs);
+  }
+
  private:
   const IntegerDictionaryEncoder<Integer>& encoder_;
 };
@@ -147,9 +148,16 @@ class IntegerDictionaryEncoder : public AbstractIntegerDictionaryEncoder {
     totalCount_ += count;
     auto newIndex = size();
     IntegerLookupKey<Integer> key{value, newIndex};
-    auto result = keyIndex_.insert(key);
-    if (!result.second) {
-      auto index = result.first->index;
+#if defined(__riscv)
+    // std::unordered_set supports heterogeneous lookup but must hash an
+    // inserted ID through the key buffers, so insert it after appending.
+    const auto it = keyIndex_.find(key);
+    if (it != keyIndex_.end()) {
+#else
+    const auto [it, inserted] = keyIndex_.insert(key);
+    if (!inserted) {
+#endif
+      const auto index = it->index;
       counts_[index] += count;
       return index;
     }
@@ -160,6 +168,9 @@ class IntegerDictionaryEncoder : public AbstractIntegerDictionaryEncoder {
 
     keys_.append(value);
     counts_.append(count);
+#if defined(__riscv)
+    keyIndex_.emplace(newIndex);
+#endif
     return newIndex;
   }
 
@@ -316,7 +327,11 @@ class IntegerDictionaryEncoder : public AbstractIntegerDictionaryEncoder {
   }
 
   memory::MemoryPool& generalPool_;
+#if defined(__riscv)
+  std::unordered_set<
+#else
   folly::F14FastSet<
+#endif
       DictIntegerId<Integer>,
       folly::transparent<DictIntegerHash<Integer>>,
       folly::transparent<DictIntegerEquality<Integer>>,
