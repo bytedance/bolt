@@ -50,7 +50,7 @@ class HashProbe : public Operator {
 
   bool needsInput() const override {
     if (state_ == ProbeOperatorState::kFinish || noMoreInput_ ||
-        noMoreSpillInput_ || input_ != nullptr) {
+        noMoreSpillInput_ || input_ != nullptr || hasSpilledOutput()) {
       return false;
     }
     if (table_) {
@@ -73,12 +73,10 @@ class HashProbe : public Operator {
 
   bool isFinished() override;
 
-  /// NOTE: we can't reclaim memory from a hash probe operator. The disk
-  /// spilling in hash probe is used to coordinate with the disk spilling
-  /// triggered by the hash build operator.
-  bool canReclaim() const override {
-    return false;
-  }
+  bool canReclaim() const override;
+
+  void reclaim(uint64_t targetBytes, memory::MemoryReclaimer::Stats& stats)
+      override;
 
   void close() override;
 
@@ -113,6 +111,27 @@ class HashProbe : public Operator {
       const std::optional<SpillPartitionId>& restoredSpillPartitionId,
       const SpillPartitionIdSet& spillPartitionIds,
       SpillOffsetToBitsSet offsetToJoinBits);
+
+  void setupInputSpiller(
+      const SpillPartitionIdSet& spillPartitionIds,
+      HashBitRange hashBits);
+
+  bool canSpillTable() const;
+  bool nonReclaimableState() const;
+  void ensureLazyInputLoaded();
+
+  // Processes the current batch using the existing join result iterator.
+  RowVectorPtr getOutputForInput(bool toSpillOutput);
+
+  // Drains any remaining results from the current table while it is intact.
+  void spillPendingOutput();
+  bool hasSpilledOutput() const {
+    return spilledOutput_.has_value() || spillOutputReader_ != nullptr;
+  }
+  RowVectorPtr readSpilledOutput();
+
+  void clearBuffers();
+  void finishProbeRound();
 
   // Sets up 'filter_' and related members.p
   void initializeFilter(
@@ -259,7 +278,7 @@ class HashProbe : public Operator {
   void noMoreInputInternal();
 
   void recordSpillStats();
-  void recordSpillReadStats();
+  void recordSpillReadStats(const UnorderedStreamReader<BatchStream>& reader);
 
   // Returns the index of the 'match' column in the output for semi project
   // joins.
@@ -296,6 +315,7 @@ class HashProbe : public Operator {
   const RowTypePtr probeType_;
 
   std::shared_ptr<HashJoinBridge> joinBridge_;
+  const bool fixedProbeCohort_;
 
   ProbeOperatorState state_{ProbeOperatorState::kWaitForBuild};
 
@@ -305,15 +325,8 @@ class HashProbe : public Operator {
   // disk spilling has been triggered.
   ContinueFuture future_{ContinueFuture::makeEmpty()};
 
-  // Used with 'future_' for the same purpose. 'promises_' will be fulfilled
-  // after finishes the last probe processing and hash build operator
-  // notification.
-  //
-  // NOTE: for a given probe operator, it has either 'future_' or 'promises_'
-  // set, but not both. All but last probe operators get futures that are
-  // fulfilled when the last probe operator finishes. The last probe operator
-  // doesn't get a future, but collects the promises from the Task and uses
-  // those to wake up peers.
+  // For grouped or morsel execution the last prober wakes the task barrier
+  // itself. For a fixed cohort the bridge wakes both probe and build waiters.
   std::vector<ContinuePromise> promises_;
 
   // True if this is the last hash probe operator in the pipeline that finishes
@@ -340,6 +353,8 @@ class HashProbe : public Operator {
   // Table shared between other HashProbes in other Drivers of the
   // same pipeline.
   std::shared_ptr<BaseHashTable> table_;
+  bool canSpillCurrentTable_{false};
+  bool loadingLazyInput_{false};
 
   // Indicates whether there was no input. Used for right semi join project.
   bool noInput_{true};
@@ -674,6 +689,11 @@ class HashProbe : public Operator {
 
   // The spilled probe partitions remaining to restore.
   SpillPartitionSet spillPartitionSet_;
+
+  // Reclaim writes pending output before clearing the table. Defer creating
+  // the reader until normal execution resumes.
+  std::optional<SpillPartition> spilledOutput_;
+  std::unique_ptr<UnorderedStreamReader<BatchStream>> spillOutputReader_;
 
   bool hitSampling_{false};
 

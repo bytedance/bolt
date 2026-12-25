@@ -192,7 +192,8 @@ Spiller::Spiller(
     HashBitRange bits,
     const common::SpillConfig* spillConfig,
     uint64_t targetFileSize,
-    bool supportSkewPartition)
+    bool supportSkewPartition,
+    bool spillProbedFlags)
     : Spiller(
           type,
           container,
@@ -203,13 +204,17 @@ Spiller::Spiller(
           targetFileSize,
           spillConfig->executor,
           spillConfig->maxSpillRunRows,
-          spillConfig->rowBasedSpillMode) {
+          spillConfig->rowBasedSpillMode,
+          spillProbedFlags) {
   setSpillConfig(spillConfig);
   BOLT_CHECK_EQ(
       type_,
       Type::kHashJoinBuild,
       "Unexpected spiller type: {}",
       typeName(type_));
+  if (spillProbedFlags_) {
+    BOLT_CHECK_GT(container_->probedFlagOffset(), 0);
+  }
   supportSkewPartition_ = supportSkewPartition;
 }
 
@@ -246,12 +251,19 @@ Spiller::Spiller(
     uint64_t targetFileSize,
     folly::Executor* executor,
     uint64_t maxSpillRunRows,
-    common::RowBasedSpillMode rowBasedSpillMode)
+    common::RowBasedSpillMode rowBasedSpillMode,
+    bool spillProbedFlags)
     : type_(type),
       container_(container),
       executor_(executor),
       bits_(bits),
-      rowType_(std::move(rowType)),
+      spillProbedFlags_(
+          spillProbedFlags &&
+          rowBasedSpillMode == common::RowBasedSpillMode::DISABLE),
+      rowType_(
+          spillProbedFlags_
+              ? rowType->unionWith(ROW({kProbedFlagColumnName}, {BOOLEAN()}))
+              : std::move(rowType)),
       maxSpillRunRows_(maxSpillRunRows),
       compareFlags_([&sortingKeys]() {
         std::vector<CompareFlags> compareFlags;
@@ -275,6 +287,10 @@ Spiller::Spiller(
     rowInfo_ = std::make_optional<RowFormatInfo>(
         container_,
         rowBasedSpillMode == common::RowBasedSpillMode::COMPRESSION);
+    if (type_ == Type::kHashJoinBuild) {
+      // This bit records a join match, not an aggregation next-equal link.
+      rowInfo_->nextEqualOffset = 0;
+    }
   }
   BOLT_TEST_ADJUST(
       "bytedance::bolt::exec::Spiller", const_cast<HashBitRange*>(&bits_));
@@ -319,6 +335,10 @@ void Spiller::extractSpill(folly::Range<char**> rows, RowVectorPtr& resultPtr) {
   auto numKeys = types.size();
   for (auto i = 0; i < accumulators.size(); ++i) {
     accumulators[i].extractForSpill(rows, result->childAt(i + numKeys));
+  }
+  if (spillProbedFlags_) {
+    container_->extractProbedFlags(
+        rows.data(), rows.size(), false, false, result->childAt(types.size()));
   }
 }
 
@@ -900,6 +920,9 @@ void Spiller::spill(uint32_t partition, const RowVectorPtr& spillVector) {
 
   if (FOLLY_UNLIKELY(spillVector == nullptr)) {
     return;
+  }
+  if (spillProbedFlags_) {
+    BOLT_CHECK(spillVector->type()->equivalent(*rowType_));
   }
   uint64_t totalTimeUs{0};
   {

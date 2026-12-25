@@ -36,6 +36,8 @@
 #include <exec/Operator.h>
 #include <algorithm>
 #include <unordered_map>
+#include "bolt/common/base/Counters.h"
+#include "bolt/common/base/StatsReporter.h"
 #include "bolt/exec/OperatorUtils.h"
 #include "bolt/exec/Task.h"
 #include "bolt/expression/FieldReference.h"
@@ -46,6 +48,86 @@ namespace {
 
 // Batch size used when iterating the row container.
 constexpr int kBatchSize = 1024;
+
+// Inspect without calling a loader: collection children can be lazy even
+// when their parent is a materialized ArrayVector, MapVector or RowVector.
+bool hasUnloadedLazy(const BaseVector& vector) {
+  switch (vector.encoding()) {
+    case VectorEncoding::Simple::LAZY: {
+      const auto* lazy = vector.asUnchecked<LazyVector>();
+      return !lazy->isLoaded() || hasUnloadedLazy(*lazy->loadedVectorShared());
+    }
+    case VectorEncoding::Simple::DICTIONARY:
+    case VectorEncoding::Simple::SEQUENCE:
+    case VectorEncoding::Simple::CONSTANT:
+      return vector.valueVector() && hasUnloadedLazy(*vector.valueVector());
+    case VectorEncoding::Simple::ROW:
+      for (const auto& child : vector.asUnchecked<RowVector>()->children()) {
+        if (child && hasUnloadedLazy(*child)) {
+          return true;
+        }
+      }
+      return false;
+    case VectorEncoding::Simple::ARRAY:
+      return hasUnloadedLazy(*vector.asUnchecked<ArrayVector>()->elements());
+    case VectorEncoding::Simple::MAP: {
+      const auto* map = vector.asUnchecked<MapVector>();
+      return hasUnloadedLazy(*map->mapKeys()) ||
+          hasUnloadedLazy(*map->mapValues());
+    }
+    default:
+      return false;
+  }
+}
+
+// Load collection children for the selected parent rows. The standard lazy
+// loader handles wrappers and rows, but does not traverse arrays or maps.
+void ensureNestedLazyLoaded(
+    const VectorPtr& vector,
+    const SelectivityVector& rows) {
+  LazyVector::ensureLoadedRows(vector, rows);
+  DecodedVector decoded(*vector, rows);
+  const auto* base = decoded.base();
+  const auto kind = base->encoding();
+  if (kind != VectorEncoding::Simple::ROW &&
+      kind != VectorEncoding::Simple::ARRAY &&
+      kind != VectorEncoding::Simple::MAP) {
+    return;
+  }
+  SelectivityVector baseRows(base->size(), false);
+  rows.applyToSelected([&](auto row) {
+    if (!decoded.isNullAt(row)) {
+      baseRows.setValid(decoded.index(row), true);
+    }
+  });
+  baseRows.updateBounds();
+  if (kind == VectorEncoding::Simple::ROW) {
+    for (const auto& child : base->asUnchecked<RowVector>()->children()) {
+      if (child) {
+        ensureNestedLazyLoaded(child, baseRows);
+      }
+    }
+    return;
+  }
+  const auto* collection = base->asUnchecked<ArrayVectorBase>();
+  const auto childSize = kind == VectorEncoding::Simple::ARRAY
+      ? base->asUnchecked<ArrayVector>()->elements()->size()
+      : base->asUnchecked<MapVector>()->mapKeys()->size();
+  SelectivityVector childRows(childSize, false);
+  baseRows.applyToSelected([&](auto row) {
+    const auto offset = collection->offsetAt(row);
+    childRows.setValidRange(offset, offset + collection->sizeAt(row), true);
+  });
+  childRows.updateBounds();
+  if (kind == VectorEncoding::Simple::ARRAY) {
+    ensureNestedLazyLoaded(
+        base->asUnchecked<ArrayVector>()->elements(), childRows);
+  } else {
+    const auto* map = base->asUnchecked<MapVector>();
+    ensureNestedLazyLoaded(map->mapKeys(), childRows);
+    ensureNestedLazyLoaded(map->mapValues(), childRows);
+  }
+}
 
 // Returns the type for the hash table row. Build side keys first,
 // then dependent build side columns.
@@ -234,9 +316,15 @@ HashProbe::HashProbe(
       joinBridge_(operatorCtx_->task()->getHashJoinBridgeLocked(
           operatorCtx_->driverCtx()->splitGroupId,
           planNodeId())),
+      fixedProbeCohort_(
+          driverCtx->task->isUngroupedExecution() &&
+          !driverCtx->queryConfig().morselDrivenEnabled()),
       filterResult_(1),
       outputTableRows_(outputBatchSize_) {
   BOLT_CHECK_NOT_NULL(joinBridge_);
+  if (fixedProbeCohort_) {
+    joinBridge_->addProber();
+  }
 }
 
 void HashProbe::initialize() {
@@ -411,33 +499,41 @@ void HashProbe::maybeSetupSpillInput(
     }
   }
 
-  BOLT_CHECK_NULL(spiller_);
-  spillInputPartitionIds_ = spillPartitionIds;
-  if (spillInputPartitionIds_.empty()) {
-    return;
+  if (!spillPartitionIds.empty()) {
+    BOLT_CHECK_NOT_NULL(offsetToJoinBits);
+    const auto bitOffset = spillPartitionIds.begin()->partitionBitOffset();
+    const auto search = offsetToJoinBits->find(bitOffset);
+    BOLT_CHECK(search != offsetToJoinBits->end());
+    setupInputSpiller(
+        spillPartitionIds, HashBitRange(bitOffset, bitOffset + search->second));
   }
+}
 
-  // If 'spillInputPartitionIds_' is not empty, then we set up a spiller to
-  // spill the incoming probe inputs.
+void HashProbe::setupInputSpiller(
+    const SpillPartitionIdSet& spillPartitionIds,
+    HashBitRange hashBits) {
+  BOLT_CHECK_NULL(spiller_);
+  BOLT_CHECK(spillInputPartitionIds_.empty());
+  BOLT_CHECK(!spillPartitionIds.empty());
+  BOLT_CHECK_EQ(
+      spillPartitionIds.begin()->partitionBitOffset(), hashBits.begin());
+
+  spillInputPartitionIds_ = spillPartitionIds;
   const auto& spillConfig = spillConfig_.value();
-  uint8_t bitOffset = spillInputPartitionIds_.begin()->partitionBitOffset();
-  auto search = offsetToJoinBits->find(bitOffset);
-  BOLT_CHECK(search != offsetToJoinBits->end());
   LOG(INFO) << __FUNCTION__
-            << ": setupSpiller startBit = " << (uint32_t)bitOffset
-            << ", partitionBits = " << (uint32_t)search->second;
+            << ": setupSpiller startBit = " << (uint32_t)hashBits.begin()
+            << ", partitionBits = " << (uint32_t)hashBits.numBits();
   auto* tmpConfig = const_cast<common::SpillConfig*>(&spillConfig);
   operatorCtx_->adjustSpillCompressionKind(tmpConfig);
   spiller_ = std::make_unique<Spiller>(
       Spiller::Type::kHashJoinProbe,
       probeType_,
-      HashBitRange(bitOffset, bitOffset + search->second),
+      hashBits,
       &spillConfig,
       spillConfig.maxFileSize);
   spiller_->setSpillConfig(&spillConfig);
 
-  // Set the spill partitions to the corresponding ones at the build side. The
-  // hash probe operator itself won't trigger any spilling.
+  // Spilled probe partitions must match the spilled build partitions.
   spiller_->setPartitionsSpilled(toPartitionNumSet(spillInputPartitionIds_));
 
   spillHashFunction_ = std::make_unique<HashPartitionFunction>(
@@ -445,6 +541,13 @@ void HashProbe::maybeSetupSpillInput(
   spillInputIndicesBuffers_.resize(spillHashFunction_->numPartitions());
   rawSpillInputIndicesBuffers_.resize(spillHashFunction_->numPartitions());
   numSpillInputs_.resize(spillHashFunction_->numPartitions(), 0);
+
+  if (noMoreSpillInput_) {
+    // A peer at the barrier has no more input, but must register an empty
+    // probe partition for every spilled build partition.
+    spiller_->finishSpill(spillPartitionSet_);
+    recordSpillStats();
+  }
 }
 
 void HashProbe::asyncWaitForHashTable() {
@@ -473,6 +576,7 @@ void HashProbe::asyncWaitForHashTable() {
 
   table_ = std::move(hashBuildResult->table);
   BOLT_CHECK_NOT_NULL(table_);
+  canSpillCurrentTable_ = joinBridge_->canSpillHashTable();
 
   maybeSetupSpillInput(
       hashBuildResult->restoredPartitionId,
@@ -543,15 +647,18 @@ void HashProbe::prepareForSpillRestore() {
   spillInputPartitionIds_.clear();
   lastProbeIterator_.reset();
 
+  finishProbeRound();
+}
+
+void HashProbe::finishProbeRound() {
   BOLT_CHECK(promises_.empty() || lastProber_);
   if (!lastProber_) {
     return;
   }
   lastProber_ = false;
-  // Notify the hash build operators to build the next hash table.
   joinBridge_->probeFinished();
 
-  // Wake up the peer hash probe operators to wait for table build.
+  // Let peers wait for the next build table or finish the join.
   auto promises = std::move(promises_);
   for (auto& promise : promises) {
     promise.setValue();
@@ -565,7 +672,7 @@ void HashProbe::addSpillInput() {
     return;
   }
   if (FOLLY_UNLIKELY(!spillInputReader_->nextBatch(input_))) {
-    recordSpillReadStats();
+    recordSpillReadStats(*spillInputReader_);
     if (probeRangePartition_ && needLastProbeSideOutput()) {
       spillMatchFlagReader_.reset();
       if (matchFlagSpiller_) {
@@ -653,6 +760,7 @@ void HashProbe::prepareInputIndicesBuffers(
   BOLT_DCHECK(spillEnabled());
   const auto maxIndicesBufferBytes = numInput * sizeof(vector_size_t);
   if (nonSpillInputIndicesBuffer_ == nullptr ||
+      !nonSpillInputIndicesBuffer_->isMutable() ||
       nonSpillInputIndicesBuffer_->size() < maxIndicesBufferBytes) {
     nonSpillInputIndicesBuffer_ = allocateIndices(numInput, pool());
     rawNonSpillInputIndicesBuffer_ =
@@ -680,12 +788,11 @@ BlockingReason HashProbe::isBlocked(ContinueFuture* future) {
       break;
     case ProbeOperatorState::kRunning:
       BOLT_CHECK_NOT_NULL(table_);
-      if (spillInputReader_ != nullptr) {
+      if (spillInputReader_ != nullptr && !hasSpilledOutput()) {
         addSpillInput();
       }
       break;
     case ProbeOperatorState::kWaitForPeers:
-      BOLT_CHECK(hasMoreSpillData());
       if (!future_.valid()) {
         setRunning();
       }
@@ -1033,9 +1140,17 @@ bool HashProbe::canWrapInDictionary(
 }
 
 RowVectorPtr HashProbe::getBuildSideOutput() {
+  // Unread probe rows could match any as-yet unprobed build row. Only
+  // positively matched rows are conclusive after a downstream early exit.
+  const bool incomplete = joinBridge_->probeFinishedEarly();
+  if (incomplete && !isRightSemiFilterJoin(joinType_) &&
+      !isRightSemiProjectJoin(joinType_)) {
+    return nullptr;
+  }
   outputTableRows_.resize(outputBatchSize_);
   int32_t numOut;
-  if (isRightSemiFilterJoin(joinType_)) {
+  if (isRightSemiFilterJoin(joinType_) ||
+      (incomplete && isRightSemiProjectJoin(joinType_))) {
     numOut = table_->listProbedRows(
         &lastProbeIterator_,
         outputBatchSize_,
@@ -1077,7 +1192,10 @@ RowVectorPtr HashProbe::getBuildSideOutput() {
 
   if (isRightSemiProjectJoin(joinType_)) {
     // Populate 'match' column.
-    if (noInput_) {
+    if (incomplete) {
+      matchColumn() =
+          BaseVector::createConstant(BOOLEAN(), true, numOut, pool());
+    } else if (noInput_) {
       // Probe side is empty. All rows should return 'match = false', even
       // ones with a null join key.
       matchColumn() = createConstantFalse(numOut, pool());
@@ -1144,16 +1262,11 @@ void HashProbe::checkStateTransition(ProbeOperatorState state) {
   BOLT_CHECK_NE(state_, state);
   switch (state) {
     case ProbeOperatorState::kRunning:
-      if (!hasMoreSpillData()) {
-        BOLT_CHECK_EQ(state_, ProbeOperatorState::kWaitForBuild);
-      } else {
-        BOLT_CHECK(
-            state_ == ProbeOperatorState::kWaitForBuild ||
-            state_ == ProbeOperatorState::kWaitForPeers)
-      }
+      BOLT_CHECK(
+          state_ == ProbeOperatorState::kWaitForBuild ||
+          state_ == ProbeOperatorState::kWaitForPeers);
       break;
     case ProbeOperatorState::kWaitForPeers:
-      BOLT_CHECK(hasMoreSpillData());
       [[fallthrough]];
     case ProbeOperatorState::kWaitForBuild:
       [[fallthrough]];
@@ -1172,6 +1285,10 @@ RowVectorPtr HashProbe::getOutput() {
   }
   checkRunning();
 
+  if (auto output = readSpilledOutput()) {
+    return output;
+  }
+
   clearProjectedOutput();
   if (!input_) {
     if (!hasMoreInput()) {
@@ -1185,14 +1302,20 @@ RowVectorPtr HashProbe::getOutput() {
         prepareForSpillRestore();
         asyncWaitForHashTable();
       } else {
+        if (canSpillCurrentTable_) {
+          finishProbeRound();
+        }
         setState(ProbeOperatorState::kFinish);
         resetHashTable();
       }
-      return nullptr;
     }
     return nullptr;
   }
+  return getOutputForInput(/*toSpillOutput=*/false);
+}
 
+RowVectorPtr HashProbe::getOutputForInput(bool toSpillOutput) {
+  BOLT_CHECK_NOT_NULL(input_);
   const auto inputSize = input_->size();
 
   if (replacedWithDynamicFilter_) {
@@ -1321,6 +1444,17 @@ RowVectorPtr HashProbe::getOutput() {
       return nullptr;
     }
     BOLT_CHECK_LE(numJoinedRows, maxOutputBatchRows);
+
+    // Preload before accumulating any filtered rows: reclaim can clear the
+    // table while the loader runs, invalidating all previously listed rows.
+    if (!toSpillOutput && numOutputRows == 0) {
+      ensureLazyInputLoaded();
+      if (!emptyBuildSide && table_->numDistinct() == 0) {
+        BOLT_CHECK(needSpillInput());
+        addInput(std::move(input_));
+        return nullptr;
+      }
+    }
 
     const auto numJoinedRowsAfterFilter =
         evalFilter(numJoinedRows, numOutputRows, maxOutputBatchRows);
@@ -1931,36 +2065,31 @@ void HashProbe::noMoreInputInternal() {
     recordSpillStats();
   }
 
-  // Setup spill partition data.
-  const bool hasSpillData = hasMoreSpillData();
-  if (!needLastProbe() && !hasSpillData) {
+  // Keep early peers at the barrier while the current table can be spilled.
+  const bool waitForPeers = hasMoreSpillData() || canSpillCurrentTable_;
+  if (!needLastProbe() && !waitForPeers) {
     return;
   }
 
-  std::vector<ContinuePromise> promises;
-  std::vector<std::shared_ptr<Driver>> peers;
-  // The last operator to finish processing inputs is responsible for
-  // producing build-side rows based on the join.
-  if (!operatorCtx_->task()->allPeersFinished(
-          planNodeId(),
-          operatorCtx_->driver(),
-          hasSpillData ? &future_ : nullptr,
-          hasSpillData ? promises_ : promises,
-          peers)) {
-    if (hasSpillData) {
-      BOLT_CHECK(future_.valid());
-      setState(ProbeOperatorState::kWaitForPeers);
-    }
-    DCHECK(promises.empty());
-    return;
+  if (fixedProbeCohort_) {
+    lastProber_ = joinBridge_->probeArrived(
+        operatorCtx_->driverCtx()->driverId,
+        waitForPeers ? &future_ : nullptr,
+        noInput_,
+        probeSideHasNullKeys_);
+  } else {
+    std::vector<std::shared_ptr<Driver>> peers;
+    lastProber_ = operatorCtx_->task()->allPeersFinished(
+        planNodeId(),
+        operatorCtx_->driver(),
+        waitForPeers ? &future_ : nullptr,
+        promises_,
+        peers);
   }
-  // NOTE: if 'hasSpillData' is false, then this is the last built table to
-  // probe. Correspondingly, the hash probe operator except the last one can
-  // simply finish its processing without waiting the other peers to reach the
-  // barrier.
-  BOLT_CHECK(promises.empty());
-  BOLT_CHECK(hasSpillData || peers.empty());
-  lastProber_ = true;
+  if (!lastProber_ && waitForPeers) {
+    BOLT_CHECK(future_.valid());
+    setState(ProbeOperatorState::kWaitForPeers);
+  }
 }
 
 void HashProbe::recordSpillStats() {
@@ -1971,14 +2100,12 @@ void HashProbe::recordSpillStats() {
   Operator::recordSpillStats(spillStats);
 }
 
-void HashProbe::recordSpillReadStats() {
-  if (spillInputReader_) {
-    common::SpillReadStats spillReadStats;
-    spillReadStats.spillReadTimeUs = spillInputReader_->getSpillReadTime();
-    spillReadStats.spillDecompressTimeUs =
-        spillInputReader_->getSpillDecompressTime();
-    Operator::recordSpillReadStats(spillReadStats);
-  }
+void HashProbe::recordSpillReadStats(
+    const UnorderedStreamReader<BatchStream>& reader) {
+  common::SpillReadStats stats;
+  stats.spillReadTimeUs = reader.getSpillReadTime();
+  stats.spillDecompressTimeUs = reader.getSpillDecompressTime();
+  Operator::recordSpillReadStats(stats);
 }
 
 bool HashProbe::isFinished() {
@@ -1997,22 +2124,236 @@ void HashProbe::setRunning() {
   setState(ProbeOperatorState::kRunning);
 }
 
+bool HashProbe::canReclaim() const {
+  return joinBridge_ != nullptr && fixedProbeCohort_ && spillEnabled() &&
+      !(nullAware_ &&
+        (isAntiJoin(joinType_) || isLeftSemiProjectJoin(joinType_)));
+}
+
+bool HashProbe::canSpillTable() const {
+  return table_ != nullptr && table_->numDistinct() > 0 &&
+      spiller_ == nullptr && !probeRangePartition_ && dynamicFilters_.empty() &&
+      !canReplaceWithDynamicFilter_ && !hasSpilledOutput();
+}
+
+void HashProbe::ensureLazyInputLoaded() {
+  if (!canReclaim() || !canSpillCurrentTable_ || input_ == nullptr ||
+      replacedWithDynamicFilter_) {
+    return;
+  }
+  if (!filter_ &&
+      (isLeftSemiFilterJoin(joinType_) || isLeftSemiProjectJoin(joinType_) ||
+       isAntiJoin(joinType_))) {
+    return;
+  }
+  const bool atEnd = results_.atEnd() && !hasPendingInputRow();
+  if (atEnd && !filter_) {
+    return;
+  }
+  std::vector<column_index_t> channels;
+  const auto add = [&](column_index_t channel) {
+    if (hasUnloadedLazy(*input_->childAt(channel)) &&
+        std::find(channels.begin(), channels.end(), channel) ==
+            channels.end()) {
+      channels.push_back(channel);
+    }
+  };
+  if (!atEnd) {
+    for (const auto& projection : projectedInputColumns_) {
+      add(projection.inputChannel);
+    }
+  }
+  if (filter_) {
+    for (const auto& projection : filterInputProjections_) {
+      if (!atEnd ||
+          std::any_of(
+              projectedInputColumns_.begin(),
+              projectedInputColumns_.end(),
+              [&](const auto& output) {
+                return output.inputChannel == projection.inputChannel;
+              })) {
+        add(projection.inputChannel);
+      }
+    }
+  }
+  if (channels.empty()) {
+    return;
+  }
+  loadingLazyInput_ = true;
+  auto clearLoading = folly::makeGuard([this] { loadingLazyInput_ = false; });
+  Operator::ReclaimableSectionGuard guard(this);
+  for (const auto channel : channels) {
+    ensureLoaded(channel);
+    ensureNestedLazyLoaded(input_->childAt(channel), passingInputRows_);
+  }
+}
+
+bool HashProbe::nonReclaimableState() const {
+  return (state_ != ProbeOperatorState::kRunning &&
+          state_ != ProbeOperatorState::kWaitForPeers) ||
+      nonReclaimableSection_ || !canSpillTable();
+}
+
+void HashProbe::reclaim(
+    uint64_t /*targetBytes*/,
+    memory::MemoryReclaimer::Stats& stats) {
+  if (!canReclaim() || !joinBridge_->canSpillHashTable()) {
+    return;
+  }
+  const auto& task = operatorCtx_->task();
+  BOLT_CHECK(task->pauseRequested());
+  const auto operators =
+      task->findPeerOperators(operatorCtx_->driverCtx()->pipelineId, this);
+  BOLT_CHECK(!operators.empty());
+
+  // Validate all peers before advancing any iterator. A peer loading lazy
+  // input must retain its input and buffers so it can re-probe after loading.
+  bool hasMoreProbeInput = false;
+  for (auto* op : operators) {
+    auto* probe = static_cast<HashProbe*>(op);
+    if (probe->table_ != table_ || probe->nonReclaimableState()) {
+      ++stats.numNonReclaimableAttempts;
+      RECORD_METRIC_VALUE(kMetricMemoryNonReclaimableCount);
+      return;
+    }
+    hasMoreProbeInput |= probe->hasMoreInput();
+  }
+
+  for (auto* op : operators) {
+    auto* probe = static_cast<HashProbe*>(op);
+    if (probe->loadingLazyInput_) {
+      // Re-entering the same loader through drain can deadlock its reader.
+      continue;
+    }
+    RuntimeStatWriterScopeGuard statsWriterGuard(probe);
+    probe->spillPendingOutput();
+    probe->clearBuffers();
+    probe->pool()->release();
+  }
+
+  // Probed flags must include matches from pending input before spilling the
+  // build rows. If all input is exhausted, all remaining output is already
+  // spilled and the table can simply be discarded.
+  if (hasMoreProbeInput) {
+    auto [partitions, hashBits, spillStats] =
+        joinBridge_->spillHashTable(table_);
+    Operator::recordSpillStats(spillStats);
+    BOLT_CHECK(!partitions.empty());
+    const auto ids = toSpillPartitionIdSet(partitions);
+    for (auto* op : operators) {
+      static_cast<HashProbe*>(op)->setupInputSpiller(ids, hashBits);
+    }
+    joinBridge_->appendSpilledHashTablePartitions(
+        std::move(partitions), hashBits);
+  }
+
+  table_->clear(true);
+  for (auto* rows : table_->allRows()) {
+    rows->pool()->release();
+  }
+}
+
+void HashProbe::spillPendingOutput() {
+  const bool spillBuildOutput =
+      !hasMoreInput() && needLastProbe() && lastProber_;
+  if (input_ == nullptr && !spillBuildOutput) {
+    return;
+  }
+  BOLT_CHECK(!hasSpilledOutput());
+  Operator::NonReclaimableSectionGuard guard(this);
+  const auto& config = spillConfig_.value();
+  std::unique_ptr<Spiller> outputSpiller;
+  const auto spill = [&](const RowVectorPtr& output) {
+    if (outputSpiller == nullptr) {
+      outputSpiller = std::make_unique<Spiller>(
+          Spiller::Type::kHashJoinProbe,
+          outputType_,
+          HashBitRange{},
+          &config,
+          config.maxFileSize);
+      outputSpiller->setPartitionsSpilled({0});
+    }
+    for (const auto& child : output->children()) {
+      child->loadedVector();
+    }
+    outputSpiller->spill(0, output);
+  };
+  while (input_ != nullptr) {
+    clearProjectedOutput();
+    if (auto output = getOutputForInput(/*toSpillOutput=*/true)) {
+      spill(output);
+    }
+    // Right semi joins only mark build rows while processing input, so a
+    // null return does not imply the input batch has been consumed.
+  }
+  if (spillBuildOutput) {
+    while (auto output = getBuildSideOutput()) {
+      spill(output);
+    }
+  }
+
+  if (outputSpiller != nullptr) {
+    spilledOutput_.emplace(outputSpiller->finishSpill());
+    Operator::recordSpillStats(outputSpiller->stats());
+  }
+}
+
+RowVectorPtr HashProbe::readSpilledOutput() {
+  if (spilledOutput_.has_value()) {
+    BOLT_CHECK_NULL(spillOutputReader_);
+    spillOutputReader_ = spilledOutput_->createUnorderedReader(
+        pool(), spillConfig_->spillUringEnabled);
+    spilledOutput_.reset();
+  }
+  if (spillOutputReader_ == nullptr) {
+    return nullptr;
+  }
+  RowVectorPtr output;
+  if (spillOutputReader_->nextBatch(output)) {
+    return output;
+  }
+
+  recordSpillReadStats(*spillOutputReader_);
+  spillOutputReader_.reset();
+  return nullptr;
+}
+
+void HashProbe::clearBuffers() {
+  results_ = {};
+  lastProbeIterator_.reset();
+  nonSpillInputIndicesBuffer_.reset();
+  spillInputIndicesBuffers_.clear();
+  outputRowMapping_.reset();
+  output_.reset();
+  accumulatedRowMapping_.reset();
+  accumulatedTableRows_.clear();
+  filterTableInput_.reset();
+  for (auto& result : filterResult_) {
+    result.reset();
+  }
+  for (auto& result : filterTableResult_) {
+    result.reset();
+  }
+}
+
 void HashProbe::close() {
+  auto bridge = std::move(joinBridge_);
+  if (bridge && fixedProbeCohort_ && !operatorCtx_->task()->isCancelled()) {
+    const bool leftInputUnread = !isFinished() && needLastProbe() &&
+        (input_ != nullptr || hasMoreInput() || hasMoreSpillData());
+    bridge->probeClosed(operatorCtx_->driverCtx()->driverId, leftInputUnread);
+  }
   Operator::close();
 
   // Free up major memory usage.
-  joinBridge_.reset();
   spiller_.reset();
   matchFlagSpiller_.reset();
   table_.reset();
-  outputRowMapping_.reset();
-  accumulatedRowMapping_.reset();
-  accumulatedTableRows_.clear();
-  output_.reset();
-  nonSpillInputIndicesBuffer_.reset();
-  spillInputIndicesBuffers_.clear();
   spillInputReader_.reset();
+  spilledOutput_.reset();
+  spillOutputReader_.reset();
   spillMatchFlagReader_.reset();
+  clearBuffers();
 }
 
 void HashProbe::updateAndSpillProbeMatchFlags(

@@ -74,6 +74,8 @@ class Spiller {
     kRowContainer = 1,
   };
 
+  static constexpr char kProbedFlagColumnName[] = "__bolt_internal_probed";
+
   /// The constructor without specifying hash bits which will only use one
   /// partition by default.
 
@@ -116,7 +118,9 @@ class Spiller {
       const std::vector<SpillSortKey>& sortingKeys,
       const common::SpillConfig* spillConfig);
 
-  /// type == Type::kHashJoinBuild
+  /// type == Type::kHashJoinBuild. When spillProbedFlags is true, columnar
+  /// spills append the probed flags to rowType. Row-based spills retain the
+  /// flags in the row's fixed-width data.
   Spiller(
       Type type,
       RowContainer* container,
@@ -124,7 +128,8 @@ class Spiller {
       HashBitRange bits,
       const common::SpillConfig* spillConfig,
       uint64_t targetFileSize,
-      bool supportSkewPartition);
+      bool supportSkewPartition,
+      bool spillProbedFlags = false);
 
   /// type == Type::kHashJoinProbeMatchFlag
   Spiller(
@@ -307,13 +312,15 @@ class Spiller {
       uint64_t targetFileSize,
       folly::Executor* executor,
       uint64_t maxSpillRunRows,
-      common::RowBasedSpillMode rowBasedSpillMode);
+      common::RowBasedSpillMode rowBasedSpillMode,
+      bool spillProbedFlags = false);
 
   // Invoked to spill. If 'startRowIter' is not null, then we only spill rows
   // from row container starting at the offset pointed by 'startRowIter'.
   void spill(const RowContainerIterator* startRowIter);
 
-  // Extracts the keys, dependents or accumulators for 'rows' into '*result'.
+  // Extracts the keys, dependents, accumulators and any probed flags for 'rows'
+  // into '*result'.
   // Creates '*results' in spillPool() if nullptr. Used from Spiller and
   // RowContainerSpillMergeStream.
   void extractSpill(folly::Range<char**> rows, RowVectorPtr& result);
@@ -436,6 +443,7 @@ class Spiller {
   RowContainer* const container_{nullptr};
   folly::Executor* const executor_;
   const HashBitRange bits_;
+  const bool spillProbedFlags_;
   const RowTypePtr rowType_;
   const uint64_t maxSpillRunRows_;
 

@@ -29,6 +29,7 @@
  */
 
 #include "bolt/exec/HashJoinBridge.h"
+
 namespace bytedance::bolt::exec {
 void HashJoinBridge::start() {
   std::lock_guard<std::mutex> l(mutex_);
@@ -52,22 +53,86 @@ void HashJoinBridge::addBuilder() {
   ++numBuilders_;
 }
 
+void HashJoinBridge::addProber() {
+  std::lock_guard<std::mutex> l(mutex_);
+  numProbers_ = numProbers_.value_or(0) + 1;
+}
+
+bool HashJoinBridge::probeArrived(
+    uint32_t driverId,
+    ContinueFuture* future,
+    bool& noInput,
+    bool& hasNullKeys) {
+  std::lock_guard<std::mutex> l(mutex_);
+  BOLT_CHECK(buildResult_.has_value());
+  BOLT_CHECK(arrivedProbers_.insert(driverId).second);
+  probeHasInput_ |= !noInput;
+  probeHasNullKeys_ |= hasNullKeys;
+  if (arrivedProbers_.size() == numProbers_.value()) {
+    lastProber_ = driverId;
+    noInput = !probeHasInput_;
+    hasNullKeys = probeHasNullKeys_;
+    return true;
+  }
+  if (future != nullptr) {
+    // Build and probe waiters are both resumed when the last prober finishes
+    // the round (or when the task cancels the bridge).
+    promises_.emplace_back("HashJoinBridge::probeArrived");
+    *future = promises_.back().getSemiFuture();
+  }
+  return false;
+}
+
+void HashJoinBridge::probeClosed(uint32_t driverId, bool leftInputUnread) {
+  std::vector<ContinuePromise> promises;
+  {
+    std::lock_guard<std::mutex> l(mutex_);
+    BOLT_CHECK_GT(numProbers_.value(), 0);
+    if (leftInputUnread) {
+      probeFinishedEarly_.store(true, std::memory_order_relaxed);
+    }
+    arrivedProbers_.erase(driverId);
+    if (--*numProbers_ == 0) {
+      // No consumer remains. Discard future rounds, but let all builders of
+      // an already dispatched restore finish their current build barrier.
+      buildResult_.reset();
+      tableSpillFunc_ = nullptr;
+      spillPartitionSets_.clear();
+    } else if (
+        !cancelled_ && buildResult_ &&
+        (lastProber_ == driverId ||
+         (!lastProber_ && arrivedProbers_.size() == *numProbers_))) {
+      probeFinishedLocked();
+    } else {
+      return;
+    }
+    promises = std::move(promises_);
+  }
+  notify(std::move(promises));
+}
+
 bool HashJoinBridge::setHashTable(
     std::shared_ptr<BaseHashTable> table,
     SpillPartitionSet spillPartitionSet,
     bool hasNullKeys,
-    SpillOffsetToBitsSet offsetToJoinBits) {
+    SpillOffsetToBitsSet offsetToJoinBits,
+    HashJoinTableSpillFunc tableSpillFunc) {
   BOLT_CHECK_NOT_NULL(table, "setHashTable called with null table");
+  BOLT_CHECK(!tableSpillFunc || spillPartitionSet.empty());
 
   auto spillPartitionIdSet = toSpillPartitionIdSet(spillPartitionSet);
 
-  bool hasSpillData;
+  bool waitForProbe;
   std::vector<ContinuePromise> promises;
   {
     std::lock_guard<std::mutex> l(mutex_);
     BOLT_CHECK(started_);
     BOLT_CHECK(!buildResult_.has_value());
     BOLT_CHECK(restoringSpillShards_.empty());
+    if (numProbers_ == 0) {
+      restoringSpillPartitionId_.reset();
+      return false;
+    }
 
     if (restoringSpillPartitionId_.has_value()) {
       for (const auto& id : spillPartitionIdSet) {
@@ -90,11 +155,65 @@ bool HashJoinBridge::setHashTable(
         offsetToJoinBits);
     restoringSpillPartitionId_.reset();
 
-    hasSpillData = !spillPartitionSets_.empty();
+    tableSpillFunc_ = std::move(tableSpillFunc);
+    waitForProbe = tableSpillFunc_ || !spillPartitionSets_.empty();
     promises = std::move(promises_);
   }
   notify(std::move(promises));
-  return hasSpillData;
+  return waitForProbe;
+}
+
+bool HashJoinBridge::canSpillHashTable() {
+  std::lock_guard<std::mutex> l(mutex_);
+  return static_cast<bool>(tableSpillFunc_);
+}
+
+HashJoinTableSpillResult HashJoinBridge::spillHashTable(
+    const std::shared_ptr<BaseHashTable>& table) {
+  HashJoinTableSpillFunc spill;
+  {
+    std::lock_guard<std::mutex> l(mutex_);
+    BOLT_CHECK(!cancelled_, "Hash join spill cancelled");
+    BOLT_CHECK(buildResult_.has_value());
+    BOLT_CHECK(buildResult_->table == table);
+    BOLT_CHECK(buildResult_->spillPartitionIds.empty());
+    BOLT_CHECK(tableSpillFunc_);
+    spill = tableSpillFunc_;
+  }
+  // I/O must not hold the lock needed by cancellation. The callback owns its
+  // configuration and returns the partition layout by value.
+  auto result = spill(table);
+  {
+    std::lock_guard<std::mutex> l(mutex_);
+    BOLT_CHECK(!cancelled_, "Hash join spill cancelled");
+    BOLT_CHECK(buildResult_.has_value());
+    BOLT_CHECK(buildResult_->table == table);
+    BOLT_CHECK(buildResult_->spillPartitionIds.empty());
+  }
+  return result;
+}
+
+void HashJoinBridge::appendSpilledHashTablePartitions(
+    SpillPartitionSet spillPartitionSet,
+    HashBitRange hashBits) {
+  std::lock_guard<std::mutex> l(mutex_);
+  BOLT_CHECK(buildResult_.has_value());
+  BOLT_CHECK(buildResult_->spillPartitionIds.empty());
+  BOLT_CHECK(!spillPartitionSet.empty());
+  BOLT_CHECK(!cancelled_, "Hash join spill cancelled");
+
+  auto spillPartitionIds = toSpillPartitionIdSet(spillPartitionSet);
+  for (const auto& id : spillPartitionIds) {
+    BOLT_CHECK_EQ(id.partitionBitOffset(), hashBits.begin());
+    BOLT_CHECK(!spillPartitionSets_.contains(id));
+    if (buildResult_->restoredPartitionId.has_value()) {
+      BOLT_CHECK_LT(
+          buildResult_->restoredPartitionId->partitionBitOffset(),
+          id.partitionBitOffset());
+    }
+  }
+  spillPartitionSets_.merge(spillPartitionSet);
+  buildResult_->spillPartitionIds = std::move(spillPartitionIds);
 }
 
 void HashJoinBridge::setAntiJoinHasNullKeys() {
@@ -106,6 +225,10 @@ void HashJoinBridge::setAntiJoinHasNullKeys() {
     BOLT_CHECK(!buildResult_.has_value());
     BOLT_CHECK(restoringSpillShards_.empty());
 
+    if (numProbers_ == 0) {
+      restoringSpillPartitionId_.reset();
+      return;
+    }
     buildResult_ = HashBuildResult{};
     restoringSpillPartitionId_.reset();
     spillPartitions.swap(spillPartitionSets_);
@@ -134,35 +257,40 @@ std::optional<HashJoinBridge::HashBuildResult> HashJoinBridge::tableOrFuture(
 
 bool HashJoinBridge::probeFinished() {
   std::vector<ContinuePromise> promises;
-  bool hasSpillInput = false;
+  bool hasSpillInput;
   {
     std::lock_guard<std::mutex> l(mutex_);
-    BOLT_CHECK(started_);
-    BOLT_CHECK(buildResult_.has_value());
-    BOLT_CHECK(
-        !restoringSpillPartitionId_.has_value() &&
-        restoringSpillShards_.empty());
-    BOLT_CHECK_GT(numBuilders_, 0);
-
-    // NOTE: we are clearing the hash table as it has been fully processed and
-    // not needed anymore. We'll wait for the HashBuild operator to build a new
-    // table from the next spill partition now.
-    buildResult_.reset();
-
-    if (!spillPartitionSets_.empty()) {
-      hasSpillInput = true;
-      restoringSpillPartitionId_ = spillPartitionSets_.begin()->first;
-      restoringSpillShards_ =
-          spillPartitionSets_.begin()->second->split(numBuilders_);
-      BOLT_CHECK_EQ(restoringSpillShards_.size(), numBuilders_);
-      spillPartitionSets_.erase(spillPartitionSets_.begin());
-      promises = std::move(promises_);
-    } else {
-      BOLT_CHECK(promises_.empty());
-    }
+    hasSpillInput = probeFinishedLocked();
+    promises = std::move(promises_);
   }
   notify(std::move(promises));
   return hasSpillInput;
+}
+
+bool HashJoinBridge::probeFinishedLocked() {
+  arrivedProbers_.clear();
+  lastProber_.reset();
+  BOLT_CHECK(started_);
+  BOLT_CHECK(buildResult_.has_value());
+  BOLT_CHECK(
+      !restoringSpillPartitionId_.has_value() && restoringSpillShards_.empty());
+  BOLT_CHECK_GT(numBuilders_, 0);
+
+  // NOTE: we are clearing the hash table as it has been fully processed and
+  // not needed anymore. We'll wait for the HashBuild operator to build a new
+  // table from the next spill partition now.
+  buildResult_.reset();
+  tableSpillFunc_ = nullptr;
+
+  if (!spillPartitionSets_.empty()) {
+    restoringSpillPartitionId_ = spillPartitionSets_.begin()->first;
+    restoringSpillShards_ =
+        spillPartitionSets_.begin()->second->split(numBuilders_);
+    BOLT_CHECK_EQ(restoringSpillShards_.size(), numBuilders_);
+    spillPartitionSets_.erase(spillPartitionSets_.begin());
+    return true;
+  }
+  return false;
 }
 
 std::optional<HashJoinBridge::SpillInput> HashJoinBridge::spillInputOrFuture(
@@ -174,7 +302,7 @@ std::optional<HashJoinBridge::SpillInput> HashJoinBridge::spillInputOrFuture(
       !restoringSpillPartitionId_.has_value() || !buildResult_.has_value());
 
   if (!restoringSpillPartitionId_.has_value()) {
-    if (spillPartitionSets_.empty()) {
+    if (spillPartitionSets_.empty() && !tableSpillFunc_) {
       return HashJoinBridge::SpillInput{};
     } else {
       promises_.emplace_back("HashJoinBridge::spillInputOrFuture");
@@ -209,18 +337,31 @@ uint64_t HashJoinMemoryReclaimer::reclaim(
     uint64_t targetBytes,
     uint64_t maxWaitMs,
     memory::MemoryReclaimer::Stats& stats) {
-  uint64_t reclaimedBytes{0};
+  const auto reservedBefore = pool->reservedBytes();
+  const auto previousStatsBytes = stats.reclaimedBytes;
+  bool reclaimedFromBuild{false};
+  bool reclaimedFromProbe{false};
   pool->visitChildren([&](memory::MemoryPool* child) {
     BOLT_CHECK_EQ(child->kind(), memory::MemoryPool::Kind::kLeaf);
-    // The hash probe operator do not support memory reclaim.
-    if (!isHashBuildMemoryPool(*child)) {
+    if (!child->reclaimableBytes().has_value()) {
       return true;
     }
-    // We only need to reclaim from any one of the hash build operators
-    // which will reclaim from all the peer hash build operators.
-    reclaimedBytes = child->reclaim(targetBytes, maxWaitMs, stats);
-    return false;
+    // A single operator performs reclaim for all peers on its side.
+    if (!reclaimedFromBuild && isHashBuildMemoryPool(*child)) {
+      reclaimedFromBuild = true;
+      child->reclaim(targetBytes, maxWaitMs, stats);
+    } else if (!reclaimedFromProbe && isHashProbeMemoryPool(*child)) {
+      reclaimedFromProbe = true;
+      child->reclaim(targetBytes, maxWaitMs, stats);
+    }
+    return !reclaimedFromBuild || !reclaimedFromProbe;
   });
+
+  // A probe can release reservations held by the build side and its peers.
+  const auto reservedAfter = pool->reservedBytes();
+  const auto reclaimedBytes =
+      reservedBefore > reservedAfter ? reservedBefore - reservedAfter : 0;
+  stats.reclaimedBytes = previousStatsBytes + reclaimedBytes;
   return reclaimedBytes;
 }
 
