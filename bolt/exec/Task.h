@@ -718,6 +718,16 @@ class Task : public std::enable_shared_from_this<Task> {
     return driverFactories_[driverCtx->pipelineId]->numDrivers;
   }
 
+  /// Returns true if 'planNodeId' runs in mixed grouped execution mode in the
+  /// pipeline of 'driverCtx' (sharing a single ungrouped HashJoinBridge across
+  /// grouped split groups).
+  bool isMixedExecutionModeHashJoin(
+      DriverCtx* driverCtx,
+      const core::PlanNodeId& planNodeId) const {
+    return driverFactories_[driverCtx->pipelineId]
+        ->mixedExecutionModeHashJoinNodeIds.contains(planNodeId);
+  }
+
   /// Returns the number of created and deleted tasks since the bolt engine
   /// starts running so far.
   static uint64_t numCreatedTasks() {
