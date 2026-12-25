@@ -1293,6 +1293,7 @@ bool HashBuild::finishHashBuild() {
   if (spiller_ != nullptr && spillPartitions.empty() && !hybridJoin_ &&
       !restoringRangePartition_ && table_->numDistinct() > 0 &&
       !joinNode_->useHashTableCache() &&
+      (!isInputFromSpill() || spiller_->hashBits().numBits() > 0) &&
       !(nullAware_ &&
         (isAntiJoin(joinType_) || isLeftSemiProjectJoin(joinType_))) &&
       !operatorCtx_->task()->isGroupedExecution() &&
@@ -1302,16 +1303,24 @@ bool HashBuild::finishHashBuild() {
     spillPublishedTable = [config = *spillConfig(),
                            tableType = tableType_,
                            hashBits = spiller_->hashBits(),
-                           offsetToJoinBits = offsetTojoinBits_](
+                           task = std::weak_ptr<Task>(operatorCtx_->task())](
                               const std::shared_ptr<BaseHashTable>& table)
-        -> std::pair<SpillPartitionSet, SpillOffsetToBitsSet> {
+        -> HashJoinTableSpillResult {
       SpillPartitionSet partitions;
+      common::SpillStats stats;
       uint32_t containerIndex = 0;
       for (auto* rows : table->allRows()) {
         if (rows->numRows() == 0) {
           continue;
         }
         auto spillConfig = config;
+        spillConfig.getSpillDirPathCb = [getPath = config.getSpillDirPathCb,
+                                         task]() -> const std::string& {
+          auto owner = task.lock();
+          BOLT_CHECK(
+              owner && !owner->isCancelled(), "Hash join spill cancelled");
+          return getPath();
+        };
         spillConfig.fileNamePrefix +=
             fmt::format("-published-{}-{}", hashBits.begin(), containerIndex++);
         Spiller spiller(
@@ -1323,18 +1332,14 @@ bool HashBuild::finishHashBuild() {
             spillConfig.maxFileSize,
             /*supportSkewPartition=*/false,
             /*spillProbedFlags=*/rows->probedFlagOffset() > 0);
-        spiller.setSpillConfig(&spillConfig);
         spiller.spill();
         spiller.finishSpill(partitions);
+        stats += spiller.stats();
       }
-      for (auto it = partitions.begin(); it != partitions.end();) {
-        if (it->second->numFiles() == 0) {
-          it = partitions.erase(it);
-        } else {
-          ++it;
-        }
-      }
-      return {std::move(partitions), &offsetToJoinBits};
+      std::erase_if(partitions, [](const auto& entry) {
+        return entry.second->numFiles() == 0;
+      });
+      return {std::move(partitions), hashBits, stats};
     };
   }
   if (joinBridge_->setHashTable(

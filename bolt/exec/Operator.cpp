@@ -595,7 +595,8 @@ void Operator::recordBlockingTime(uint64_t start, BlockingReason reason) {
 }
 
 void Operator::recordSpillStats(const common::SpillStats& spillStats) {
-  BOLT_CHECK(noMoreInput_);
+  // A reclaim can finish a spiller while the operator still accepts input.
+  BOLT_CHECK(noMoreInput_ || memory::underMemoryArbitration());
   auto lockedStats = stats_.wlock();
   lockedStats->spilledInputBytes += spillStats.spilledInputBytes;
   lockedStats->spilledBytes += spillStats.spilledBytes;
