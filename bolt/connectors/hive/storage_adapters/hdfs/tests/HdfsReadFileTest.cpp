@@ -108,7 +108,7 @@ LibHdfsShim& fakeShim() {
   return shim;
 }
 
-class HdfsReadFileTest : public testing::Test {
+class HdfsReadFilePreadvTest : public testing::Test {
  protected:
   void SetUp() override {
     state_ = FakeHdfsState{};
@@ -127,7 +127,7 @@ class HdfsReadFileTest : public testing::Test {
   std::unique_ptr<HdfsReadFile> file_;
 };
 
-TEST_F(HdfsReadFileTest, preadvReadsSpanOnceAndScatters) {
+TEST_F(HdfsReadFilePreadvTest, preadvReadsSpanOnceAndScatters) {
   char head[4];
   char middle[5];
   char tail[3];
@@ -149,7 +149,7 @@ TEST_F(HdfsReadFileTest, preadvReadsSpanOnceAndScatters) {
   EXPECT_EQ(std::string(tail, sizeof(tail)), state_.data.substr(139, 3));
 }
 
-TEST_F(HdfsReadFileTest, preadvSingleRangeSkipsGaps) {
+TEST_F(HdfsReadFilePreadvTest, preadvSingleRangeSkipsGaps) {
   char out[9];
   std::vector<folly::Range<char*>> buffers = {
       {nullptr, 7},
@@ -165,7 +165,7 @@ TEST_F(HdfsReadFileTest, preadvSingleRangeSkipsGaps) {
   EXPECT_EQ(std::string(out, sizeof(out)), state_.data.substr(27, 9));
 }
 
-TEST_F(HdfsReadFileTest, preadvAllGapsDoesNotRead) {
+TEST_F(HdfsReadFilePreadvTest, preadvAllGapsDoesNotRead) {
   std::vector<folly::Range<char*>> buffers = {
       {nullptr, 10},
       {nullptr, 5},
@@ -177,14 +177,14 @@ TEST_F(HdfsReadFileTest, preadvAllGapsDoesNotRead) {
   EXPECT_EQ(state_.readCalls, 0);
 }
 
-TEST_F(HdfsReadFileTest, preadvEmptyBuffers) {
+TEST_F(HdfsReadFilePreadvTest, preadvEmptyBuffers) {
   std::vector<folly::Range<char*>> buffers;
   EXPECT_EQ(file_->preadv(0, buffers), 0);
   EXPECT_EQ(state_.openCalls, 0);
   EXPECT_EQ(state_.readCalls, 0);
 }
 
-TEST_F(HdfsReadFileTest, preadvRegionsToIOBufs) {
+TEST_F(HdfsReadFilePreadvTest, preadvRegionsToIOBufs) {
   std::vector<common::Region> regions = {
       {10, 5},
       {100, 3},
