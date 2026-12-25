@@ -33,9 +33,11 @@
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
 #include <folly/synchronization/CallOnce.h>
 #include <sys/stat.h>
+#include <new>
 #include "bolt/common/base/Exceptions.h"
 #include "bolt/common/config/Config.h"
 #include "bolt/common/file/File.h"
+#include "bolt/common/memory/Memory.h"
 
 #include <cstdio>
 #include <filesystem>
@@ -119,13 +121,21 @@ void registerFileSystem(
 std::shared_ptr<FileSystem> getFileSystem(
     std::string_view filePath,
     std::shared_ptr<const config::ConfigBase> properties) {
-  const auto& filesystems = registeredFileSystems();
-  for (const auto& p : filesystems) {
-    if (p.first(filePath)) {
-      return p.second(properties, filePath);
+  try {
+    const auto& filesystems = registeredFileSystems();
+    for (const auto& p : filesystems) {
+      if (p.first(filePath)) {
+        return p.second(properties, filePath);
+      }
     }
+    BOLT_FAIL(
+        "No registered file system matched with file path '{}'", filePath);
+  } catch (const std::bad_alloc& e) {
+    BOLT_MEM_ALLOC_ERROR(fmt::format(
+        "Filesystem lookup/create allocation failed: path={}, error={}",
+        filePath,
+        e.what()));
   }
-  BOLT_FAIL("No registered file system matched with file path '{}'", filePath);
 }
 
 namespace {
