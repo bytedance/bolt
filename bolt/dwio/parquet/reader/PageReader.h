@@ -49,6 +49,13 @@
 #include "bolt/dwio/parquet/encryption/InternalFileDecryptor.h"
 
 #include <arrow/util/rle_encoding.h>
+
+namespace bytedance::bolt::dwio::common {
+class SelectiveByteRleColumnReader;
+template <typename TReader>
+struct ExtractToReader;
+} // namespace bytedance::bolt::dwio::common
+
 namespace bytedance::bolt::parquet {
 constexpr int16_t kNonPageOrdinal = static_cast<int16_t>(-1);
 constexpr uint32_t kDefaultMaxPageHeaderSize = 16 * 1024 * 1024;
@@ -485,9 +492,23 @@ class PageReader {
     if (nulls) {
       nullsFromFastPath = false;
       booleanDecoder_->readWithVisitor<true>(nulls, visitor);
-    } else {
-      booleanDecoder_->readWithVisitor<false>(nulls, visitor);
+      return;
     }
+    if constexpr (
+        Visitor::dense && !Visitor::kHasFilter &&
+        std::is_same_v<
+            typename Visitor::Extract,
+            dwio::common::ExtractToReader<
+                dwio::common::SelectiveByteRleColumnReader>>) {
+      const auto numValues = visitor.numRows();
+      // Keep short runs on the visitor path to avoid bulk call overhead.
+      if (numValues >= BooleanDecoder::kDenseBlockSize) {
+        booleanDecoder_->readDense(numValues, visitor.rawValues(numValues));
+        visitor.setNumValues(numValues);
+        return;
+      }
+    }
+    booleanDecoder_->readWithVisitor<false>(nullptr, visitor);
   }
 
   // Returns the number of passed rows/values gathered by
