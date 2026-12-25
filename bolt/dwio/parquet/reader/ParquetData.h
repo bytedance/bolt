@@ -126,7 +126,8 @@ class ParquetData : public dwio::common::FormatData {
       bool enableDictionaryFilter,
       int32_t decodeRepDefPageCount,
       int32_t parquetRepDefMemoryLimit,
-      int32_t parquetRepDefStreamingWindowSize)
+      int32_t parquetRepDefStreamingWindowSize,
+      bool alwaysCompressed = false)
       : pool_(pool),
         type_(std::static_pointer_cast<const ParquetTypeWithId>(type)),
         rowGroups_(rowGroups),
@@ -140,7 +141,8 @@ class ParquetData : public dwio::common::FormatData {
         enableDictionaryFilter_(enableDictionaryFilter),
         decodeRepDefPageCount_(decodeRepDefPageCount),
         parquetRepDefMemoryLimit_(parquetRepDefMemoryLimit),
-        parquetRepDefStreamingWindowSize_(parquetRepDefStreamingWindowSize) {
+        parquetRepDefStreamingWindowSize_(parquetRepDefStreamingWindowSize),
+        alwaysCompressed_(alwaysCompressed) {
     rowGroupOffsets_ = std::vector<int64_t>(rowGroups_.size());
     rowGroupOffsets_[0] = 0;
     for (int32_t i = 1; i < rowGroups_.size(); ++i) {
@@ -366,6 +368,7 @@ class ParquetData : public dwio::common::FormatData {
   const int32_t decodeRepDefPageCount_;
   const int32_t parquetRepDefMemoryLimit_;
   const int32_t parquetRepDefStreamingWindowSize_;
+  const bool alwaysCompressed_;
 };
 
 } // namespace bytedance::bolt::parquet
