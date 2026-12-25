@@ -33,6 +33,7 @@
 #include <functions/InlineFlatten.h>
 #include <type/StringView.h>
 #include <type/Type.h>
+#include <type_traits>
 #include "bolt/common/base/BitUtil.h"
 #include "bolt/common/base/Portability.h"
 #include "bolt/common/base/SimdUtil.h"
@@ -232,7 +233,16 @@ bool VectorHasher::makeValueIdsFlatNoNulls(
   }
 
   bool success = true;
+  int64_t previous = 0;
   rows.applyToSelected([&](vector_size_t row) INLINE_LAMBDA {
+    if constexpr (std::is_same_v<T, int64_t>) {
+      // After mapping fails, repeating the last selected key changes
+      // neither the range nor the set of distinct values.
+      if (!success && values[row] == previous) {
+        return;
+      }
+      previous = values[row];
+    }
     makeValueIdForOneRow<T, false>(nullptr, row, values, row, result, success);
   });
 

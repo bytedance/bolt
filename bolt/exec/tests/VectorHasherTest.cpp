@@ -824,6 +824,30 @@ TEST_F(VectorHasherTest, computeValueIdsBigint) {
   testComputeValueIds<int64_t>(true);
 }
 
+TEST_F(VectorHasherTest, repeatedBigintKeysOnSelectedRows) {
+  // Both selected occurrences of -3 follow an unselected -3. Comparing
+  // with the previous physical row would miss this key.
+  auto vector = makeFlatVector<int64_t>({99, 0, 99, 0, -3, -3, -3, -3, 99, 5});
+  auto rows = makeOddRows(vector->size());
+  auto hasher = VectorHasher::create(BIGINT(), 0);
+  raw_vector<uint64_t> ids(vector->size());
+  hasher->decode(*vector, rows);
+  ASSERT_FALSE(hasher->computeValueIds(rows, ids));
+
+  uint64_t range;
+  uint64_t distinct;
+  hasher->cardinality(0, range, distinct);
+  EXPECT_EQ(10, range);
+  EXPECT_EQ(4, distinct); // Includes the null ID.
+
+  hasher->enableValueIds(1, 0);
+  std::fill(ids.begin(), ids.end(), 0);
+  hasher->decode(*vector, rows);
+  ASSERT_TRUE(hasher->computeValueIds(rows, ids));
+  const std::vector<uint64_t> expected{0, 1, 0, 1, 0, 2, 0, 2, 0, 3};
+  EXPECT_EQ(expected, std::vector<uint64_t>(ids.begin(), ids.end()));
+}
+
 TEST_F(VectorHasherTest, computeValueIdsInteger) {
   testComputeValueIds<int32_t>(false);
   testComputeValueIds<int32_t>(true);
