@@ -287,6 +287,10 @@ Spiller::Spiller(
     rowInfo_ = std::make_optional<RowFormatInfo>(
         container_,
         rowBasedSpillMode == common::RowBasedSpillMode::COMPRESSION);
+    if (type_ == Type::kHashJoinBuild) {
+      // This bit records a join match, not an aggregation next-equal link.
+      rowInfo_->nextEqualOffset = 0;
+    }
   }
   BOLT_TEST_ADJUST(
       "bytedance::bolt::exec::Spiller", const_cast<HashBitRange*>(&bits_));

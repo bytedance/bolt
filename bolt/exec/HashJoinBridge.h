@@ -30,7 +30,9 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
+#include <unordered_set>
 #include <utility>
 
 #include "bolt/exec/HashTable.h"
@@ -39,10 +41,13 @@
 #include "bolt/exec/Spill.h"
 namespace bytedance::bolt::exec {
 
-// The returned bit map must remain valid for the published table's probe round.
-using HashJoinTableSpillFunc =
-    std::function<std::pair<SpillPartitionSet, SpillOffsetToBitsSet>(
-        const std::shared_ptr<BaseHashTable>&)>;
+struct HashJoinTableSpillResult {
+  SpillPartitionSet partitions;
+  HashBitRange hashBits;
+  common::SpillStats stats;
+};
+using HashJoinTableSpillFunc = std::function<HashJoinTableSpillResult(
+    const std::shared_ptr<BaseHashTable>&)>;
 
 /// Hands over a hash table from a multi-threaded build pipeline to a
 /// multi-threaded probe pipeline. This is owned by shared_ptr by all the build
@@ -57,6 +62,25 @@ class HashJoinBridge : public JoinBridge {
   /// 'numBuilders_'. The latter is used to split the spill partition data among
   /// HashBuild operators to parallelize the restoring operation.
   void addBuilder();
+
+  /// Fixed-cohort probes register before execution and retire on close. Only
+  /// surviving probes participate in subsequent spill rounds.
+  void addProber();
+
+  /// Returns true for the last live prober in this round, updating its input
+  /// and null-key flags with observations from all probers and prior rounds.
+  /// Earlier arrivals can wait on 'future' for the round to finish.
+  bool probeArrived(
+      uint32_t driverId,
+      ContinueFuture* future,
+      bool& noInput,
+      bool& hasNullKeys);
+
+  /// Retires this prober from the current and all subsequent rounds.
+  void probeClosed(uint32_t driverId, bool leftInputUnread);
+  bool probeFinishedEarly() const {
+    return probeFinishedEarly_.load(std::memory_order_relaxed);
+  }
 
   /// 'spillPartitionSet' contains the spilled partitions while building
   /// 'table'. Returns true if builders should wait for the probe side because
@@ -73,13 +97,13 @@ class HashJoinBridge : public JoinBridge {
   bool canSpillHashTable();
 
   /// Spills the current table on behalf of the paused probe operators.
-  std::pair<SpillPartitionSet, SpillOffsetToBitsSet> spillHashTable(
+  HashJoinTableSpillResult spillHashTable(
       const std::shared_ptr<BaseHashTable>& table);
 
   /// Registers the table partitions spilled during probing for later restore.
   void appendSpilledHashTablePartitions(
       SpillPartitionSet spillPartitionSet,
-      SpillOffsetToBitsSet offsetToJoinBits);
+      HashBitRange hashBits);
 
   void setAntiJoinHasNullKeys();
 
@@ -150,13 +174,23 @@ class HashJoinBridge : public JoinBridge {
   }
 
   void resetHashTable() {
+    std::lock_guard<std::mutex> l(mutex_);
     if (buildResult_.has_value()) {
       buildResult_->table.reset();
     }
   }
 
  private:
+  bool probeFinishedLocked();
+
   uint32_t numBuilders_{0};
+  // Disengaged for grouped/morsel execution, which uses the task barrier.
+  std::optional<uint32_t> numProbers_;
+  std::unordered_set<uint32_t> arrivedProbers_;
+  std::optional<uint32_t> lastProber_;
+  bool probeHasInput_{false};
+  bool probeHasNullKeys_{false};
+  std::atomic_bool probeFinishedEarly_{false};
 
   std::optional<HashBuildResult> buildResult_;
 

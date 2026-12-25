@@ -114,13 +114,14 @@ class HashProbe : public Operator {
 
   void setupInputSpiller(
       const SpillPartitionIdSet& spillPartitionIds,
-      SpillOffsetToBitsSet offsetToJoinBits);
+      HashBitRange hashBits);
 
   bool canSpillTable() const;
   bool nonReclaimableState() const;
+  void ensureLazyInputLoaded();
 
   // Processes the current batch using the existing join result iterator.
-  RowVectorPtr getOutputForInput(core::ExecCtx* outputCtx);
+  RowVectorPtr getOutputForInput(bool toSpillOutput);
 
   // Drains any remaining results from the current table while it is intact.
   void spillPendingOutput();
@@ -130,7 +131,6 @@ class HashProbe : public Operator {
   RowVectorPtr readSpilledOutput();
 
   void clearBuffers();
-  void clearOutputBuffers();
   void finishProbeRound();
 
   // Sets up 'filter_' and related members.p
@@ -140,15 +140,13 @@ class HashProbe : public Operator {
       const RowTypePtr& tableType);
 
   // Check if output_ can be reused and if not make a new one.
-  void prepareOutput(vector_size_t size, memory::MemoryPool* outputPool);
+  void prepareOutput(vector_size_t size);
 
   // Populate output columns.
-  void fillOutput(vector_size_t size, memory::MemoryPool* outputPool);
+  void fillOutput(vector_size_t size);
 
   // Populate 'match' output column for the left semi join project,
-  void fillLeftSemiProjectMatchColumn(
-      vector_size_t size,
-      memory::MemoryPool* outputPool);
+  void fillLeftSemiProjectMatchColumn(vector_size_t size);
 
   // Clears the columns of 'output_' that are projected from
   // 'input_'. This should be done when preparing to produce a next
@@ -161,7 +159,7 @@ class HashProbe : public Operator {
   // Populate output columns with matching build-side rows
   // for the right semi join and non-matching build-side rows
   // for right join and full join.
-  RowVectorPtr getBuildSideOutput(memory::MemoryPool* outputPool);
+  RowVectorPtr getBuildSideOutput();
 
   // Applies 'filter_' to 'numRows' joined rows and compacts the passing rows
   // directly into the accumulation buffers starting at 'outputOffset'.
@@ -170,8 +168,7 @@ class HashProbe : public Operator {
   vector_size_t evalFilter(
       vector_size_t numRows,
       vector_size_t outputOffset,
-      vector_size_t maxOutputBatchRows,
-      core::ExecCtx* outputCtx);
+      vector_size_t maxOutputBatchRows);
 
   inline bool filterPassed(vector_size_t row) {
     return filterInputRows_.isValid(row) &&
@@ -180,9 +177,7 @@ class HashProbe : public Operator {
   }
 
   // Populate filter input columns.
-  RowVectorPtr fillFilterInput(
-      vector_size_t size,
-      memory::MemoryPool* outputPool);
+  RowVectorPtr fillFilterInput(vector_size_t size);
 
   // Prepare filter row selectivity for null-aware join. 'numRows'
   // specifies the number of rows in 'filterInputRows_' to process. If
@@ -191,8 +186,7 @@ class HashProbe : public Operator {
   void prepareFilterRowsForNullAwareJoin(
       const RowVector* filterInput,
       vector_size_t numRows,
-      bool filterPropagateNulls,
-      memory::MemoryPool* outputPool);
+      bool filterPropagateNulls);
 
   // Evaluate the filter for null-aware anti or left semi project join.
   SelectivityVector evalFilterForNullAwareJoin(
@@ -321,6 +315,7 @@ class HashProbe : public Operator {
   const RowTypePtr probeType_;
 
   std::shared_ptr<HashJoinBridge> joinBridge_;
+  const bool fixedProbeCohort_;
 
   ProbeOperatorState state_{ProbeOperatorState::kWaitForBuild};
 
@@ -330,15 +325,8 @@ class HashProbe : public Operator {
   // disk spilling has been triggered.
   ContinueFuture future_{ContinueFuture::makeEmpty()};
 
-  // Used with 'future_' for the same purpose. 'promises_' will be fulfilled
-  // after finishes the last probe processing and hash build operator
-  // notification.
-  //
-  // NOTE: for a given probe operator, it has either 'future_' or 'promises_'
-  // set, but not both. All but last probe operators get futures that are
-  // fulfilled when the last probe operator finishes. The last probe operator
-  // doesn't get a future, but collects the promises from the Task and uses
-  // those to wake up peers.
+  // For grouped or morsel execution the last prober wakes the task barrier
+  // itself. For a fixed cohort the bridge wakes both probe and build waiters.
   std::vector<ContinuePromise> promises_;
 
   // True if this is the last hash probe operator in the pipeline that finishes
@@ -366,6 +354,7 @@ class HashProbe : public Operator {
   // same pipeline.
   std::shared_ptr<BaseHashTable> table_;
   bool canSpillCurrentTable_{false};
+  bool loadingLazyInput_{false};
 
   // Indicates whether there was no input. Used for right semi join project.
   bool noInput_{true};
@@ -705,7 +694,6 @@ class HashProbe : public Operator {
   // the reader until normal execution resumes.
   std::optional<SpillPartition> spilledOutput_;
   std::unique_ptr<UnorderedStreamReader<BatchStream>> spillOutputReader_;
-  common::SpillStats pendingOutputSpillStats_;
 
   bool hitSampling_{false};
 
