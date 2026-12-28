@@ -885,6 +885,45 @@ TEST_F(VectorHasherTest, repeatedBigintWithNulls) {
   }
 }
 
+TEST_F(VectorHasherTest, nullableBigintRangeFailureAndRetry) {
+  auto seed = makeFlatVector<int64_t>({7, 8});
+  auto batch = makeNullableFlatVector<int64_t>(
+      {99, 7, 99, std::nullopt, 99, 8, 99, 9, 99, std::nullopt, 99, -4});
+  auto rows = makeOddRows(batch->size());
+  raw_vector<uint64_t> ids(batch->size());
+  VectorHasher hasher(BIGINT(), 0);
+  SelectivityVector seedRows(seed->size());
+  hasher.decode(*seed, seedRows);
+  ASSERT_FALSE(hasher.computeValueIds(seedRows, ids));
+  hasher.enableValueRange(1, 0);
+  hasher.decode(*batch, rows);
+  ASSERT_FALSE(hasher.computeValueIds(rows, ids));
+
+  // The first miss (9) and the remaining non-null key (-4) both count.
+  // Unselected values must not extend the range.
+  uint64_t range;
+  uint64_t distinct;
+  hasher.cardinality(0, range, distinct);
+  EXPECT_EQ(15, range);
+  EXPECT_EQ(5, distinct);
+
+  for (uint64_t multiplier : {1, 16}) {
+    hasher.enableValueRange(multiplier, 0);
+    std::iota(ids.begin(), ids.end(), 0);
+    hasher.decode(*batch, rows);
+    ASSERT_TRUE(hasher.computeValueIds(rows, ids));
+    const std::vector<uint64_t> selectedIds{12, 0, 13, 14, 0, 1};
+    for (vector_size_t i = 0; i < batch->size(); ++i) {
+      if (!rows.isValid(i)) {
+        EXPECT_EQ(ids[i], i);
+      } else {
+        const auto id = selectedIds[i / 2];
+        EXPECT_EQ(ids[i], multiplier == 1 ? id : i + multiplier * id);
+      }
+    }
+  }
+}
+
 TEST_F(VectorHasherTest, repeatedBigintMixedRuns) {
   // Exercise both orders: a run followed by isolated keys and isolated
   // keys followed by a run. Neither order may affect per-row contributions.

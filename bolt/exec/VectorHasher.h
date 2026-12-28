@@ -378,7 +378,7 @@ class VectorHasher {
 
   struct PreviousBigint;
 
-  template <typename T, bool mayHaveNulls>
+  template <typename T, bool mayHaveNulls, bool rangeOnly = false>
   FOLLY_ALWAYS_INLINE void makeValueIdForOneRow(
       const uint64_t* nulls,
       vector_size_t row,
@@ -513,14 +513,18 @@ class VectorHasher {
     return inRange;
   }
 
+  uint64_t rangeValueId(int64_t value) const {
+    if (value > max_ || value < min_) {
+      return kUnmappable;
+    }
+    return value - min_ + 1;
+  }
+
   template <typename T>
   uint64_t valueId(T value) {
     auto int64Value = toInt64(value);
     if (isRange_) {
-      if (int64Value > max_ || int64Value < min_) {
-        return kUnmappable;
-      }
-      return int64Value - min_ + 1;
+      return rangeValueId(int64Value);
     }
 
     UniqueValue unique(value);
@@ -540,10 +544,7 @@ class VectorHasher {
   uint64_t lookupValueId(T value) const {
     auto int64Value = toInt64(value);
     if (isRange_) {
-      if (int64Value > max_ || int64Value < min_) {
-        return kUnmappable;
-      }
-      return int64Value - min_ + 1;
+      return rangeValueId(int64Value);
     }
     UniqueValue unique(value);
     auto iter = uniqueValues_.find(unique);

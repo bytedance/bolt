@@ -201,7 +201,7 @@ struct VectorHasher::PreviousBigint {
   uint64_t id{0};
 };
 
-template <typename T, bool mayHaveNulls>
+template <typename T, bool mayHaveNulls, bool rangeOnly>
 void VectorHasher::makeValueIdForOneRow(
     const uint64_t* nulls,
     vector_size_t row,
@@ -220,7 +220,7 @@ void VectorHasher::makeValueIdForOneRow(
   }
   T value = values[valueRow];
   bool repeated = false;
-  if constexpr (std::is_same_v<T, int64_t>) {
+  if constexpr (!rangeOnly && std::is_same_v<T, int64_t>) {
     if (previous != nullptr) {
       repeated = previous->value == value && previous->id != 0;
       previous->value = value;
@@ -232,10 +232,15 @@ void VectorHasher::makeValueIdForOneRow(
     }
     return;
   }
-  // Reuse this column's ID, never another row's combined key.
-  const auto id = repeated ? previous->id : valueId(value);
-  if (previous != nullptr) {
-    previous->id = id;
+  uint64_t id;
+  if constexpr (rangeOnly) {
+    id = rangeValueId(value);
+  } else {
+    // Reuse this column's ID, never another row's combined key.
+    id = repeated ? previous->id : valueId(value);
+    if (previous != nullptr) {
+      previous->id = id;
+    }
   }
   if (id == kUnmappable) {
     success = false;
@@ -288,8 +293,11 @@ bool VectorHasher::makeValueIdsFlatWithNulls(
   bool success = true;
   if constexpr (std::is_same_v<T, int64_t>) {
     if (isRange_) {
+      // The batch already has a range mapping. Keep the dictionary path
+      // out of the loop, but still analyze the first miss and its suffix.
       rows.applyToSelected([&](vector_size_t row) INLINE_LAMBDA {
-        makeValueIdForOneRow<T, true>(nulls, row, values, row, result, success);
+        makeValueIdForOneRow<T, /*mayHaveNulls=*/true, /*rangeOnly=*/true>(
+            nulls, row, values, row, result, success);
       });
       return success;
     }
