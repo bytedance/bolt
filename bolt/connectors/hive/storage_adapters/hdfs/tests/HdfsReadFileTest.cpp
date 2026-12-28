@@ -12,15 +12,19 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * Tests vectored reads with a fake HDFS shim.
  */
 
 #include "bolt/connectors/hive/storage_adapters/hdfs/HdfsReadFile.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
+#include "bolt/common/base/tests/GTestUtils.h"
 #include "bolt/external/hdfs/ArrowHdfsInternal.h"
 
 using namespace bytedance::bolt;
@@ -31,8 +35,10 @@ namespace {
 struct FakeHdfsState {
   std::string data;
   hdfsFileInfo fileInfo{};
+  tOffset actualSize{0};
   tOffset position{0};
   tOffset lastSeekOffset{-1};
+  bool returnedEof{false};
   uint64_t openCalls{0};
   uint64_t seekCalls{0};
   uint64_t readCalls{0};
@@ -68,22 +74,34 @@ int fakeSeek(hdfsFS fs, hdfsFile /*file*/, tOffset desiredPos) {
   ++state->seekCalls;
   state->lastSeekOffset = desiredPos;
   state->position = desiredPos;
+  state->returnedEof = false;
   return 0;
 }
 
 tSize fakeRead(hdfsFS fs, hdfsFile /*file*/, void* buffer, tSize length) {
   auto* state = reinterpret_cast<FakeHdfsState*>(fs);
-  const auto available =
-      state->data.size() - static_cast<size_t>(state->position);
-  const auto toRead = std::min<size_t>(length, available);
-  if (toRead > 0) {
-    std::memcpy(
-        buffer,
-        state->data.data() + static_cast<size_t>(state->position),
-        toRead);
-  }
-  state->position += static_cast<tOffset>(toRead);
   ++state->readCalls;
+  if (length < 0 || state->returnedEof) {
+    // Fail rather than hanging the test if the caller retries after EOF.
+    return -1;
+  }
+  if (state->position >= state->actualSize) {
+    state->returnedEof = true;
+    return 0;
+  }
+  const auto position = static_cast<size_t>(state->position);
+  const auto toRead =
+      std::min<tOffset>(length, state->actualSize - state->position);
+  // A large logical file may have a zero-filled tail without storing it.
+  if (position < state->data.size()) {
+    const auto fromData =
+        std::min<size_t>(toRead, state->data.size() - position);
+    std::memcpy(buffer, state->data.data() + position, fromData);
+    std::memset(static_cast<char*>(buffer) + fromData, 0, toRead - fromData);
+  } else {
+    std::memset(buffer, 0, toRead);
+  }
+  state->position += toRead;
   state->readBytes += toRead;
   return static_cast<tSize>(toRead);
 }
@@ -116,7 +134,8 @@ class HdfsReadFilePreadvTest : public testing::Test {
     for (size_t i = 0; i < state_.data.size(); ++i) {
       state_.data[i] = static_cast<char>('a' + (i % 26));
     }
-    state_.fileInfo.mSize = state_.data.size();
+    state_.actualSize = state_.data.size();
+    state_.fileInfo.mSize = state_.actualSize;
     state_.fileInfo.mBlockSize = 4096;
 
     file_ = std::make_unique<HdfsReadFile>(
@@ -152,6 +171,7 @@ TEST_F(HdfsReadFilePreadvTest, preadvReadsSpanOnceAndScatters) {
 TEST_F(HdfsReadFilePreadvTest, preadvSingleRangeSkipsGaps) {
   char out[9];
   std::vector<folly::Range<char*>> buffers = {
+      {out, size_t{0}},
       {nullptr, 7},
       {out, sizeof(out)},
       {nullptr, 5},
@@ -182,6 +202,77 @@ TEST_F(HdfsReadFilePreadvTest, preadvEmptyBuffers) {
   EXPECT_EQ(file_->preadv(0, buffers), 0);
   EXPECT_EQ(state_.openCalls, 0);
   EXPECT_EQ(state_.readCalls, 0);
+}
+
+TEST_F(HdfsReadFilePreadvTest, preadvAtAndBeyondEofDoesNotRead) {
+  char out = '?';
+  std::vector<folly::Range<char*>> buffers = {{&out, 1}};
+
+  EXPECT_EQ(file_->preadv(file_->size(), buffers), 0);
+  EXPECT_EQ(file_->preadv(file_->size() + 1, buffers), 0);
+  EXPECT_EQ(out, '?');
+  EXPECT_EQ(state_.openCalls, 0);
+  EXPECT_EQ(state_.readCalls, 0);
+}
+
+TEST_F(HdfsReadFilePreadvTest, preadvClampsSingleRangeAtEof) {
+  char out[2] = {'?', '?'};
+  std::vector<folly::Range<char*>> buffers = {{nullptr, 1}, {out, sizeof(out)}};
+
+  EXPECT_EQ(file_->preadv(file_->size() - 2, buffers), 2);
+  EXPECT_EQ(out[0], state_.data.back());
+  EXPECT_EQ(out[1], '?');
+  EXPECT_EQ(state_.lastSeekOffset, file_->size() - 1);
+  EXPECT_EQ(state_.readBytes, 1);
+}
+
+TEST_F(HdfsReadFilePreadvTest, preadvClampsScatteredRangesAtEof) {
+  char head = '?';
+  char tail[3] = {'?', '?', '?'};
+  char pastEof = '?';
+  std::vector<folly::Range<char*>> buffers = {
+      {&head, 1}, {nullptr, 3}, {tail, sizeof(tail)}, {&pastEof, 1}};
+  const auto offset = file_->size() - 6;
+
+  EXPECT_EQ(file_->preadv(offset, buffers), 6);
+  EXPECT_EQ(head, state_.data[offset]);
+  EXPECT_EQ(
+      std::string(tail, sizeof(tail)), state_.data.substr(offset + 4) + '?');
+  EXPECT_EQ(pastEof, '?');
+  EXPECT_EQ(state_.readCalls, 1);
+  EXPECT_EQ(state_.readBytes, 6);
+}
+
+TEST_F(HdfsReadFilePreadvTest, preadvFailsOnUnexpectedEof) {
+  --state_.actualSize;
+  char out[2];
+  std::vector<folly::Range<char*>> buffers = {{out, sizeof(out)}};
+
+  BOLT_ASSERT_THROW(
+      file_->preadv(file_->size() - 2, buffers),
+      "Unexpected end of HDFS file at offset 4095");
+  EXPECT_EQ(state_.readCalls, 2);
+  EXPECT_EQ(state_.readBytes, 1);
+}
+
+TEST_F(HdfsReadFilePreadvTest, preadvLargeSpanReadsOnlyDataRanges) {
+  constexpr uint64_t kMaxReadSize = std::numeric_limits<tSize>::max();
+  state_.actualSize = kMaxReadSize + 1;
+  state_.fileInfo.mSize = state_.actualSize;
+  HdfsReadFile file(
+      &fakeShim(), reinterpret_cast<hdfsFS>(&state_), "/fake/large.parquet");
+  char head = '?';
+  char tail = '?';
+  std::vector<folly::Range<char*>> buffers = {
+      {&head, 1}, {nullptr, kMaxReadSize - 1}, {&tail, 1}};
+
+  EXPECT_EQ(file.preadv(0, buffers), kMaxReadSize + 1);
+  EXPECT_EQ(head, state_.data.front());
+  EXPECT_EQ(tail, '\0');
+  EXPECT_EQ(state_.seekCalls, 2);
+  EXPECT_EQ(state_.lastSeekOffset, kMaxReadSize);
+  EXPECT_EQ(state_.readCalls, 2);
+  EXPECT_EQ(state_.readBytes, 2);
 }
 
 TEST_F(HdfsReadFilePreadvTest, preadvRegionsToIOBufs) {

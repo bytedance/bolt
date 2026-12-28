@@ -29,10 +29,16 @@
  */
 
 #include "HdfsReadFile.h"
+#include <algorithm>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include "bolt/external/hdfs/ArrowHdfsInternal.h"
 namespace bytedance::bolt {
+
+namespace {
+constexpr uint64_t kMaxHdfsReadSize = std::numeric_limits<tSize>::max();
+} // namespace
 
 struct HdfsFile {
   filesystems::arrow::io::internal::LibHdfsShim* driver_;
@@ -69,7 +75,7 @@ struct HdfsFile {
         driver_->GetLastExceptionRootCause());
   }
 
-  int32_t read(char* pos, uint64_t length) const {
+  tSize read(char* pos, tSize length) const {
     auto bytesRead = driver_->Read(client_, handle_, pos, length);
     BOLT_CHECK(bytesRead >= 0, "Read failure in HDFSReadFile::preadInternal.");
     return bytesRead;
@@ -119,7 +125,13 @@ class HdfsReadFile::Impl {
     file_->seek(offset);
     uint64_t totalBytesRead = 0;
     while (totalBytesRead < length) {
-      auto bytesRead = file_->read(pos, length - totalBytesRead);
+      const auto readSize = std::min(length - totalBytesRead, kMaxHdfsReadSize);
+      const auto bytesRead = file_->read(pos, static_cast<tSize>(readSize));
+      BOLT_CHECK_GT(
+          bytesRead,
+          0,
+          "Unexpected end of HDFS file at offset {}",
+          offset + totalBytesRead);
       totalBytesRead += bytesRead;
       pos += bytesRead;
     }
@@ -140,45 +152,61 @@ class HdfsReadFile::Impl {
   uint64_t preadv(
       uint64_t offset,
       const std::vector<folly::Range<char*>>& buffers) const {
-    // 'buffers' contains Ranges(data, size) with some gaps (data = nullptr) in
-    // between. This call must populate the ranges (except gap ranges)
-    // sequentially starting from 'offset'. HDFS does not expose a
-    // scatter/gather read API, so read the full span in one call and copy the
-    // data ranges into place.
-    uint64_t totalLength = 0;
-    int32_t numDataRanges = 0;
-    const folly::Range<char*>* singleRange = nullptr;
-    uint64_t singleRangeOffset = 0;
-    for (const auto& range : buffers) {
-      if (range.data() != nullptr) {
-        ++numDataRanges;
-        singleRange = &range;
-        singleRangeOffset = offset + totalLength;
-      }
-      totalLength += range.size();
-    }
-    if (totalLength == 0) {
+    if (offset >= size()) {
       return 0;
     }
-    checkFileReadParameters(offset, totalLength);
+    // Count gaps toward the span, but only up to the known end of the file.
+    const auto available = size() - offset;
+    uint64_t totalLength = 0;
+    size_t numDataRanges = 0;
+    char* singleRangeData = nullptr;
+    uint64_t singleRangeOffset = 0;
+    uint64_t singleRangeLength = 0;
+    for (const auto& range : buffers) {
+      const auto length =
+          std::min<uint64_t>(range.size(), available - totalLength);
+      if (range.data() != nullptr && length > 0) {
+        ++numDataRanges;
+        singleRangeData = range.data();
+        singleRangeOffset = offset + totalLength;
+        singleRangeLength = length;
+      }
+      totalLength += length;
+      if (totalLength == available) {
+        break;
+      }
+    }
     if (numDataRanges == 0) {
       return totalLength;
     }
     if (numDataRanges == 1) {
-      // Avoid an intermediate buffer when only one output range is present.
-      preadInternal(
-          singleRangeOffset, singleRange->size(), singleRange->data());
+      preadInternal(singleRangeOffset, singleRangeLength, singleRangeData);
       return totalLength;
     }
 
-    std::unique_ptr<char[]> result(new char[totalLength]);
-    preadInternal(offset, totalLength, result.get());
+    // HDFS has no scatter/gather read. For spans that fit in one HDFS request,
+    // coalesce the reads; for larger spans, skip gaps and read directly
+    // instead.
+    std::unique_ptr<char[]> result;
+    if (totalLength <= kMaxHdfsReadSize) {
+      result.reset(new char[totalLength]);
+      preadInternal(offset, totalLength, result.get());
+    }
     uint64_t resultOffset = 0;
     for (const auto& range : buffers) {
-      if (range.data() != nullptr) {
-        memcpy(range.data(), result.get() + resultOffset, range.size());
+      const auto length =
+          std::min<uint64_t>(range.size(), totalLength - resultOffset);
+      if (range.data() != nullptr && length > 0) {
+        if (result) {
+          memcpy(range.data(), result.get() + resultOffset, length);
+        } else {
+          preadInternal(offset + resultOffset, length, range.data());
+        }
       }
-      resultOffset += range.size();
+      resultOffset += length;
+      if (resultOffset == totalLength) {
+        break;
+      }
     }
     return totalLength;
   }
