@@ -28,6 +28,7 @@
  * --------------------------------------------------------------------------
  */
 
+#include <folly/ScopeGuard.h>
 #include <functions/lib/aggregates/SumAggregateBase.h>
 #include "bolt/common/base/tests/GTestUtils.h"
 #include "bolt/exec/AggregationHook.h"
@@ -474,6 +475,91 @@ TEST_F(SumTest, integerAggregateOverflow) {
   testAggregateOverflow<int16_t, int64_t>();
   testAggregateOverflow<int32_t, int64_t>();
   testAggregateOverflow<int64_t, int64_t>(true);
+}
+
+TEST_F(SumTest, integerOverflowModes) {
+  using namespace functions::aggregate;
+  const auto originalOverflow = Overflow;
+  auto restoreOverflow = folly::makeGuard([&] { Overflow = originalOverflow; });
+
+  for (const bool checkOverflow : {true, false}) {
+    setSumAggOverflowCheckFlag(checkOverflow);
+    for (const auto& [limit, adder] :
+         {std::pair<int64_t, int64_t>{std::numeric_limits<int64_t>::max(), 1},
+          std::pair<int64_t, int64_t>{
+              std::numeric_limits<int64_t>::min(), -1}}) {
+      const auto wrapped = limit > 0 ? std::numeric_limits<int64_t>::min()
+                                     : std::numeric_limits<int64_t>::max();
+      for (const auto* encoding : {"flat", "nulls", "dictionary"}) {
+        VectorPtr input;
+        if (std::string_view(encoding) == "nulls") {
+          input = makeNullableFlatVector<int64_t>({limit, std::nullopt, adder});
+        } else {
+          input = makeFlatVector<int64_t>({limit, adder});
+        }
+        if (std::string_view(encoding) == "dictionary") {
+          input = BaseVector::wrapInDictionary(
+              nullptr,
+              bolt::test::makeIndicesInReverse(input->size(), pool()),
+              input->size(),
+              input);
+        }
+        for (const bool singleGroup : {false, true}) {
+          for (const bool intermediate : {false, true}) {
+            SCOPED_TRACE(fmt::format(
+                "check={} limit={} encoding={} single={} intermediate={}",
+                checkOverflow,
+                limit,
+                encoding,
+                singleGroup,
+                intermediate));
+            HashStringAllocator allocator(pool());
+            auto aggregate = exec::Aggregate::create(
+                "sum",
+                core::AggregationNode::Step::kSingle,
+                {BIGINT()},
+                BIGINT(),
+                core::QueryConfig({}));
+            aggregate->setAllocator(&allocator);
+            aggregate->setOffsets(
+                offsetof(SumRow<int64_t>, sum),
+                offsetof(SumRow<int64_t>, nulls),
+                1,
+                0);
+            SumRow<int64_t> state{};
+            char* group = reinterpret_cast<char*>(&state);
+            const vector_size_t index = 0;
+            aggregate->initializeNewGroups(
+                &group, folly::Range<const vector_size_t*>(&index, 1));
+            std::vector<char*> groups(input->size(), group);
+            const SelectivityVector rows(input->size());
+            const std::vector<VectorPtr> args{input};
+            auto update = [&] {
+              if (singleGroup) {
+                if (intermediate) {
+                  aggregate->addSingleGroupIntermediateResults(
+                      group, rows, args, false);
+                } else {
+                  aggregate->addSingleGroupRawInput(group, rows, args, false);
+                }
+              } else if (intermediate) {
+                aggregate->addIntermediateResults(
+                    groups.data(), rows, args, false);
+              } else {
+                aggregate->addRawInput(groups.data(), rows, args, false);
+              }
+            };
+            if (checkOverflow) {
+              BOLT_ASSERT_THROW(update(), "integer overflow");
+            } else {
+              ASSERT_NO_THROW(update());
+            }
+            EXPECT_EQ(state.sum, wrapped);
+          }
+        }
+      }
+    }
+  }
 }
 
 TEST_F(SumTest, floatAggregateOverflow) {
