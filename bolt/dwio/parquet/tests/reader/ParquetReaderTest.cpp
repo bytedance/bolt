@@ -632,6 +632,69 @@ TEST_F(ParquetReaderTest, varcharFilterAppliedForStringLogicalType) {
   EXPECT_GE(n, 0);
 }
 
+TEST_F(ParquetReaderTest, dataPageV2CompressionFlags) {
+  // Four row groups contain explicitly uncompressed, compressed, default
+  // compressed V2 pages, and an UNCOMPRESSED column chunk, respectively.
+  // Definition levels stay uncompressed; rows 1 and 4 in each group are null.
+  const auto path =
+      getExampleFilePath("data_page_v2_compression_flags.parquet");
+  dwio::common::ReaderOptions readerOptions{leafPool_.get()};
+  auto reader = createReader(path, readerOptions);
+  ASSERT_EQ(reader->numberOfRows(), 32);
+
+  const auto schema = ROW({"a"}, {BIGINT()});
+  auto rowReaderOptions = getReaderOpts(schema);
+  rowReaderOptions.setScanSpec(makeScanSpec(schema));
+  auto rowReader = reader->createRowReader(rowReaderOptions);
+  std::vector<std::optional<int64_t>> values;
+  for (int64_t row = 0; row < 32; ++row) {
+    values.push_back(
+        row % 8 == 1 || row % 8 == 4 ? std::nullopt
+                                     : std::optional<int64_t>{row});
+  }
+  auto expected = makeRowVector({makeNullableFlatVector<int64_t>(values)});
+  assertReadWithReaderAndExpected(schema, *rowReader, expected, *leafPool_);
+}
+
+TEST_F(ParquetReaderTest, legacyDataPageV2CompressionFlag) {
+  // Arrow's ARROW-17100 fixture was written by parquet-cpp 1.5.1-SNAPSHOT.
+  // Its Snappy-compressed value data is incorrectly marked uncompressed.
+  dwio::common::ReaderOptions readerOptions{leafPool_.get()};
+  auto reader =
+      createReader(getExampleFilePath("ARROW-17100.parquet"), readerOptions);
+  ASSERT_EQ(reader->numberOfRows(), 5);
+  const auto schema = ROW({"col1"}, {TINYINT()});
+  auto rowReaderOptions = getReaderOpts(schema);
+  rowReaderOptions.setScanSpec(makeScanSpec(schema));
+  auto rowReader = reader->createRowReader(rowReaderOptions);
+  auto expected = makeRowVector({makeFlatVector<int8_t>({1, 2, 3, 4, 5})});
+  assertReadWithReaderAndExpected(schema, *rowReader, expected, *leafPool_);
+}
+
+TEST_F(ParquetReaderTest, dataPageV2WriterVersions) {
+  // Actual PyArrow 0.17.1, 2.0.0, 3.0.0 and 19.0.1 writer output.
+  for (const auto* name :
+       {"data_page_v2_pyarrow_0_17_1_snappy.parquet",
+        "data_page_v2_pyarrow_0_17_1_none.parquet",
+        "data_page_v2_pyarrow_2_0_0_snappy.parquet",
+        "data_page_v2_pyarrow_2_0_0_none.parquet",
+        "data_page_v2_pyarrow_3_0_0_snappy.parquet",
+        "data_page_v2_pyarrow_3_0_0_none.parquet",
+        "data_page_v2_pyarrow_19_0_1_snappy.parquet",
+        "data_page_v2_pyarrow_19_0_1_none.parquet"}) {
+    SCOPED_TRACE(name);
+    dwio::common::ReaderOptions readerOptions{leafPool_.get()};
+    auto reader = createReader(getExampleFilePath(name), readerOptions);
+    ASSERT_EQ(reader->numberOfRows(), 5);
+    const auto schema = ROW({"a"}, {INTEGER()});
+    auto rowReaderOptions = getReaderOpts(schema);
+    rowReaderOptions.setScanSpec(makeScanSpec(schema));
+    auto rowReader = reader->createRowReader(rowReaderOptions);
+    auto expected = makeRowVector({makeFlatVector<int32_t>({1, 2, 3, 4, 5})});
+    assertReadWithReaderAndExpected(schema, *rowReader, expected, *leafPool_);
+  }
+}
+
 TEST_F(ParquetReaderTest, parseSample) {
   // sample.parquet holds two columns (a: BIGINT, b: DOUBLE) and
   // 20 rows (10 rows per group). Group offsets are 153 and 614.

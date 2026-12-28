@@ -88,7 +88,8 @@ class PageReader {
       thrift::CompressionCodec::type codec,
       int64_t chunkSize,
       dwio::common::RuntimeStatistics* statis,
-      std::unique_ptr<dwio::common::SeekableInputStream> repDefStream = nullptr)
+      std::unique_ptr<dwio::common::SeekableInputStream> repDefStream = nullptr,
+      bool alwaysCompressed = false)
       : pool_(pool),
         inputStream_(std::move(stream)),
         repDefInputStream_(std::move(repDefStream)),
@@ -98,6 +99,7 @@ class PageReader {
         isTopLevel_(maxRepeat_ == 0 && maxDefine_ <= 1),
         codec_(codec),
         chunkSize_(chunkSize),
+        alwaysCompressed_(alwaysCompressed),
         definitionLevels_(&pool_),
         repetitionLevels_(&pool_),
         nullConcatenation_(pool_),
@@ -554,6 +556,7 @@ class PageReader {
 
   const thrift::CompressionCodec::type codec_;
   const int64_t chunkSize_;
+  const bool alwaysCompressed_{false};
   const char* FOLLY_NULLABLE bufferStart_{nullptr};
   const char* FOLLY_NULLABLE bufferEnd_{nullptr};
   BufferPtr tempNulls_;
