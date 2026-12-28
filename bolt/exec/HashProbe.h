@@ -30,6 +30,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include "bolt/exec/HashBuild.h"
 #include "bolt/exec/HashPartitionFunction.h"
 #include "bolt/exec/HashTable.h"
@@ -118,13 +120,15 @@ class HashProbe : public Operator {
 
   bool canSpillTable() const;
   bool nonReclaimableState() const;
+  // Returns true if this getOutput call acquired a reservation to release.
+  bool ensureOutputFits();
   void ensureLazyInputLoaded();
 
-  // Processes the current batch using the existing join result iterator.
-  RowVectorPtr getOutputForInput(bool toSpillOutput);
+  // Processes the current input or drains pending output when spilling.
+  RowVectorPtr getOutputInternal(bool toSpillOutput);
 
-  // Drains any remaining results from the current table while it is intact.
-  void spillPendingOutput();
+  // Drains pending output into a spill partition while the table is intact.
+  void spillOutput();
   bool hasSpilledOutput() const {
     return spilledOutput_.has_value() || spillOutputReader_ != nullptr;
   }
@@ -205,6 +209,10 @@ class HashProbe : public Operator {
   void ensureLoadedIfNotAtEnd(column_index_t channel);
 
   void ensureLoaded(column_index_t channel, bool forceLoaded = false);
+
+  bool mustLoadBeforeWrapping(column_index_t channel) const;
+
+  const SelectivityVector& passingInputRows();
 
   // Returns true if any per-row tracker is carrying forward a pending input row
   // that still needs to be emitted on a subsequent getOutput() call.
@@ -303,6 +311,7 @@ class HashProbe : public Operator {
       std::map<int64_t, int16_t>& uniqueMap) const;
 
   void resetHashTable();
+  void releaseJoin();
   // TODO: Define batch size as bytes based on RowContainer row sizes.
   const vector_size_t outputBatchSize_;
 
@@ -315,7 +324,8 @@ class HashProbe : public Operator {
   const RowTypePtr probeType_;
 
   std::shared_ptr<HashJoinBridge> joinBridge_;
-  const bool fixedProbeCohort_;
+  // Reservation estimates can read this before the task is paused.
+  std::atomic_bool registeredProber_;
 
   ProbeOperatorState state_{ProbeOperatorState::kWaitForBuild};
 
@@ -694,6 +704,7 @@ class HashProbe : public Operator {
   // the reader until normal execution resumes.
   std::optional<SpillPartition> spilledOutput_;
   std::unique_ptr<UnorderedStreamReader<BatchStream>> spillOutputReader_;
+  common::SpillStats pendingOutputSpillStats_;
 
   bool hitSampling_{false};
 

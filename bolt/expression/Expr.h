@@ -260,6 +260,7 @@ class Expr {
     baseOfDictionaryWeakPtr_.reset();
     baseOfDictionaryRawPtr_ = nullptr;
     dictionaryCache_ = nullptr;
+    dictionaryCacheSize_ = 0;
     cachedDictionaryIndices_ = nullptr;
   }
 
@@ -657,6 +658,10 @@ class Expr {
 #ifdef ENABLE_BOLT_EXPR_JIT
   JitBoltVectorFunction jitVectorFunction_;
 #endif
+
+ public:
+  /// Releases the cached evaluation results and scratch buffers in this tree.
+  virtual void clearCache();
 };
 
 /// Generate a selectivity vector of a single row.
@@ -702,6 +707,9 @@ class ExprSet {
       std::vector<VectorPtr>& result);
 
   void clear();
+
+  /// Releases cached buffers while preserving the compiled set for evaluation.
+  void clearCache();
 
   core::ExecCtx* FOLLY_NULLABLE execCtx() const {
     return execCtx_;

@@ -373,6 +373,57 @@ TEST_P(HashJoinBridgeTest, publishedSpillDoesNotHoldBridgeLock) {
   BOLT_ASSERT_THROW(bridge->spillHashTable(table), "cancelled");
 }
 
+TEST_P(HashJoinBridgeTest, firstProbeRequestDuringBridgeReclaim) {
+  for (bool cancel : {false, true}) {
+    SCOPED_TRACE(cancel);
+    auto bridge = createJoinBridge();
+    bridge->addBuilder();
+    bridge->start();
+    auto table = createHashTableWithOneRow();
+    auto future = ContinueFuture::makeEmpty();
+    const SpillPartitionId id(startPartitionBitOffset_, 0);
+    const std::map<uint8_t, uint8_t> layout{
+        {startPartitionBitOffset_, numPartitionBits_}};
+    ASSERT_TRUE(
+        bridge->setHashTable(table, {}, false, &layout, [&](const auto&) {
+          // Re-enter during I/O to exercise a lookup before the partitions
+          // are published. The probe must never receive the old table.
+          EXPECT_FALSE(bridge->tableOrFuture(&future).has_value());
+          EXPECT_TRUE(future.valid());
+          if (future.valid()) {
+            EXPECT_FALSE(future.isReady());
+          }
+          if (cancel) {
+            bridge->cancel();
+            if (future.valid()) {
+              EXPECT_TRUE(future.isReady());
+            }
+          }
+          SpillPartitionSet partitions;
+          partitions.emplace(
+              id, std::make_unique<SpillPartition>(id, makeFakeSpillFiles(1)));
+          return HashJoinTableSpillResult{
+              std::move(partitions),
+              HashBitRange(
+                  startPartitionBitOffset_,
+                  startPartitionBitOffset_ + numPartitionBits_),
+              {}};
+        }));
+    if (cancel) {
+      BOLT_ASSERT_THROW(bridge->reclaim(), "cancelled");
+      BOLT_ASSERT_THROW(bridge->tableOrFuture(&future), "aborted");
+    } else {
+      bridge->reclaim();
+      ASSERT_TRUE(future.valid());
+      ASSERT_TRUE(future.isReady());
+      auto result = bridge->tableOrFuture(&future);
+      ASSERT_TRUE(result.has_value());
+      EXPECT_EQ(result->table->numDistinct(), 0);
+      EXPECT_EQ(result->spillPartitionIds, SpillPartitionIdSet{id});
+    }
+  }
+}
+
 TEST_P(HashJoinBridgeTest, finishWithoutReclaim) {
   auto joinBridge = createJoinBridge();
   for (int32_t i = 0; i < numBuilders_; ++i) {
@@ -410,6 +461,55 @@ TEST_P(HashJoinBridgeTest, finishWithoutReclaim) {
     EXPECT_EQ(input->spillPartition, nullptr);
     EXPECT_FALSE(future.valid());
   }
+}
+
+TEST_P(HashJoinBridgeTest, probeBarrierRejectsWaiterAfterCancel) {
+  auto bridge = createJoinBridge();
+  bridge->addBuilder();
+  for (int i = 0; i < 3; ++i) {
+    bridge->addProber();
+  }
+  bridge->start();
+  ASSERT_TRUE(bridge->setHashTable(
+      createFakeHashTable(),
+      makeFakeSpillPartitionSet(startPartitionBitOffset_),
+      false));
+  bool noInput = false;
+  bool hasNullKeys = false;
+  auto existing = ContinueFuture::makeEmpty();
+  ASSERT_TRUE(bridge->tableOrFuture(&existing).has_value());
+  ASSERT_FALSE(bridge->probeArrived(0, &existing, noInput, hasNullKeys));
+  bridge->cancel();
+  ASSERT_TRUE(existing.isReady());
+
+  auto late = ContinueFuture::makeEmpty();
+  BOLT_ASSERT_THROW(
+      bridge->probeArrived(1, &late, noInput, hasNullKeys), "aborted");
+  EXPECT_FALSE(late.valid() && !late.isReady());
+}
+
+TEST_P(HashJoinBridgeTest, failedBridgeSpillPreservesTableForWaitingProbe) {
+  auto bridge = createJoinBridge();
+  bridge->addBuilder();
+  bridge->start();
+  auto table = createHashTableWithOneRow();
+  auto future = ContinueFuture::makeEmpty();
+  const std::map<uint8_t, uint8_t> layout{
+      {startPartitionBitOffset_, numPartitionBits_}};
+  ASSERT_TRUE(bridge->setHashTable(
+      table, {}, false, &layout, [&](const auto&) -> HashJoinTableSpillResult {
+        EXPECT_FALSE(bridge->tableOrFuture(&future).has_value());
+        BOLT_FAIL("Injected table spill failure");
+      }));
+
+  BOLT_ASSERT_THROW(bridge->reclaim(), "Injected table spill failure");
+  ASSERT_TRUE(future.valid());
+  ASSERT_TRUE(future.isReady());
+  const auto result = bridge->tableOrFuture(&future);
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->table, table);
+  EXPECT_EQ(result->table->numDistinct(), 1);
+  EXPECT_TRUE(result->spillPartitionIds.empty());
 }
 
 TEST_P(HashJoinBridgeTest, lastProbeClosesDuringRestore) {
@@ -452,6 +552,42 @@ TEST_P(HashJoinBridgeTest, lastProbeClosesDuringRestore) {
   EXPECT_TRUE(weakTable.expired());
   EXPECT_EQ(
       bridge->spillInputOrFuture(&future).value().spillPartition, nullptr);
+}
+
+TEST_P(HashJoinBridgeTest, lastProbeClosesBeforeAnyBuilderTakesRestoreInput) {
+  auto bridge = createJoinBridge();
+  for (int32_t i = 0; i < numBuilders_; ++i) {
+    bridge->addBuilder();
+  }
+  bridge->addProber();
+  bridge->addProber();
+  bridge->start();
+  const SpillPartitionId id(startPartitionBitOffset_, 0);
+  SpillPartitionSet partitions;
+  partitions.emplace(
+      id,
+      std::make_unique<SpillPartition>(id, makeFakeSpillFiles(numBuilders_)));
+  ASSERT_TRUE(bridge->setHashTable(
+      createHashTableWithOneRow(), std::move(partitions), false));
+
+  bool noInput = false;
+  bool hasNullKeys = false;
+  auto probeWait = ContinueFuture::makeEmpty();
+  ASSERT_TRUE(bridge->tableOrFuture(&probeWait).has_value());
+  ASSERT_FALSE(bridge->probeArrived(0, &probeWait, noInput, hasNullKeys));
+  // Closing the other probe selects the next partition and releases the
+  // barrier. The last probe closes before any builder can read that partition.
+  bridge->probeClosed(1, true);
+  ASSERT_TRUE(probeWait.isReady());
+  bridge->probeClosed(0, false);
+
+  for (int32_t i = 0; i < numBuilders_; ++i) {
+    auto future = ContinueFuture::makeEmpty();
+    auto input = bridge->spillInputOrFuture(&future);
+    ASSERT_TRUE(input.has_value());
+    EXPECT_EQ(input->spillPartition, nullptr);
+    EXPECT_FALSE(future.valid());
+  }
 }
 
 TEST_P(HashJoinBridgeTest, withSpill) {

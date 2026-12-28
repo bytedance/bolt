@@ -85,12 +85,17 @@ class HashJoinBridge : public JoinBridge {
   /// 'spillPartitionSet' contains the spilled partitions while building
   /// 'table'. Returns true if builders should wait for the probe side because
   /// there are spilled partitions or 'tableSpillFunc' can spill the table.
+  /// 'recordBridgeSpill' records a pre-probe spill on the publishing builder.
   bool setHashTable(
       std::shared_ptr<BaseHashTable> table,
       SpillPartitionSet spillPartitionSet,
       bool hasNullKeys,
       SpillOffsetToBitsSet offsetToJoinBits = nullptr,
-      HashJoinTableSpillFunc tableSpillFunc = {});
+      HashJoinTableSpillFunc tableSpillFunc = {},
+      std::function<void(const common::SpillStats&)> recordBridgeSpill = {});
+
+  /// Spills a published table before the first probe request of this round.
+  void reclaim();
 
   /// Returns whether the published table can be spilled and its builders will
   /// wait for probe to finish.
@@ -182,6 +187,9 @@ class HashJoinBridge : public JoinBridge {
 
  private:
   bool probeFinishedLocked();
+  void appendSpilledHashTablePartitionsLocked(
+      SpillPartitionSet spillPartitionSet,
+      HashBitRange hashBits);
 
   uint32_t numBuilders_{0};
   // Disengaged for grouped/morsel execution, which uses the task barrier.
@@ -194,7 +202,11 @@ class HashJoinBridge : public JoinBridge {
 
   std::optional<HashBuildResult> buildResult_;
 
+  // Set by the first probe request in a round, even if the table is pending.
+  bool probeStarted_{false};
+  bool reclaiming_{false};
   HashJoinTableSpillFunc tableSpillFunc_{nullptr};
+  std::function<void(const common::SpillStats&)> recordBridgeSpill_;
 
   // restoringSpillPartitionXxx member variables are populated by the
   // bridge itself. When probe side finished processing, the bridge picks the
@@ -230,8 +242,14 @@ bool canDropDuplicates(
 class HashJoinMemoryReclaimer final : public MemoryReclaimer {
  public:
   static std::unique_ptr<memory::MemoryReclaimer> create(int32_t priority = 0) {
+    return create(nullptr, priority);
+  }
+
+  static std::unique_ptr<memory::MemoryReclaimer> create(
+      const std::shared_ptr<HashJoinBridge>& joinBridge,
+      int32_t priority = 0) {
     return std::unique_ptr<memory::MemoryReclaimer>(
-        new HashJoinMemoryReclaimer(priority));
+        new HashJoinMemoryReclaimer(joinBridge, priority));
   }
 
   uint64_t reclaim(
@@ -241,7 +259,12 @@ class HashJoinMemoryReclaimer final : public MemoryReclaimer {
       memory::MemoryReclaimer::Stats& stats) final;
 
  private:
-  HashJoinMemoryReclaimer(int32_t priority) : MemoryReclaimer(priority) {}
+  HashJoinMemoryReclaimer(
+      const std::shared_ptr<HashJoinBridge>& joinBridge,
+      int32_t priority)
+      : MemoryReclaimer(priority), joinBridge_(joinBridge) {}
+
+  const std::weak_ptr<HashJoinBridge> joinBridge_;
 };
 
 /// Returns true if 'pool' is a hash build operator's memory pool. The check is

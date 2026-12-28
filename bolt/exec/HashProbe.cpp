@@ -49,14 +49,15 @@ namespace {
 // Batch size used when iterating the row container.
 constexpr int kBatchSize = 1024;
 
-// Inspect without calling a loader: collection children can be lazy even
-// when their parent is a materialized ArrayVector, MapVector or RowVector.
+// Collection children can be lazy even when their parent is materialized.
 bool hasUnloadedLazy(const BaseVector& vector) {
+  if (isLazyNotLoaded(vector)) {
+    return true;
+  }
   switch (vector.encoding()) {
-    case VectorEncoding::Simple::LAZY: {
-      const auto* lazy = vector.asUnchecked<LazyVector>();
-      return !lazy->isLoaded() || hasUnloadedLazy(*lazy->loadedVectorShared());
-    }
+    case VectorEncoding::Simple::LAZY:
+      return hasUnloadedLazy(
+          *vector.asUnchecked<LazyVector>()->loadedVectorShared());
     case VectorEncoding::Simple::DICTIONARY:
     case VectorEncoding::Simple::SEQUENCE:
     case VectorEncoding::Simple::CONSTANT:
@@ -80,52 +81,87 @@ bool hasUnloadedLazy(const BaseVector& vector) {
   }
 }
 
-// Load collection children for the selected parent rows. The standard lazy
-// loader handles wrappers and rows, but does not traverse arrays or maps.
-void ensureNestedLazyLoaded(
-    const VectorPtr& vector,
-    const SelectivityVector& rows) {
-  LazyVector::ensureLoadedRows(vector, rows);
-  DecodedVector decoded(*vector, rows);
-  const auto* base = decoded.base();
-  const auto kind = base->encoding();
-  if (kind != VectorEncoding::Simple::ROW &&
-      kind != VectorEncoding::Simple::ARRAY &&
-      kind != VectorEncoding::Simple::MAP) {
-    return;
+bool containsCollection(const Type& type) {
+  if (type.isArray() || type.isMap()) {
+    return true;
   }
-  SelectivityVector baseRows(base->size(), false);
-  rows.applyToSelected([&](auto row) {
-    if (!decoded.isNullAt(row)) {
-      baseRows.setValid(decoded.index(row), true);
-    }
-  });
-  baseRows.updateBounds();
-  if (kind == VectorEncoding::Simple::ROW) {
-    for (const auto& child : base->asUnchecked<RowVector>()->children()) {
-      if (child) {
-        ensureNestedLazyLoaded(child, baseRows);
+  if (type.isRow()) {
+    for (const auto& field : type.asRow().children()) {
+      if (containsCollection(*field)) {
+        return true;
       }
     }
+  }
+  return false;
+}
+
+// Different ArrayVector or MapVector slices share their child vectors. A
+// one-shot loader below a collection must supply every backing position,
+// including those referenced by later input batches. Descend through wrappers
+// before initializing them, since a dictionary may select only part of a leaf.
+void loadCollectionContents(
+    const VectorPtr& vector,
+    bool belowCollection,
+    folly::F14FastSet<VectorPtr>& visited) {
+  if (vector->isFlatEncoding() || (!belowCollection && vector->isScalar()) ||
+      (belowCollection && !visited.insert(vector).second)) {
     return;
   }
-  const auto* collection = base->asUnchecked<ArrayVectorBase>();
-  const auto childSize = kind == VectorEncoding::Simple::ARRAY
-      ? base->asUnchecked<ArrayVector>()->elements()->size()
-      : base->asUnchecked<MapVector>()->mapKeys()->size();
-  SelectivityVector childRows(childSize, false);
-  baseRows.applyToSelected([&](auto row) {
-    const auto offset = collection->offsetAt(row);
-    childRows.setValidRange(offset, offset + collection->sizeAt(row), true);
-  });
-  childRows.updateBounds();
-  if (kind == VectorEncoding::Simple::ARRAY) {
-    ensureNestedLazyLoaded(
-        base->asUnchecked<ArrayVector>()->elements(), childRows);
-  } else {
-    const auto* map = base->asUnchecked<MapVector>();
-    ensureNestedLazyLoaded(map->mapKeys(), childRows);
-    ensureNestedLazyLoaded(map->mapValues(), childRows);
+  switch (vector->encoding()) {
+    case VectorEncoding::Simple::LAZY: {
+      const auto* lazy = vector->asUnchecked<LazyVector>();
+      if (!lazy->isLoaded()) {
+        // An opaque collection-bearing parent can hide a backing vector that
+        // is also projected as a scalar. Expose its structure first, without
+        // eagerly loading scalar-only fields of a ROW it returns.
+        if (!belowCollection && !containsCollection(*vector->type())) {
+          return;
+        }
+        raw_vector<vector_size_t> indices;
+        lazy->load(RowSet(iota(lazy->size(), indices), lazy->size()), nullptr);
+      }
+      loadCollectionContents(
+          lazy->loadedVectorShared(), belowCollection, visited);
+      break;
+    }
+    case VectorEncoding::Simple::DICTIONARY:
+    case VectorEncoding::Simple::SEQUENCE:
+    case VectorEncoding::Simple::CONSTANT:
+      if (const auto& base = vector->valueVector()) {
+        loadCollectionContents(base, belowCollection, visited);
+      }
+      break;
+    case VectorEncoding::Simple::ROW:
+      for (const auto& child : vector->asUnchecked<RowVector>()->children()) {
+        if (child) {
+          loadCollectionContents(child, belowCollection, visited);
+        }
+      }
+      break;
+    case VectorEncoding::Simple::ARRAY:
+      loadCollectionContents(
+          vector->asUnchecked<ArrayVector>()->elements(), true, visited);
+      break;
+    case VectorEncoding::Simple::MAP: {
+      const auto* map = vector->asUnchecked<MapVector>();
+      loadCollectionContents(map->mapKeys(), true, visited);
+      loadCollectionContents(map->mapValues(), true, visited);
+      break;
+    }
+    default:
+      return;
+  }
+  if (belowCollection) {
+    vector->loadedVector();
+  }
+}
+
+void ensureLazyCollectionContents(const VectorPtr& vector) {
+  if (!vector->isScalar()) {
+    // Initializing wrappers can replace their children. Keep visited objects
+    // alive until the walk finishes so their identities stay distinct.
+    folly::F14FastSet<VectorPtr> visited;
+    loadCollectionContents(vector, false, visited);
   }
 }
 
@@ -316,13 +352,13 @@ HashProbe::HashProbe(
       joinBridge_(operatorCtx_->task()->getHashJoinBridgeLocked(
           operatorCtx_->driverCtx()->splitGroupId,
           planNodeId())),
-      fixedProbeCohort_(
+      registeredProber_(
           driverCtx->task->isUngroupedExecution() &&
           !driverCtx->queryConfig().morselDrivenEnabled()),
       filterResult_(1),
       outputTableRows_(outputBatchSize_) {
   BOLT_CHECK_NOT_NULL(joinBridge_);
-  if (fixedProbeCohort_) {
+  if (registeredProber_.load(std::memory_order_relaxed)) {
     joinBridge_->addProber();
   }
 }
@@ -500,7 +536,6 @@ void HashProbe::maybeSetupSpillInput(
   }
 
   if (!spillPartitionIds.empty()) {
-    BOLT_CHECK_NOT_NULL(offsetToJoinBits);
     const auto bitOffset = spillPartitionIds.begin()->partitionBitOffset();
     const auto search = offsetToJoinBits->find(bitOffset);
     BOLT_CHECK(search != offsetToJoinBits->end());
@@ -512,12 +547,6 @@ void HashProbe::maybeSetupSpillInput(
 void HashProbe::setupInputSpiller(
     const SpillPartitionIdSet& spillPartitionIds,
     HashBitRange hashBits) {
-  BOLT_CHECK_NULL(spiller_);
-  BOLT_CHECK(spillInputPartitionIds_.empty());
-  BOLT_CHECK(!spillPartitionIds.empty());
-  BOLT_CHECK_EQ(
-      spillPartitionIds.begin()->partitionBitOffset(), hashBits.begin());
-
   spillInputPartitionIds_ = spillPartitionIds;
   const auto& spillConfig = spillConfig_.value();
   LOG(INFO) << __FUNCTION__
@@ -902,6 +931,10 @@ void HashProbe::addInput(RowVectorPtr input) {
       // 'nonNullInputRows_' later.
       decodeAndDetectNonNullKeys();
     }
+    // Re-probing after reclaim can leave rows in an empty build partition.
+    // Its last probe row must be flushed by the join filter's tracker.
+    lookup_->rows.clear();
+    results_.reset(*lookup_);
     return;
   }
 
@@ -1284,7 +1317,20 @@ RowVectorPtr HashProbe::getOutput() {
     return nullptr;
   }
   checkRunning();
+  return getOutputInternal(/*toSpillOutput=*/false);
+}
 
+RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
+  // Arbitration can drain pending output and spill the published table.
+  bool reserved = false;
+  if (!toSpillOutput) {
+    reserved = ensureOutputFits();
+  }
+  auto releaseReservation = folly::makeGuard([&] {
+    if (reserved) {
+      pool()->release();
+    }
+  });
   if (auto output = readSpilledOutput()) {
     return output;
   }
@@ -1297,6 +1343,9 @@ RowVectorPtr HashProbe::getOutput() {
         if (output != nullptr) {
           return output;
         }
+      }
+      if (toSpillOutput) {
+        return nullptr;
       }
       if (hasMoreSpillData()) {
         prepareForSpillRestore();
@@ -1311,11 +1360,7 @@ RowVectorPtr HashProbe::getOutput() {
     }
     return nullptr;
   }
-  return getOutputForInput(/*toSpillOutput=*/false);
-}
 
-RowVectorPtr HashProbe::getOutputForInput(bool toSpillOutput) {
-  BOLT_CHECK_NOT_NULL(input_);
   const auto inputSize = input_->size();
 
   if (replacedWithDynamicFilter_) {
@@ -1368,6 +1413,9 @@ RowVectorPtr HashProbe::getOutputForInput(bool toSpillOutput) {
   };
 
   for (;;) {
+    if (operatorCtx_->task()->isCancelled()) {
+      return nullptr;
+    }
     int numJoinedRows = 0;
 
     if (emptyBuildSide) {
@@ -2005,10 +2053,14 @@ int32_t HashProbe::evalFilter(
   return numPassed;
 }
 
+bool HashProbe::mustLoadBeforeWrapping(column_index_t channel) const {
+  const auto& child = input_->childAt(channel);
+  return input_->containsLazyNotLoaded() && child->containingLazyAndWrapped() &&
+      isLazyNotLoaded(*child);
+}
+
 void HashProbe::ensureLoadedIfNotAtEnd(column_index_t channel) {
-  auto inputChild = input_->childAt(channel);
-  bool forceLoaded = input_->containsLazyNotLoaded() &&
-      isLazyNotLoaded(*inputChild) && inputChild->containingLazyAndWrapped();
+  const bool forceLoaded = mustLoadBeforeWrapping(channel);
   if (!forceLoaded && results_.atEnd() && !hasPendingInputRow()) {
     return;
   }
@@ -2023,6 +2075,10 @@ void HashProbe::ensureLoaded(column_index_t channel, bool forceLoaded) {
         isAntiJoin(joinType_)))) {
     return;
   }
+  LazyVector::ensureLoadedRows(input_->childAt(channel), passingInputRows());
+}
+
+const SelectivityVector& HashProbe::passingInputRows() {
   if (!passingInputRowsInitialized_) {
     passingInputRowsInitialized_ = true;
     passingInputRows_.resize(input_->size());
@@ -2042,7 +2098,7 @@ void HashProbe::ensureLoaded(column_index_t channel, bool forceLoaded) {
     passingInputRows_.updateBounds();
   }
 
-  LazyVector::ensureLoadedRows(input_->childAt(channel), passingInputRows_);
+  return passingInputRows_;
 }
 
 void HashProbe::noMoreInput() {
@@ -2057,6 +2113,10 @@ bool HashProbe::hasMoreInput() const {
 void HashProbe::noMoreInputInternal() {
   checkRunning();
 
+  if (noMoreInput_ && pendingOutputSpillStats_.spilledFiles > 0) {
+    Operator::recordSpillStats(pendingOutputSpillStats_);
+    pendingOutputSpillStats_ = {};
+  }
   noMoreSpillInput_ = true;
   if (!spillInputPartitionIds_.empty()) {
     // BOLT_CHECK_EQ(
@@ -2065,13 +2125,16 @@ void HashProbe::noMoreInputInternal() {
     recordSpillStats();
   }
 
-  // Keep early peers at the barrier while the current table can be spilled.
-  const bool waitForPeers = hasMoreSpillData() || canSpillCurrentTable_;
+  // Only wait for peers when spilled data must be restored. Probes that
+  // finish without spill data retire from the join bridge in their finish
+  // path (resetHashTable) or close(), keeping lifecycle coordination inside
+  // HashProbe/HashJoinBridge.
+  const bool waitForPeers = hasMoreSpillData();
   if (!needLastProbe() && !waitForPeers) {
     return;
   }
 
-  if (fixedProbeCohort_) {
+  if (registeredProber_.load(std::memory_order_relaxed)) {
     lastProber_ = joinBridge_->probeArrived(
         operatorCtx_->driverCtx()->driverId,
         waitForPeers ? &future_ : nullptr,
@@ -2087,7 +2150,6 @@ void HashProbe::noMoreInputInternal() {
         peers);
   }
   if (!lastProber_ && waitForPeers) {
-    BOLT_CHECK(future_.valid());
     setState(ProbeOperatorState::kWaitForPeers);
   }
 }
@@ -2125,7 +2187,7 @@ void HashProbe::setRunning() {
 }
 
 bool HashProbe::canReclaim() const {
-  return joinBridge_ != nullptr && fixedProbeCohort_ && spillEnabled() &&
+  return registeredProber_.load(std::memory_order_relaxed) && spillEnabled() &&
       !(nullAware_ &&
         (isAntiJoin(joinType_) || isLeftSemiProjectJoin(joinType_)));
 }
@@ -2136,44 +2198,56 @@ bool HashProbe::canSpillTable() const {
       !canReplaceWithDynamicFilter_ && !hasSpilledOutput();
 }
 
+bool HashProbe::ensureOutputFits() {
+  if (!canSpillCurrentTable_ || !canReclaim() || !canSpillTable()) {
+    return false;
+  }
+  const bool hasOutput = input_
+      ? (filter_ ||
+         (!isRightSemiFilterJoin(joinType_) &&
+          !isRightSemiProjectJoin(joinType_))) &&
+          (!results_.atEnd() || hasPendingInputRow())
+      : !hasMoreInput() && lastProber_ && needLastProbe();
+  if (!hasOutput) {
+    return false;
+  }
+  const uint64_t bytesToReserve =
+      operatorCtx_->driverCtx()->queryConfig().preferredOutputBatchBytes() *
+      1.2;
+  if (pool()->availableReservation() >= bytesToReserve) {
+    return false;
+  }
+  Operator::ReclaimableSectionGuard guard(this);
+  return pool()->maybeReserve(bytesToReserve);
+}
+
 void HashProbe::ensureLazyInputLoaded() {
   if (!canReclaim() || !canSpillCurrentTable_ || input_ == nullptr ||
-      replacedWithDynamicFilter_) {
-    return;
-  }
-  if (!filter_ &&
-      (isLeftSemiFilterJoin(joinType_) || isLeftSemiProjectJoin(joinType_) ||
-       isAntiJoin(joinType_))) {
+      replacedWithDynamicFilter_ || table_->numDistinct() == 0) {
     return;
   }
   const bool atEnd = results_.atEnd() && !hasPendingInputRow();
-  if (atEnd && !filter_) {
+  const bool passThrough = !filter_ &&
+      (isLeftSemiFilterJoin(joinType_) || isLeftSemiProjectJoin(joinType_) ||
+       isAntiJoin(joinType_));
+  if (!filter_ && (atEnd || passThrough) && !input_->containsLazyNotLoaded()) {
     return;
   }
   std::vector<column_index_t> channels;
-  const auto add = [&](column_index_t channel) {
-    if (hasUnloadedLazy(*input_->childAt(channel)) &&
+  const auto add = [&](column_index_t channel, bool needsLoad) {
+    if ((needsLoad || mustLoadBeforeWrapping(channel)) &&
+        hasUnloadedLazy(*input_->childAt(channel)) &&
         std::find(channels.begin(), channels.end(), channel) ==
             channels.end()) {
       channels.push_back(channel);
     }
   };
-  if (!atEnd) {
-    for (const auto& projection : projectedInputColumns_) {
-      add(projection.inputChannel);
-    }
+  for (const auto& projection : projectedInputColumns_) {
+    add(projection.inputChannel, !atEnd && !passThrough);
   }
   if (filter_) {
     for (const auto& projection : filterInputProjections_) {
-      if (!atEnd ||
-          std::any_of(
-              projectedInputColumns_.begin(),
-              projectedInputColumns_.end(),
-              [&](const auto& output) {
-                return output.inputChannel == projection.inputChannel;
-              })) {
-        add(projection.inputChannel);
-      }
+      add(projection.inputChannel, true);
     }
   }
   if (channels.empty()) {
@@ -2182,9 +2256,30 @@ void HashProbe::ensureLazyInputLoaded() {
   loadingLazyInput_ = true;
   auto clearLoading = folly::makeGuard([this] { loadingLazyInput_ = false; });
   Operator::ReclaimableSectionGuard guard(this);
+  // Collections may share one-shot backing elements with a scalar channel
+  // or a later input slice. Load those before any selective scalar load.
+  // Even a final-batch projection that can be wrapped without loading may
+  // reference backing positions outside a filter column's selected rows.
+  for (const auto& projection : projectedInputColumns_) {
+    const auto& vector = input_->childAt(projection.inputChannel);
+    if (containsCollection(*vector->type())) {
+      ensureLazyCollectionContents(vector);
+      if (table_->numDistinct() == 0) {
+        return;
+      }
+    }
+  }
   for (const auto channel : channels) {
-    ensureLoaded(channel);
-    ensureNestedLazyLoaded(input_->childAt(channel), passingInputRows_);
+    ensureLazyCollectionContents(input_->childAt(channel));
+    if (table_->numDistinct() == 0) {
+      return;
+    }
+  }
+  for (const auto channel : channels) {
+    LazyVector::ensureLoadedRows(input_->childAt(channel), passingInputRows());
+    if (table_->numDistinct() == 0) {
+      break;
+    }
   }
 }
 
@@ -2202,12 +2297,13 @@ void HashProbe::reclaim(
   }
   const auto& task = operatorCtx_->task();
   BOLT_CHECK(task->pauseRequested());
-  const auto operators =
+  auto operators =
       task->findPeerOperators(operatorCtx_->driverCtx()->pipelineId, this);
-  BOLT_CHECK(!operators.empty());
+  std::erase_if(operators, [](auto* op) {
+    return static_cast<HashProbe*>(op)->joinBridge_ == nullptr;
+  });
 
-  // Validate all peers before advancing any iterator. A peer loading lazy
-  // input must retain its input and buffers so it can re-probe after loading.
+  // Validate all peers before advancing any iterator.
   bool hasMoreProbeInput = false;
   for (auto* op : operators) {
     auto* probe = static_cast<HashProbe*>(op);
@@ -2221,12 +2317,12 @@ void HashProbe::reclaim(
 
   for (auto* op : operators) {
     auto* probe = static_cast<HashProbe*>(op);
-    if (probe->loadingLazyInput_) {
-      // Re-entering the same loader through drain can deadlock its reader.
-      continue;
+    if (!probe->loadingLazyInput_) {
+      RuntimeStatWriterScopeGuard statsWriterGuard(probe);
+      probe->spillOutput();
     }
-    RuntimeStatWriterScopeGuard statsWriterGuard(probe);
-    probe->spillPendingOutput();
+    // A loader keeps its input and selected rows for re-probe. Discard the
+    // old iterator and output buffers on every peer before clearing the table.
     probe->clearBuffers();
     probe->pool()->release();
   }
@@ -2235,16 +2331,13 @@ void HashProbe::reclaim(
   // build rows. If all input is exhausted, all remaining output is already
   // spilled and the table can simply be discarded.
   if (hasMoreProbeInput) {
-    auto [partitions, hashBits, spillStats] =
-        joinBridge_->spillHashTable(table_);
-    Operator::recordSpillStats(spillStats);
-    BOLT_CHECK(!partitions.empty());
-    const auto ids = toSpillPartitionIdSet(partitions);
+    auto spilled = joinBridge_->spillHashTable(table_);
+    const auto ids = toSpillPartitionIdSet(spilled.partitions);
     for (auto* op : operators) {
-      static_cast<HashProbe*>(op)->setupInputSpiller(ids, hashBits);
+      static_cast<HashProbe*>(op)->setupInputSpiller(ids, spilled.hashBits);
     }
     joinBridge_->appendSpilledHashTablePartitions(
-        std::move(partitions), hashBits);
+        std::move(spilled.partitions), spilled.hashBits);
   }
 
   table_->clear(true);
@@ -2253,15 +2346,26 @@ void HashProbe::reclaim(
   }
 }
 
-void HashProbe::spillPendingOutput() {
+void HashProbe::spillOutput() {
+  const auto checkCancelled = [&] {
+    BOLT_CHECK(
+        !operatorCtx_->task()->isCancelled(), "Hash join probe cancelled");
+  };
+  checkCancelled();
   const bool spillBuildOutput =
       !hasMoreInput() && needLastProbe() && lastProber_;
   if (input_ == nullptr && !spillBuildOutput) {
     return;
   }
-  BOLT_CHECK(!hasSpilledOutput());
   Operator::NonReclaimableSectionGuard guard(this);
-  const auto& config = spillConfig_.value();
+  auto config = spillConfig_.value();
+  // Internal output replay needs framed batches and lossless timestamps.
+  config.singlePartitionSerdeKind = isRegisteredVectorSerde() &&
+          getVectorSerde()->kind() == VectorSerde::Kind::kPresto
+      ? ""
+      : "Presto";
+  config.rowBasedSpillMode = common::RowBasedSpillMode::DISABLE;
+  config.writeBufferSize = 0;
   std::unique_ptr<Spiller> outputSpiller;
   const auto spill = [&](const RowVectorPtr& output) {
     if (outputSpiller == nullptr) {
@@ -2278,29 +2382,32 @@ void HashProbe::spillPendingOutput() {
     }
     outputSpiller->spill(0, output);
   };
-  while (input_ != nullptr) {
-    clearProjectedOutput();
-    if (auto output = getOutputForInput(/*toSpillOutput=*/true)) {
+  for (;;) {
+    checkCancelled();
+    auto output = getOutputInternal(/*toSpillOutput=*/true);
+    if (output != nullptr) {
       spill(output);
+      continue;
     }
-    // Right semi joins only mark build rows while processing input, so a
-    // null return does not imply the input batch has been consumed.
-  }
-  if (spillBuildOutput) {
-    while (auto output = getBuildSideOutput()) {
-      spill(output);
+    if (input_ == nullptr) {
+      break;
     }
+    BOLT_CHECK(
+        isRightSemiFilterJoin(joinType_) || isRightSemiProjectJoin(joinType_));
   }
 
   if (outputSpiller != nullptr) {
     spilledOutput_.emplace(outputSpiller->finishSpill());
-    Operator::recordSpillStats(outputSpiller->stats());
+    if (noMoreInput_) {
+      Operator::recordSpillStats(outputSpiller->stats());
+    } else {
+      pendingOutputSpillStats_ += outputSpiller->stats();
+    }
   }
 }
 
 RowVectorPtr HashProbe::readSpilledOutput() {
   if (spilledOutput_.has_value()) {
-    BOLT_CHECK_NULL(spillOutputReader_);
     spillOutputReader_ = spilledOutput_->createUnorderedReader(
         pool(), spillConfig_->spillUringEnabled);
     spilledOutput_.reset();
@@ -2334,18 +2441,37 @@ void HashProbe::clearBuffers() {
   for (auto& result : filterTableResult_) {
     result.reset();
   }
+  if (filter_) {
+    if (auto* vectorPool = operatorCtx_->execCtx()->vectorPool()) {
+      vectorPool->clear();
+    }
+    filter_->clearCache();
+  }
 }
 
 void HashProbe::close() {
+  releaseJoin();
+  Operator::close();
+}
+
+void HashProbe::releaseJoin() {
+  const bool wasRegistered =
+      registeredProber_.exchange(false, std::memory_order_relaxed);
   auto bridge = std::move(joinBridge_);
-  if (bridge && fixedProbeCohort_ && !operatorCtx_->task()->isCancelled()) {
+  if (!bridge) {
+    return;
+  }
+  if (wasRegistered && !operatorCtx_->task()->isCancelled()) {
     const bool leftInputUnread = !isFinished() && needLastProbe() &&
         (input_ != nullptr || hasMoreInput() || hasMoreSpillData());
     bridge->probeClosed(operatorCtx_->driverCtx()->driverId, leftInputUnread);
   }
-  Operator::close();
-
-  // Free up major memory usage.
+  // Retirement is terminal even if the operator was waiting for the build or
+  // its peers. Drop local references without mutating a shared cached table.
+  state_ = ProbeOperatorState::kFinish;
+  future_ = ContinueFuture::makeEmpty();
+  input_.reset();
+  Operator::clearDynamicFilters();
   spiller_.reset();
   matchFlagSpiller_.reset();
   table_.reset();
@@ -2353,6 +2479,8 @@ void HashProbe::close() {
   spilledOutput_.reset();
   spillOutputReader_.reset();
   spillMatchFlagReader_.reset();
+  spillPartitionSet_.clear();
+  spillInputPartitionIds_.clear();
   clearBuffers();
 }
 
@@ -2396,6 +2524,11 @@ void HashProbe::mergeAndSpillProbeMatchFlags() {
 }
 
 void HashProbe::resetHashTable() {
+  if (registeredProber_.load(std::memory_order_relaxed)) {
+    releaseJoin();
+    pool()->release();
+    return;
+  }
   // [morsel] Under morsel-driven mode, not all drivers for a pipeline are
   // created at init phase, and the actual number of drivers might change
   // dynamically. Therefore, we cannot reset hash table once one hashProbe
@@ -2403,7 +2536,8 @@ void HashProbe::resetHashTable() {
   // In mixed grouped execution mode, all split groups share a single
   // ungrouped HashJoinBridge, so we cannot reset the shared bridge when one
   // split group finishes probing.
-  if (operatorCtx_->task()->numDrivers(operatorCtx_->driverCtx()) == 1 &&
+  if (joinBridge_ &&
+      operatorCtx_->task()->numDrivers(operatorCtx_->driverCtx()) == 1 &&
       !operatorCtx_->task()->isMixedExecutionModeHashJoin(
           operatorCtx_->driverCtx(), planNodeId()) &&
       isFinished() &&

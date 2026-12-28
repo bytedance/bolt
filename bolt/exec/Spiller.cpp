@@ -212,9 +212,6 @@ Spiller::Spiller(
       Type::kHashJoinBuild,
       "Unexpected spiller type: {}",
       typeName(type_));
-  if (spillProbedFlags_) {
-    BOLT_CHECK_GT(container_->probedFlagOffset(), 0);
-  }
   supportSkewPartition_ = supportSkewPartition;
 }
 
@@ -920,9 +917,6 @@ void Spiller::spill(uint32_t partition, const RowVectorPtr& spillVector) {
 
   if (FOLLY_UNLIKELY(spillVector == nullptr)) {
     return;
-  }
-  if (spillProbedFlags_) {
-    BOLT_CHECK(spillVector->type()->equivalent(*rowType_));
   }
   uint64_t totalTimeUs{0};
   {

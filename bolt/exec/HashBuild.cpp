@@ -1290,6 +1290,7 @@ bool HashBuild::finishHashBuild() {
     }
   }
   HashJoinTableSpillFunc spillPublishedTable;
+  std::function<void(const common::SpillStats&)> recordBridgeSpill;
   if (spiller_ != nullptr && spillPartitions.empty() && !hybridJoin_ &&
       !restoringRangePartition_ && table_->numDistinct() > 0 &&
       !joinNode_->useHashTableCache() &&
@@ -1298,6 +1299,14 @@ bool HashBuild::finishHashBuild() {
         (isAntiJoin(joinType_) || isLeftSemiProjectJoin(joinType_))) &&
       !operatorCtx_->task()->isGroupedExecution() &&
       !operatorCtx_->driverCtx()->queryConfig().morselDrivenEnabled()) {
+    // The driver's shared ownership also keeps its build operator alive.
+    std::weak_ptr<HashBuild> build(std::shared_ptr<HashBuild>(
+        operatorCtx_->driver()->shared_from_this(), this));
+    recordBridgeSpill = [build](const common::SpillStats& stats) {
+      if (auto owner = build.lock()) {
+        owner->Operator::recordSpillStats(stats);
+      }
+    };
     // Own the spill configuration and partition layout independently of the
     // drivers that built the now-shared table.
     spillPublishedTable = [config = *spillConfig(),
@@ -1317,8 +1326,7 @@ bool HashBuild::finishHashBuild() {
         spillConfig.getSpillDirPathCb = [getPath = config.getSpillDirPathCb,
                                          task]() -> const std::string& {
           auto owner = task.lock();
-          BOLT_CHECK(
-              owner && !owner->isCancelled(), "Hash join spill cancelled");
+          BOLT_CHECK(owner, "Hash join task expired during spill");
           return getPath();
         };
         spillConfig.fileNamePrefix +=
@@ -1347,7 +1355,8 @@ bool HashBuild::finishHashBuild() {
           std::move(spillPartitions),
           joinHasNullKeys_,
           &offsetTojoinBits_,
-          std::move(spillPublishedTable))) {
+          std::move(spillPublishedTable),
+          std::move(recordBridgeSpill))) {
     intermediateStateCleared_ = true;
     spillGroup_->restart();
   }
@@ -1764,10 +1773,9 @@ void HashBuild::reclaim(
     ++stats.numNonReclaimableAttempts;
     LOG(WARNING) << name() << " can't reclaim from hash build operator, state_["
                  << stateName(state_) << "], nonReclaimableSection_["
-                 << nonReclaimableSection_ << "], spiller_["
-                 << (intermediateStateCleared_ || spiller_->finalized()
-                         ? "finalized"
-                         : "non-finalized")
+                 << nonReclaimableSection_ << "], activeSpiller_["
+                 << (!intermediateStateCleared_ && spiller_ &&
+                     !spiller_->finalized())
                  << "] " << pool()->name()
                  << ", usage: " << succinctBytes(pool()->currentBytes());
     return;
@@ -1875,7 +1883,7 @@ bool HashBuild::nonReclaimableState() const {
   //    two states.
   return ((state_ != State::kRunning) && (state_ != State::kWaitForBuild) &&
           (state_ != State::kYield)) ||
-      nonReclaimableSection_ || intermediateStateCleared_ ||
+      nonReclaimableSection_ || intermediateStateCleared_ || !spiller_ ||
       spiller_->finalized();
 }
 

@@ -32,6 +32,7 @@
 #include "bolt/common/testutil/TestValue.h"
 #include "bolt/exec/HashJoinBridge.h"
 #include "bolt/exec/PlanNodeStats.h"
+#include "bolt/exec/tests/utils/ArbitratorTestUtil.h"
 #include "bolt/exec/tests/utils/OperatorTestBase.h"
 #include "bolt/exec/tests/utils/PlanBuilder.h"
 #include "bolt/exec/tests/utils/TempDirectoryPath.h"
@@ -66,6 +67,7 @@ class HashProbeReclaimTest : public OperatorTestBase {
       core::JoinType joinType,
       int32_t hotKey = 0);
   void testLazyProbePayload(int32_t collectionKind, bool filtered = false);
+  void testCancellationDuringOutputSpill(bool finalBuildOutput);
 
   void testReclaimAfterOutput(
       bool reclaimOnRestoredPartition,
@@ -266,6 +268,99 @@ TEST_F(HashProbeReclaimTest, publishedTablePreservesAllMatchesAndRecordsStats) {
   }
 }
 
+TEST_F(HashProbeReclaimTest, reclaimPublishedTableBeforeFirstProbeRequest) {
+  constexpr int32_t kRows = 1024;
+  const std::string prefix(4096, 'x');
+  auto build = makeRowVector(
+      {"bk", "payload"},
+      {makeFlatVector<int64_t>(kRows, [](auto row) { return row; }),
+       makeFlatVector<std::string>(
+           kRows, [&](auto row) { return fmt::format("{}{}", prefix, row); })});
+  auto probe = makeRowVector(
+      {"pk"}, {makeFlatVector<int64_t>({-1, 0, 13, 13, kRows - 1, kRows})});
+  createDuckDbTable("build", {build});
+  createDuckDbTable("probe", {probe});
+  auto id = std::make_shared<core::PlanNodeIdGenerator>();
+  const auto plan = PlanBuilder(id)
+                        .values({probe})
+                        .hashJoin(
+                            {"pk"},
+                            {"bk"},
+                            PlanBuilder(id).values({build}).planNode(),
+                            "",
+                            {"pk", "payload"})
+                        .planNode();
+
+  enum class ProbeRequest { kNone, kBeforePublication, kAfterPublication };
+  for (auto request :
+       {ProbeRequest::kNone,
+        ProbeRequest::kBeforePublication,
+        ProbeRequest::kAfterPublication}) {
+    SCOPED_TRACE(static_cast<int>(request));
+    auto dir = TempDirectoryPath::create();
+    CursorParameters params;
+    params.planNode = plan;
+    params.serialExecution = true;
+    params.queryCtx = newSpillQuery(nullptr);
+    params.spillDirectory = dir->path;
+    auto cursor = TaskCursor::create(params);
+    const auto& task = cursor->task();
+    auto cancel = folly::makeGuard([&] {
+      if (task->isRunning()) {
+        task->requestCancel().wait();
+      }
+    });
+    auto bridge = task->getHashJoinBridge(kUngroupedGroupId, plan->id());
+    auto future = ContinueFuture::makeEmpty();
+    if (request == ProbeRequest::kBeforePublication) {
+      ASSERT_FALSE(bridge->tableOrFuture(&future).has_value());
+      ASSERT_TRUE(future.valid());
+    }
+
+    // Run only the build driver, until it publishes the table and waits.
+    // The serial cursor has not scheduled the probe driver yet.
+    std::shared_ptr<Driver> buildDriver;
+    task->testingVisitDrivers([&](Driver* driver) {
+      auto* op = driver->findOperator(plan->id());
+      if (op && op->operatorType() == "HashBuild") {
+        buildDriver = driver->shared_from_this();
+      }
+    });
+    ASSERT_NE(buildDriver, nullptr);
+    std::shared_ptr<BlockingState> blocked;
+    ASSERT_EQ(buildDriver->next(blocked), nullptr);
+    ASSERT_NE(blocked, nullptr);
+    ASSERT_EQ(blocked->reason(), BlockingReason::kWaitForJoinProbe);
+    ASSERT_TRUE(bridge->canSpillHashTable());
+    if (request == ProbeRequest::kBeforePublication) {
+      ASSERT_TRUE(future.isReady());
+    } else if (request == ProbeRequest::kAfterPublication) {
+      ASSERT_TRUE(bridge->tableOrFuture(&future).has_value());
+    }
+
+    const bool expectSpill = request == ProbeRequest::kNone;
+    EXPECT_EQ(reclaimTaskMemory(*task) > 0, expectSpill);
+    const auto buildStats = toOperatorStats(task->taskStats()).at("HashBuild");
+    EXPECT_EQ(buildStats.spilledRows, expectSpill ? kRows : 0);
+    EXPECT_EQ(buildStats.spilledBytes > 0, expectSpill);
+    EXPECT_EQ(buildStats.spilledFiles > 0, expectSpill);
+    auto result = bridge->tableOrFuture(&future);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->table->numDistinct(), expectSpill ? 0 : kRows);
+    EXPECT_EQ(!result->spillPartitionIds.empty(), expectSpill);
+
+    std::vector<RowVectorPtr> results;
+    while (cursor->moveNext()) {
+      results.push_back(cursor->current());
+    }
+    assertResults(
+        results,
+        plan->outputType(),
+        "SELECT pk, payload FROM probe JOIN build ON pk = bk",
+        duckDbQueryRunner_);
+  }
+}
+
 void HashProbeReclaimTest::testPartialLimit(
     bool reclaimAfterExit,
     core::JoinType joinType,
@@ -367,6 +462,72 @@ TEST_F(HashProbeReclaimTest, partialLimitClosesBeforePeer) {
   testPartialLimit(false, core::JoinType::kRight);
 }
 
+TEST_F(HashProbeReclaimTest, partialLimitBeforeLocalMergeCompletes) {
+  const auto keys = makeFlatVector<int64_t>(32, [](auto row) { return row; });
+  const auto build = makeRowVector({"bk"}, {keys});
+  const auto hot = makeRowVector(
+      {"pk"}, {makeFlatVector<int64_t>(1024, [](auto) { return 0; })});
+  const auto allKeys = makeRowVector({"pk"}, {keys});
+  const auto id = std::make_shared<core::PlanNodeIdGenerator>();
+  const auto plan = PlanBuilder(id)
+                        .values({hot, allKeys})
+                        .localPartition({"pk"})
+                        .hashJoin(
+                            {"pk"},
+                            {"bk"},
+                            PlanBuilder(id).values({build}).planNode(),
+                            "",
+                            {"pk"})
+                        .limit(0, 128, true)
+                        .orderBy({"pk"}, true)
+                        .localMerge({"pk"})
+                        .planNode();
+  std::vector<int64_t> expected;
+  for (const auto& [spill, queueSize] :
+       {std::pair{false, 1}, std::pair{true, 64}, std::pair{true, 1}}) {
+    SCOPED_TRACE(fmt::format("spill={}, queueSize={}", spill, queueSize));
+    std::vector<int64_t> results;
+    auto dir = TempDirectoryPath::create();
+    auto task = Task::create(
+        "partial-limit-merge",
+        core::PlanFragment{plan},
+        0,
+        newSpillQuery(
+            driverExecutor_.get(),
+            {{core::QueryConfig::kJoinSpillEnabled, spill ? "true" : "false"},
+             {core::QueryConfig::kLocalMergeSourceQueueSize,
+              std::to_string(queueSize)},
+             {core::QueryConfig::kPreferredOutputBatchRows, "8"},
+             {core::QueryConfig::kMaxOutputBatchRows, "8"}}),
+        Task::ExecutionMode::kParallel,
+        [&](RowVectorPtr output, ContinueFuture*, uint32_t) {
+          if (output) {
+            auto* keys = output->childAt(0)->as<SimpleVector<int64_t>>();
+            for (vector_size_t i = 0; i < output->size(); ++i) {
+              results.push_back(keys->valueAt(i));
+            }
+          }
+          return BlockingReason::kNotBlocked;
+        });
+    task->setSpillDirectory(dir->path);
+    task->start(2);
+    auto cancel = folly::makeGuard([&] { task->requestCancel().wait(); });
+    ASSERT_TRUE(task->taskCompletionFuture().wait(std::chrono::seconds(5)))
+        << task->toString();
+    ASSERT_TRUE(task->isFinished()) << task->errorMessage();
+    cancel.dismiss();
+    if (expected.empty()) {
+      // The hot partition supplies 128 rows. The other partition must
+      // exhaust the join before it can send its first sorted batch.
+      ASSERT_GT(results.size(), 128);
+      ASSERT_LT(results.size(), 160);
+      expected = results;
+    } else {
+      EXPECT_EQ(results, expected);
+    }
+  }
+}
+
 TEST_F(HashProbeReclaimTest, partialLimitRetiresProbeFromFutureRounds) {
   for (int32_t hotKey = 0; hotKey < 8; ++hotKey) {
     SCOPED_TRACE(hotKey);
@@ -426,6 +587,105 @@ TEST_F(HashProbeReclaimTest, earlyCloseReleasesBuildBeforeTaskFinishes) {
     ASSERT_TRUE(task->taskCompletionFuture().wait(std::chrono::seconds(5)));
     ASSERT_TRUE(task->isFinished());
     cancel.dismiss();
+  }
+}
+
+TEST_F(HashProbeReclaimTest, releasesFinishedTableWhileConsumersAreBlocked) {
+  constexpr int32_t kRows = 2048;
+  constexpr int32_t kPayloadBytes = 4096;
+  const std::string payload(kPayloadBytes, 'x');
+  const auto build = makeRowVector(
+      {"bk", "payload"},
+      {makeFlatVector<int64_t>(kRows, [](auto row) { return row; }),
+       makeFlatVector<std::string>(kRows, [&](auto) { return payload; })});
+  const auto probe =
+      makeRowVector({"pk"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  const auto expected =
+      makeRowVector({"pk", "bk"}, {probe->childAt(0), probe->childAt(0)});
+  auto id = std::make_shared<core::PlanNodeIdGenerator>();
+  core::PlanNodeId joinId;
+  auto plan = PlanBuilder(id)
+                  .values({probe}, true)
+                  .hashJoin(
+                      {"pk"},
+                      {"bk"},
+                      PlanBuilder(id).values({build}).planNode(),
+                      "length(payload) > 0",
+                      {"pk", "bk"})
+                  .capturePlanNodeId(joinId)
+                  .orderBy({"pk"}, true)
+                  .planNode();
+  for (uint32_t numDrivers : {1, 2}) {
+    SCOPED_TRACE(numDrivers);
+    auto dir = TempDirectoryPath::create();
+    std::mutex mutex;
+    std::vector<ContinuePromise> resumes;
+    std::vector<RowVectorPtr> output;
+    folly::Baton<> consumersBlocked;
+    auto task = Task::create(
+        "finished-probe",
+        core::PlanFragment{plan},
+        0,
+        newSpillQuery(driverExecutor_.get()),
+        Task::ExecutionMode::kParallel,
+        [&](RowVectorPtr rows, ContinueFuture* future, uint32_t) {
+          if (!rows) {
+            return BlockingReason::kNotBlocked;
+          }
+          auto copy =
+              BaseVector::create<RowVector>(rows->type(), rows->size(), pool());
+          copy->copy(rows.get(), 0, 0, rows->size());
+          std::lock_guard<std::mutex> lock(mutex);
+          output.push_back(std::move(copy));
+          if (resumes.size() == numDrivers) {
+            return BlockingReason::kNotBlocked;
+          }
+          auto [resume, blocked] = makeBoltContinuePromiseContract();
+          resumes.push_back(std::move(resume));
+          *future = std::move(blocked);
+          if (resumes.size() == numDrivers) {
+            consumersBlocked.post();
+          }
+          return BlockingReason::kWaitForConsumer;
+        });
+    task->setSpillDirectory(dir->path);
+    task->start(numDrivers);
+    auto cancel = folly::makeGuard([&] { task->requestCancel().wait(); });
+    ASSERT_TRUE(consumersBlocked.try_wait_for(std::chrono::seconds(5)));
+    ASSERT_TRUE(waitForFinishedDrivers(*task, 1));
+
+    // All probes have finished feeding their sorts. The consumers may remain
+    // blocked indefinitely while keeping the probe drivers alive.
+    memory::MemoryPool* joinPool = nullptr;
+    uint32_t finishedProbes = 0;
+    task->testingVisitDrivers([&](Driver* driver) {
+      auto* op = driver->findOperator(joinId);
+      if (op && op->operatorType() == "HashProbe" && op->isFinished()) {
+        ++finishedProbes;
+        joinPool = op->pool()->parent();
+      }
+    });
+    ASSERT_EQ(finishedProbes, numDrivers);
+    ASSERT_NE(joinPool, nullptr);
+    uint64_t buildBytes = 0;
+    uint64_t peakBuildBytes = 0;
+    joinPool->visitChildren([&](memory::MemoryPool* pool) {
+      if (isHashBuildMemoryPool(*pool)) {
+        buildBytes += pool->currentBytes();
+        peakBuildBytes += pool->peakBytes();
+      }
+      return true;
+    });
+    ASSERT_GE(peakBuildBytes, kRows * kPayloadBytes);
+    EXPECT_LT(buildBytes, 1 << 20);
+
+    for (auto& resume : resumes) {
+      resume.setValue();
+    }
+    ASSERT_TRUE(task->taskCompletionFuture().wait(std::chrono::seconds(5)));
+    ASSERT_TRUE(task->isFinished()) << task->errorMessage();
+    cancel.dismiss();
+    assertEqualResults(std::vector<RowVectorPtr>(numDrivers, expected), output);
   }
 }
 
@@ -527,6 +787,83 @@ void HashProbeReclaimTest::testLazyProbePayload(
       duckDbQueryRunner_);
 }
 
+TEST_F(HashProbeReclaimTest, lazyReclaimPreservesJoinResults) {
+  constexpr vector_size_t kRows = 256;
+  // The first probe row matches more than one output batch. All build rows
+  // spill to one partition, leaving probe misses against an empty table.
+  auto keys = makeFlatVector<int64_t>(
+      kRows, [](auto row) { return row == 0 ? 0 : row + 100; });
+  auto rowIds = makeFlatVector<int64_t>(kRows, [](auto row) { return row; });
+  auto build = makeRowVector(
+      {"bk", "build_id"},
+      {makeFlatVector<int64_t>(kRows, [](auto) { return 0; }), rowIds});
+  createDuckDbTable(
+      "probe", {makeRowVector({"pk", "payload"}, {keys, rowIds})});
+  createDuckDbTable("build", {build});
+
+  const std::string condition = "pk = bk AND payload <> build_id";
+  const auto exists = "EXISTS (SELECT 1 FROM build WHERE " + condition + ")";
+  const std::vector<std::string> joined{"pk", "payload", "build_id"};
+  struct {
+    core::JoinType type;
+    std::vector<std::string> output;
+    std::string sql;
+  } cases[] = {
+      {core::JoinType::kInner,
+       joined,
+       "SELECT pk, payload, build_id FROM probe JOIN build ON " + condition},
+      {core::JoinType::kLeft,
+       joined,
+       "SELECT pk, payload, build_id FROM probe LEFT JOIN build ON " +
+           condition},
+      {core::JoinType::kFull,
+       joined,
+       "SELECT pk, payload, build_id FROM probe FULL JOIN build ON " +
+           condition},
+      {core::JoinType::kAnti,
+       {"pk", "payload"},
+       "SELECT pk, payload FROM probe WHERE NOT " + exists},
+      {core::JoinType::kLeftSemiProject,
+       {"pk", "payload", "match"},
+       "SELECT pk, payload, " + exists + " FROM probe"}};
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.sql);
+    uint64_t reclaimedBytes = 0;
+    auto payload = makeLazyFlatVector<int64_t>(kRows, [&](auto row) {
+      if (row == 0) {
+        auto* context = driverThreadContext();
+        BOLT_CHECK_NOT_NULL(context);
+        auto* driver = context->driverCtx()->driver;
+        SuspendedSection suspended(driver);
+        reclaimedBytes = reclaimTaskMemory(*driver->task());
+      }
+      return row;
+    });
+    auto probe = makeRowVector({"pk", "payload"}, {keys, payload});
+    auto id = std::make_shared<core::PlanNodeIdGenerator>();
+    auto dir = TempDirectoryPath::create();
+    CursorParameters params;
+    params.planNode = PlanBuilder(id)
+                          .values({probe})
+                          .hashJoin(
+                              {"pk"},
+                              {"bk"},
+                              PlanBuilder(id).values({build}).planNode(),
+                              "payload <> build_id",
+                              test.output,
+                              test.type)
+                          .planNode();
+    params.spillDirectory = dir->path;
+    params.queryCtx = newSpillQuery(
+        driverExecutor_.get(),
+        {{core::QueryConfig::kPreferredOutputBatchRows, "32"},
+         {core::QueryConfig::kSpillNumPartitionBits, "1"},
+         {core::QueryConfig::kHashJoinSkewedPartitionEnabled, "false"}});
+    assertQuery(params, test.sql);
+    EXPECT_GT(reclaimedBytes, 0);
+  }
+}
+
 TEST_F(HashProbeReclaimTest, reclaimWhileLoadingLazyProbePayload) {
   testLazyProbePayload(0);
 }
@@ -541,6 +878,68 @@ TEST_F(HashProbeReclaimTest, reclaimWhileLoadingLazyMapValues) {
 
 TEST_F(HashProbeReclaimTest, lazyLoadingReclaimsBeforeFilterAccumulation) {
   testLazyProbePayload(0, true);
+}
+
+TEST_F(HashProbeReclaimTest, reclaimWhileForceLoadingWrappedSemiJoinPayload) {
+  constexpr vector_size_t kRows = 256;
+  int32_t loads = 0;
+  uint64_t reclaimedBytes = 0;
+  auto payload = std::make_shared<LazyVector>(
+      pool(),
+      BIGINT(),
+      kRows,
+      std::make_unique<bolt::test::SimpleVectorLoader>([&](RowSet rows) {
+        ++loads;
+        EXPECT_EQ(rows.size(), kRows / 2);
+        for (size_t i = 0; i < rows.size(); ++i) {
+          EXPECT_EQ(rows[i], 2 * i);
+        }
+        EXPECT_FALSE(memory::underMemoryArbitration());
+        auto* context = driverThreadContext();
+        EXPECT_NE(context, nullptr);
+        if (context) {
+          auto* driver = context->driverCtx()->driver;
+          SuspendedSection suspended(driver);
+          reclaimedBytes = reclaimTaskMemory(*driver->task());
+        }
+        return makeFlatVector<int64_t>(kRows, [](auto row) { return row; });
+      }));
+  // The sibling dictionary already wraps the projected lazy column. Even on
+  // the final batch, HashProbe must load it before wrapping it a second time.
+  auto wrapped = wrapInDictionary(
+      makeIndices(kRows, [](auto row) { return row / 2 * 2; }), payload);
+  ASSERT_TRUE(payload->containingLazyAndWrapped());
+  auto probe = makeRowVector(
+      {"pk", "payload", "wrapped"},
+      {makeFlatVector<int64_t>(kRows, [](auto row) { return row; }),
+       payload,
+       wrapped});
+  auto matches =
+      makeFlatVector<int64_t>(kRows / 2, [](auto row) { return 2 * row; });
+  auto build = makeRowVector({"bk"}, {matches});
+  auto id = std::make_shared<core::PlanNodeIdGenerator>();
+  auto dir = TempDirectoryPath::create();
+  CursorParameters params;
+  params.planNode = PlanBuilder(id)
+                        .values({probe})
+                        .hashJoin(
+                            {"pk"},
+                            {"bk"},
+                            PlanBuilder(id).values({build}).planNode(),
+                            "",
+                            {"payload"},
+                            core::JoinType::kLeftSemiFilter)
+                        .planNode();
+  params.queryCtx = newSpillQuery(driverExecutor_.get());
+  params.spillDirectory = dir->path;
+  auto cursor = TaskCursor::create(params);
+  std::vector<RowVectorPtr> results;
+  while (cursor->moveNext()) {
+    results.push_back(cursor->current());
+  }
+  EXPECT_EQ(loads, 1);
+  EXPECT_GT(reclaimedBytes, 0);
+  assertEqualResults({makeRowVector({"payload"}, {matches})}, results);
 }
 
 struct ProbeInputAccess : Operator {
@@ -804,6 +1203,85 @@ TEST_F(HashProbeReclaimTest, supportedJoinTypes) {
   }
 }
 
+TEST_F(HashProbeReclaimTest, releasesFilterCacheAfterReclaim) {
+  constexpr vector_size_t kRows = 128;
+  constexpr vector_size_t kBatchRows = 32;
+  constexpr vector_size_t kBaseRows = 1 << 19;
+  const auto keys = makeFlatVector<int64_t>(kRows, [](auto i) { return i; });
+  // The first output only uses low dictionary indices. Later outputs use
+  // the same base, but the peeled BIGINT filter result grows to several MiB.
+  const auto sparse = wrapInDictionary(
+      makeIndices(
+          kRows,
+          [](auto i) { return i < kRows / 2 ? i : kBaseRows - kRows + i; }),
+      kRows,
+      makeFlatVector<int64_t>(kBaseRows, [](auto i) { return i; }));
+  const auto first = makeRowVector({"pk", "payload"}, {keys, sparse});
+  const auto second = makeRowVector(
+      {"pk", "payload"},
+      {keys, makeFlatVector<int64_t>(kRows, [](auto i) { return i + 1; })});
+  const auto build = makeRowVector(
+      {"bk", "build_id"},
+      {makeFlatVector<int64_t>(4 * kRows, [](auto i) { return i / 4; }),
+       makeFlatVector<int64_t>(4 * kRows, [](auto i) { return i; })});
+  createDuckDbTable("probe", {first, second});
+  createDuckDbTable("build", {build});
+
+  auto id = std::make_shared<core::PlanNodeIdGenerator>();
+  auto dir = TempDirectoryPath::create();
+  CursorParameters params;
+  params.planNode = PlanBuilder(id)
+                        .values({first, second})
+                        .hashJoin(
+                            {"pk"},
+                            {"bk"},
+                            PlanBuilder(id).values({build}).planNode(),
+                            "payload % 4 = build_id % 4",
+                            {"pk", "build_id"})
+                        .planNode();
+  params.serialExecution = true;
+  params.spillDirectory = dir->path;
+  params.queryCtx = newSpillQuery(
+      nullptr,
+      {{core::QueryConfig::kPreferredOutputBatchRows,
+        std::to_string(kBatchRows)}});
+  auto cursor = TaskCursor::create(params);
+  const auto& task = cursor->task();
+  auto cancelOnFailure = folly::makeGuard([&] {
+    if (task->isRunning()) {
+      task->requestCancel().wait();
+    }
+  });
+  ASSERT_TRUE(cursor->moveNext());
+  ASSERT_EQ(cursor->current()->size(), kBatchRows);
+  memory::MemoryPool* probePool = nullptr;
+  task->testingVisitDrivers([&](Driver* driver) {
+    auto* op = driver->findOperator(params.planNode->id());
+    if (op && op->operatorType() == "HashProbe") {
+      probePool = op->pool();
+    }
+  });
+  ASSERT_NE(probePool, nullptr);
+  const auto reservedBefore = probePool->reservedBytes();
+  const auto peakBefore = probePool->peakBytes();
+  EXPECT_GT(reclaimTaskMemory(*task), 0);
+  EXPECT_GT(probePool->peakBytes(), std::max(peakBefore, reservedBefore));
+  EXPECT_LE(probePool->reservedBytes(), reservedBefore);
+
+  std::vector<RowVectorPtr> results{cursor->current()};
+  while (cursor->moveNext()) {
+    results.push_back(cursor->current());
+  }
+  EXPECT_GT(
+      toPlanStats(task->taskStats()).at(params.planNode->id()).spilledBytes, 0);
+  assertResults(
+      results,
+      params.planNode->outputType(),
+      "SELECT pk, build_id FROM probe JOIN build "
+      "ON pk = bk AND payload % 4 = build_id % 4",
+      duckDbQueryRunner_);
+}
+
 TEST_F(HashProbeReclaimTest, preservesBuildMatchesWithoutSpareCapacity) {
   constexpr int32_t kRows = 1024;
   constexpr int32_t kOutputBatchRows = 128;
@@ -1020,6 +1498,638 @@ TEST_F(HashProbeReclaimTest, reclaimAfterOutputWithTwoDrivers) {
       duckDbQueryRunner_);
   const auto afterReclaim = toPlanStats(task->taskStats());
   EXPECT_GT(afterReclaim.at(plan->id()).spilledBytes, 0);
+}
+
+TEST_F(HashProbeReclaimTest, reclaimForOutputReservation) {
+  constexpr vector_size_t kBatchRows = 32;
+  constexpr int64_t kCapacity = 128 << 20;
+  auto build = makeRowVector(
+      {"bk", "payload"},
+      {makeFlatVector<int64_t>(512, [](auto row) { return row; }),
+       makeFlatVector<std::string>(512, [](auto row) {
+         return std::string(row < kBatchRows ? 1 : 64 << 10, 'a' + row % 26);
+       })});
+  auto probe = makeRowVector(
+      {"pk"},
+      {makeFlatVector<int64_t>(2 * kBatchRows, [](auto row) { return row; })});
+  createDuckDbTable("probe", {probe});
+  createDuckDbTable("build", {build});
+
+  auto manager = createMemoryManager(kCapacity, kCapacity);
+  auto queryPool =
+      manager->addRootPool("", kCapacity, memory::MemoryReclaimer::create());
+  auto id = std::make_shared<core::PlanNodeIdGenerator>();
+  auto dir = TempDirectoryPath::create();
+  CursorParameters params;
+  params.planNode = PlanBuilder(id)
+                        .values({probe})
+                        .hashJoin(
+                            {"pk"},
+                            {"bk"},
+                            PlanBuilder(id).values({build}).planNode(),
+                            "",
+                            {"pk", "payload"})
+                        .planNode();
+  params.serialExecution = true;
+  params.spillDirectory = dir->path;
+  params.queryCtx = newSpillQuery(
+      nullptr,
+      {{core::QueryConfig::kPreferredOutputBatchRows,
+        std::to_string(kBatchRows)},
+       {core::QueryConfig::kPreferredOutputBatchBytes,
+        std::to_string(2 << 20)}},
+      queryPool);
+  auto cursor = TaskCursor::create(params);
+  const auto& task = cursor->task();
+  auto cancel = folly::makeGuard([&] {
+    if (task->isRunning()) {
+      task->requestCancel().wait();
+    }
+  });
+  ASSERT_TRUE(cursor->moveNext());
+  ASSERT_EQ(cursor->current()->size(), kBatchRows);
+  ASSERT_EQ(
+      toPlanStats(task->taskStats()).at(params.planNode->id()).spilledBytes, 0);
+  std::vector<RowVectorPtr> results{cursor->current()};
+  {
+    // Leave the published build table reclaimable, and consume exactly the
+    // rest of the query pool. The next output must copy 2 MiB of strings.
+    auto pressure = queryPool->addLeafChild("other operator");
+    auto tail = queryPool->addLeafChild("other operator tail");
+    memory::ContiguousAllocation bulkAllocation;
+    memory::ContiguousAllocation tailAllocation;
+    constexpr uint64_t kQuantum = 8 << 20;
+    const auto bulkBytes = queryPool->freeBytes() / kQuantum * kQuantum;
+    ASSERT_GT(bulkBytes, 0);
+    pressure->allocateContiguous(
+        memory::AllocationTraits::numPages(bulkBytes), bulkAllocation);
+    if (const auto remainder = queryPool->freeBytes()) {
+      tail->allocateContiguous(
+          memory::AllocationTraits::numPages(remainder), tailAllocation);
+    }
+    ASSERT_EQ(queryPool->freeBytes(), 0);
+    ASSERT_TRUE(cursor->moveNext());
+    results.push_back(cursor->current());
+  }
+  while (cursor->moveNext()) {
+    results.push_back(cursor->current());
+  }
+  EXPECT_GT(
+      toPlanStats(task->taskStats()).at(params.planNode->id()).spilledBytes, 0);
+  assertResults(
+      results,
+      params.planNode->outputType(),
+      "SELECT pk, payload FROM probe JOIN build ON pk = bk",
+      duckDbQueryRunner_);
+}
+
+void HashProbeReclaimTest::testCancellationDuringOutputSpill(
+    bool finalBuildOutput) {
+  constexpr vector_size_t kRows = 64;
+  constexpr vector_size_t kBatchRows = 32;
+  const auto buildRows = finalBuildOutput ? kRows * 4 : kRows;
+  auto keys = makeConstant<int64_t>(0, kRows);
+  auto ids = makeFlatVector<int64_t>(kRows, [](auto row) { return row; });
+  auto probe = makeRowVector({"pk", "pid"}, {keys, ids});
+  auto build = makeRowVector(
+      {"bk", "bid"},
+      {makeConstant<int64_t>(0, buildRows),
+       makeFlatVector<int64_t>(buildRows, [](auto row) { return row; })});
+  createDuckDbTable("p", {probe});
+  createDuckDbTable("b", {build});
+  auto id = std::make_shared<core::PlanNodeIdGenerator>();
+  const std::vector<std::string> columns = finalBuildOutput
+      ? std::vector<std::string>{"bid"}
+      : std::vector<std::string>{"pid", "bid"};
+  auto plan = PlanBuilder(id)
+                  .values({probe})
+                  .hashJoin(
+                      {"pk"},
+                      {"bk"},
+                      PlanBuilder(id).values({build}).planNode(),
+                      "",
+                      columns,
+                      finalBuildOutput ? core::JoinType::kRightSemiFilter
+                                       : core::JoinType::kInner)
+                  .planNode();
+
+  BOLT_TEST_VALUE_ENABLE();
+  for (const bool cancelAfterFirstAppend : {false, true}) {
+    SCOPED_TRACE(
+        fmt::format("cancel after first append {}", cancelAfterFirstAppend));
+    auto dir = TempDirectoryPath::create();
+    CursorParameters params;
+    params.planNode = plan;
+    params.serialExecution = true;
+    params.spillDirectory = dir->path;
+    params.queryCtx = newSpillQuery(
+        nullptr, {{core::QueryConfig::kPreferredOutputBatchRows, "32"}});
+    auto cursor = TaskCursor::create(params);
+    const auto& task = cursor->task();
+    auto cleanup = folly::makeGuard([&] {
+      if (task->isRunning()) {
+        task->requestCancel().wait();
+      }
+    });
+    ASSERT_TRUE(cursor->moveNext());
+    ASSERT_EQ(cursor->current()->size(), kBatchRows);
+    folly::Baton<> appendStarted;
+    std::future<void> cancellation;
+    if (cancelAfterFirstAppend) {
+      cancellation = std::async(std::launch::async, [&] {
+        if (appendStarted.try_wait_for(std::chrono::seconds(5))) {
+          task->requestCancel();
+        }
+      });
+    }
+    int32_t outputAppends = 0;
+    SCOPED_TESTVALUE_SET(
+        "bytedance::bolt::exec::SpillState::appendToPartition",
+        std::function<void(SpillState*)>([&](SpillState* state) {
+          if (state->maxPartitions() != 1) {
+            return;
+          }
+          if (++outputAppends == 1 && cancelAfterFirstAppend) {
+            appendStarted.post();
+            EXPECT_EQ(
+                cancellation.wait_for(std::chrono::seconds(2)),
+                std::future_status::ready);
+          }
+        }));
+    if (cancelAfterFirstAppend) {
+      std::string failure;
+      try {
+        reclaimTaskMemory(*task);
+      } catch (const BoltException& error) {
+        failure = error.message();
+      }
+      EXPECT_NE(failure.find("cancelled"), std::string::npos) << failure;
+      EXPECT_TRUE(task->isCancelled());
+      EXPECT_EQ(outputAppends, 1);
+    } else {
+      EXPECT_GT(reclaimTaskMemory(*task), 0);
+      const auto outputRows = finalBuildOutput ? buildRows : kRows * buildRows;
+      EXPECT_EQ(outputAppends, outputRows / kBatchRows - 1);
+      std::vector<RowVectorPtr> results{cursor->current()};
+      while (cursor->moveNext()) {
+        results.push_back(cursor->current());
+      }
+      assertResults(
+          results,
+          plan->outputType(),
+          finalBuildOutput
+              ? "SELECT bid FROM b WHERE EXISTS (SELECT 1 FROM p WHERE pk = bk)"
+              : "SELECT pid, bid FROM p JOIN b ON pk = bk",
+          duckDbQueryRunner_);
+    }
+  }
+}
+
+DEBUG_ONLY_TEST_F(HashProbeReclaimTest, cancelStopsPendingOutputSpill) {
+  testCancellationDuringOutputSpill(false);
+}
+
+DEBUG_ONLY_TEST_F(HashProbeReclaimTest, cancelStopsFinalBuildSideSpill) {
+  testCancellationDuringOutputSpill(true);
+}
+
+TEST_F(HashProbeReclaimTest, reclaimWhileLoadingFinalBatchFilterOnly) {
+  constexpr vector_size_t kRows = 16;
+  constexpr int64_t kCapacity = 128 << 20;
+  constexpr int64_t kPayloadBytes = 512 << 10;
+  auto keys = makeFlatVector<int64_t>(kRows, [](auto row) { return row; });
+  auto build = makeRowVector(
+      {"bk", "bid", "padding"},
+      {makeFlatVector<int64_t>(2048, [](auto row) { return row; }),
+       makeFlatVector<int64_t>(2048, [](auto row) { return row; }),
+       makeFlatVector<std::string>(2048, [](auto row) {
+         return std::string(16 << 10, 'a' + row % 26);
+       })});
+  createDuckDbTable("b", {build});
+  createDuckDbTable(
+      "p",
+      {makeRowVector(
+          {"pk", "payload_size"},
+          {keys, makeFlatVector<int64_t>(kRows, [](auto row) {
+             return kPayloadBytes + row % 3;
+           })})});
+
+  for (const bool projectPayload : {true, false}) {
+    SCOPED_TRACE(
+        fmt::format("join projects its predicate input {}", projectPayload));
+    auto manager = createMemoryManager(kCapacity, kCapacity);
+    auto root =
+        manager->addRootPool("", kCapacity, memory::MemoryReclaimer::create());
+    auto pressure = root->addLeafChild("concurrent consumer");
+    core::PlanNodeId sourceId;
+    // Values retains its input vector after the source operator closes.
+    std::shared_ptr<memory::MemoryPool> sourcePool;
+    auto payload = std::make_shared<LazyVector>(
+        pool(),
+        VARCHAR(),
+        kRows,
+        std::make_unique<bolt::test::SimpleVectorLoader>([&](RowSet rows) {
+          EXPECT_EQ(rows.size(), kRows);
+          // Another consumer occupies spare query capacity during this read.
+          // The source must materialize the same strings in both plans.
+          constexpr uint64_t kQuantum = 8 << 20;
+          const auto bytes = root->freeBytes() / kQuantum * kQuantum;
+          BOLT_CHECK_GT(bytes, 0);
+          memory::ContiguousAllocation held;
+          pressure->allocateContiguous(
+              memory::AllocationTraits::numPages(bytes), held);
+          auto* driver = driverThreadContext()->driverCtx()->driver;
+          auto* source = driver->findOperator(sourceId);
+          BOLT_CHECK_NOT_NULL(source);
+          sourcePool = source->pool()->shared_from_this();
+          bolt::test::VectorMaker reader(sourcePool.get());
+          return reader.flatVector<std::string>(kRows, [](auto row) {
+            return std::string(kPayloadBytes + row % 3, 'x');
+          });
+        }));
+    auto probe = makeRowVector({"pk", "payload"}, {keys, payload});
+    auto id = std::make_shared<core::PlanNodeIdGenerator>();
+    std::vector<std::string> outputs{"pk", "bid", "padding"};
+    if (projectPayload) {
+      outputs.push_back("payload");
+    }
+    auto dir = TempDirectoryPath::create();
+    CursorParameters params;
+    params.planNode = PlanBuilder(id)
+                          .values({probe})
+                          .capturePlanNodeId(sourceId)
+                          .hashJoin(
+                              {"pk"},
+                              {"bk"},
+                              PlanBuilder(id).values({build}).planNode(),
+                              "length(payload) % 2 = bid % 2",
+                              outputs)
+                          .project({"pk", "bid", "length(padding) AS bytes"})
+                          .planNode();
+    params.serialExecution = true;
+    params.spillDirectory = dir->path;
+    params.queryCtx = newSpillQuery(nullptr, {}, root);
+    auto cursor = TaskCursor::create(params);
+    const auto& task = cursor->task();
+    auto cancel = folly::makeGuard([&] {
+      if (task->isRunning()) {
+        task->requestCancel().wait();
+      }
+    });
+    std::vector<RowVectorPtr> results;
+    while (cursor->moveNext()) {
+      results.push_back(cursor->current());
+    }
+    EXPECT_GT(
+        toPlanStats(task->taskStats())
+            .at(params.planNode->sources()[0]->id())
+            .spilledBytes,
+        0);
+    assertResults(
+        results,
+        params.planNode->outputType(),
+        "SELECT pk, bid, length(padding) FROM p JOIN b "
+        "ON pk = bk AND payload_size % 2 = bid % 2",
+        duckDbQueryRunner_);
+  }
+}
+
+TEST_F(HashProbeReclaimTest, preserveLazyElementsAcrossSlicedProbeBatches) {
+  constexpr vector_size_t kRows = 16;
+  auto keys = makeFlatVector<int64_t>(kRows, [](auto row) { return row; });
+  auto scalars =
+      makeFlatVector<int64_t>(kRows, [](auto row) { return 100 + row; });
+  auto build = makeRowVector({"bk"}, {keys});
+  auto makeArrays = [&] {
+    return makeArrayVector<int64_t>(
+        kRows, [](auto) { return 1; }, [](auto row) { return 100 + row; });
+  };
+  auto makeMaps = [&] {
+    return makeMapVector<int64_t, int64_t>(
+        kRows,
+        [](auto) { return 1; },
+        [&](auto row) { return 100 + row % (kRows / 2); },
+        [](auto row) { return 100 + row; });
+  };
+  createDuckDbTable(
+      "p",
+      {makeRowVector(
+          {"pk", "scalar_payload", "payload", "map_payload"},
+          {keys, scalars, makeArrays(), makeMaps()})});
+  createDuckDbTable("b", {build});
+  enum class Layout {
+    kMaterialized,
+    kScalarAlias,
+    kLazyArrayAlias,
+    kLazyRowAlias
+  };
+  auto lazyView = [&](const VectorPtr& value) {
+    return std::make_shared<LazyVector>(
+        pool(),
+        value->type(),
+        value->size(),
+        std::make_unique<bolt::test::SimpleVectorLoader>(
+            [value](RowSet) { return value; }));
+  };
+  for (const auto& [spillEnabled, layout] :
+       {std::pair{false, Layout::kMaterialized},
+        std::pair{true, Layout::kMaterialized},
+        std::pair{true, Layout::kScalarAlias},
+        std::pair{true, Layout::kLazyArrayAlias},
+        std::pair{true, Layout::kLazyRowAlias}}) {
+    SCOPED_TRACE(fmt::format(
+        "join spill {}, layout {}", spillEnabled, static_cast<int>(layout)));
+    auto makeLazyChild = [&](int32_t& loads) {
+      return std::make_shared<LazyVector>(
+          pool(),
+          BIGINT(),
+          kRows,
+          std::make_unique<bolt::test::SimpleVectorLoader>([&](RowSet rows) {
+            ++loads;
+            // Like a selective reader, only populate the requested rows.
+            EXPECT_EQ(rows.size(), kRows);
+            auto values = makeAllNullFlatVector<int64_t>(kRows);
+            for (auto row : rows) {
+              values->set(row, 100 + row);
+            }
+            return values;
+          }));
+    };
+    int32_t arrayLoads = 0;
+    auto arrays = makeArrays();
+    arrays->elements() = makeLazyChild(arrayLoads);
+    int32_t mapLoads = 0;
+    auto maps = makeMaps();
+    auto mapBacking = makeLazyChild(mapLoads);
+    // All dictionary keys refer to the first half of the shared backing
+    // vector, while values in the second slice use the other half.
+    maps->mapKeys() = wrapInDictionary(
+        makeIndices(kRows, [&](auto row) { return row % (kRows / 2); }),
+        mapBacking);
+    maps->mapValues() = mapBacking;
+    auto source = makeRowVector(
+        {"pk", "scalar_payload", "payload", "map_payload"},
+        {keys, scalars, arrays, maps});
+    std::vector<RowVectorPtr> batches;
+    for (auto start : {0, kRows / 2}) {
+      const auto batch =
+          std::static_pointer_cast<RowVector>(source->slice(start, kRows / 2));
+      auto children = batch->children();
+      if (layout != Layout::kMaterialized && start == 0) {
+        // This projected scalar appears before the array and references just
+        // the first slice of the very same lazy elements.
+        children[1] = wrapInDictionary(
+            makeIndices(kRows / 2, [](auto i) { return i; }),
+            arrays->elements());
+      }
+      if (layout == Layout::kLazyArrayAlias) {
+        children[2] = lazyView(children[2]);
+      } else if (layout == Layout::kLazyRowAlias) {
+        children[2] = lazyView(makeRowVector({"items"}, {children[2]}));
+      }
+      batches.push_back(makeRowVector(
+          {"pk", "scalar_payload", "payload", "map_payload"}, children));
+    }
+    auto id = std::make_shared<core::PlanNodeIdGenerator>();
+    auto dir = TempDirectoryPath::create();
+    CursorParameters params;
+    params.planNode =
+        PlanBuilder(id)
+            .values(batches)
+            .hashJoin(
+                {"pk"},
+                {"bk"},
+                PlanBuilder(id).values({build}).planNode(),
+                "",
+                {"pk", "scalar_payload", "payload", "map_payload"})
+            .project(
+                {"pk",
+                 "scalar_payload",
+                 layout == Layout::kLazyRowAlias ? "payload.items AS items"
+                                                 : "payload AS items",
+                 "map_payload"})
+            .planNode();
+    params.serialExecution = true;
+    params.spillDirectory = dir->path;
+    params.queryCtx = newSpillQuery(
+        nullptr,
+        {{core::QueryConfig::kJoinSpillEnabled,
+          spillEnabled ? "true" : "false"},
+         {core::QueryConfig::kPreferredOutputBatchRows, "4"}});
+    auto cursor = TaskCursor::create(params);
+    std::vector<RowVectorPtr> results;
+    while (cursor->moveNext()) {
+      const auto& output = cursor->current();
+      auto copy =
+          BaseVector::create<RowVector>(output->type(), output->size(), pool());
+      copy->copy(output.get(), 0, 0, output->size());
+      results.push_back(std::move(copy));
+    }
+    assertResults(
+        results,
+        params.planNode->outputType(),
+        "SELECT pk, scalar_payload, payload, map_payload FROM p JOIN b ON pk = bk",
+        duckDbQueryRunner_);
+    EXPECT_EQ(arrayLoads, 1);
+    EXPECT_EQ(mapLoads, 1);
+  }
+}
+
+TEST_F(HashProbeReclaimTest, finalBatchFilterSharesProjectedArrayElements) {
+  constexpr vector_size_t kRows = 4;
+  auto backing = std::make_shared<LazyVector>(
+      pool(),
+      BIGINT(),
+      kRows,
+      std::make_unique<bolt::test::SimpleVectorLoader>([&](RowSet rows) {
+        auto values = makeAllNullFlatVector<int64_t>(kRows);
+        for (auto row : rows) {
+          values->set(row, 10 + row);
+        }
+        return values;
+      }));
+  // The filter reads scalar positions 0 and 2; the two output arrays use
+  // positions 1 and 3 of the same one-shot lazy backing.
+  auto arrays = std::make_shared<ArrayVector>(
+      pool(),
+      ARRAY(BIGINT()),
+      nullptr,
+      kRows,
+      makeIndices(kRows, [](auto row) { return row ^ 1; }),
+      makeIndices(kRows, [](auto) { return 1; }),
+      backing);
+  auto probe = makeRowVector(
+      {"pk", "a", "b"},
+      {makeFlatVector<int64_t>({1, 99, 2, 99}), backing, arrays});
+  auto build = makeRowVector({"bk"}, {makeFlatVector<int64_t>({1, 2})});
+  auto id = std::make_shared<core::PlanNodeIdGenerator>();
+  auto dir = TempDirectoryPath::create();
+  CursorParameters params;
+  params.planNode = PlanBuilder(id)
+                        .values({probe})
+                        .hashJoin(
+                            {"pk"},
+                            {"bk"},
+                            PlanBuilder(id).values({build}).planNode(),
+                            "a > 0",
+                            {"b"})
+                        .planNode();
+  params.serialExecution = true;
+  params.spillDirectory = dir->path;
+  params.queryCtx = newSpillQuery(nullptr);
+  auto cursor = TaskCursor::create(params);
+  std::vector<RowVectorPtr> results;
+  while (cursor->moveNext()) {
+    const auto& output = cursor->current();
+    auto copy =
+        BaseVector::create<RowVector>(output->type(), output->size(), pool());
+    copy->copy(output.get(), 0, 0, output->size());
+    results.push_back(std::move(copy));
+  }
+  assertEqualResults(
+      {makeRowVector({"b"}, {makeArrayVector<int64_t>({{11}, {13}})})},
+      results);
+}
+
+TEST_F(HashProbeReclaimTest, selectivelyLoadPresentRowFields) {
+  constexpr vector_size_t kRows = 16;
+  auto keys = makeFlatVector<int64_t>(kRows, [](auto row) { return row; });
+  auto selected = makeLazyFlatVector<int64_t>(
+      kRows,
+      [](auto row) { return 100 + row; },
+      [](auto) { return false; },
+      kRows / 2,
+      [](auto i) { return 2 * i; });
+  auto nested = std::make_shared<RowVector>(
+      pool(),
+      ROW({"unused", "value"}, {BIGINT(), BIGINT()}),
+      nullptr,
+      kRows,
+      std::vector<VectorPtr>{nullptr, selected});
+  auto probe = makeRowVector({"pk", "nested"}, {keys, nested});
+  auto matches =
+      makeFlatVector<int64_t>(kRows / 2, [](auto row) { return 2 * row; });
+  auto build = makeRowVector({"bk"}, {matches});
+  auto id = std::make_shared<core::PlanNodeIdGenerator>();
+  auto dir = TempDirectoryPath::create();
+  CursorParameters params;
+  params.planNode = PlanBuilder(id)
+                        .values({probe})
+                        .hashJoin(
+                            {"pk"},
+                            {"bk"},
+                            PlanBuilder(id).values({build}).planNode(),
+                            "",
+                            {"pk", "nested"})
+                        .project({"pk", "nested.value AS v"})
+                        .planNode();
+  params.serialExecution = true;
+  params.spillDirectory = dir->path;
+  params.queryCtx = newSpillQuery(
+      nullptr, {{core::QueryConfig::kPreferredOutputBatchRows, "2"}});
+  auto cursor = TaskCursor::create(params);
+  std::vector<RowVectorPtr> results;
+  while (cursor->moveNext()) {
+    results.push_back(cursor->current());
+  }
+  assertEqualResults(
+      {makeRowVector(
+          {"pk", "v"},
+          {matches,
+           makeFlatVector<int64_t>(
+               kRows / 2, [](auto i) { return 100 + 2 * i; })})},
+      results);
+}
+
+TEST_F(HashProbeReclaimTest, rightSemiDoesNotReserveOutputWhileMarkingMatches) {
+  constexpr int64_t kCapacity = 128 << 20;
+  constexpr vector_size_t kRows = 16;
+  auto build = makeRowVector(
+      {"bk", "payload"},
+      {makeFlatVector<int64_t>(2048, [](auto row) { return row; }),
+       makeFlatVector<std::string>(2048, [](auto row) {
+         return std::string(8 << 10, 'a' + row % 26);
+       })});
+  createDuckDbTable("b", {build});
+  for (const int64_t outputBytes : {64 << 10, 10 << 20}) {
+    SCOPED_TRACE(fmt::format("preferred output bytes {}", outputBytes));
+    auto manager = createMemoryManager(kCapacity, kCapacity);
+    auto root =
+        manager->addRootPool("", kCapacity, memory::MemoryReclaimer::create());
+    auto pressure = root->addLeafChild("concurrent consumer");
+    std::optional<memory::ContiguousAllocation> held;
+    core::PlanNodeId joinId;
+    std::optional<uint64_t> spilledWhileProbing;
+    auto makeProbe = [&](bool first) {
+      auto key = std::make_shared<LazyVector>(
+          pool(),
+          BIGINT(),
+          kRows,
+          std::make_unique<bolt::test::SimpleVectorLoader>([&, first](RowSet) {
+            if (first) {
+              // Keep 8 to 16 MiB available, enough to record 16 matches.
+              constexpr uint64_t kQuantum = 8 << 20;
+              BOLT_CHECK_GE(root->freeBytes(), 2 * kQuantum);
+              const auto bytes = (root->freeBytes() / kQuantum - 1) * kQuantum;
+              held.emplace();
+              pressure->allocateContiguous(
+                  memory::AllocationTraits::numPages(bytes), *held);
+              EXPECT_GE(root->freeBytes(), kQuantum);
+              EXPECT_LT(root->freeBytes(), 2 * kQuantum);
+            } else {
+              held.reset();
+              auto* driver = driverThreadContext()->driverCtx()->driver;
+              spilledWhileProbing = toPlanStats(driver->task()->taskStats())
+                                        .at(joinId)
+                                        .spilledBytes;
+            }
+            return makeFlatVector<int64_t>(kRows, [&, first](auto row) {
+              return first ? row : kRows + row;
+            });
+          }));
+      return makeRowVector({"pk"}, {key});
+    };
+    auto id = std::make_shared<core::PlanNodeIdGenerator>();
+    auto dir = TempDirectoryPath::create();
+    CursorParameters params;
+    params.planNode = PlanBuilder(id)
+                          .values({makeProbe(true), makeProbe(false)})
+                          .hashJoin(
+                              {"pk"},
+                              {"bk"},
+                              PlanBuilder(id).values({build}).planNode(),
+                              "",
+                              {"bk", "payload"},
+                              core::JoinType::kRightSemiFilter)
+                          .capturePlanNodeId(joinId)
+                          .project({"bk", "length(payload) AS bytes"})
+                          .planNode();
+    params.serialExecution = true;
+    params.spillDirectory = dir->path;
+    params.queryCtx = newSpillQuery(
+        nullptr,
+        {{core::QueryConfig::kPreferredOutputBatchBytes,
+          std::to_string(outputBytes)}},
+        root);
+    auto cursor = TaskCursor::create(params);
+    const auto& task = cursor->task();
+    auto cancel = folly::makeGuard([&] {
+      if (task->isRunning()) {
+        task->requestCancel().wait();
+      }
+    });
+    std::vector<RowVectorPtr> results;
+    while (cursor->moveNext()) {
+      results.push_back(cursor->current());
+    }
+    ASSERT_TRUE(spilledWhileProbing.has_value());
+    EXPECT_EQ(*spilledWhileProbing, 0);
+    assertResults(
+        results,
+        params.planNode->outputType(),
+        "SELECT bk, length(payload) FROM b WHERE bk BETWEEN 0 AND 31",
+        duckDbQueryRunner_);
+  }
 }
 
 } // namespace

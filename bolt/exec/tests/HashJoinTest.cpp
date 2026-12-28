@@ -47,6 +47,7 @@
 #include "bolt/exec/tests/utils/PlanBuilder.h"
 #include "bolt/exec/tests/utils/TempDirectoryPath.h"
 #include "bolt/exec/tests/utils/VectorTestUtil.h"
+#include "bolt/serializers/PrestoSerializer.h"
 #include "bolt/vector/fuzzer/VectorFuzzer.h"
 #include "folly/experimental/EventCount.h"
 using namespace bytedance::bolt;
@@ -787,6 +788,8 @@ class HashJoinTest : public HiveConnectorTestBase {
 
   explicit HashJoinTest(const TestParam& param)
       : numDrivers_(param.numDrivers), hybridJoin_(param.hybridJoin) {}
+
+  void testPendingOutputSpill(const std::vector<std::string>& serdes);
 
   void SetUp() override {
     HiveConnectorTestBase::SetUp();
@@ -1990,6 +1993,90 @@ TEST_P(MultiThreadedHashJoinTest, rightSemiJoinFilterWithExtraFilter) {
         })
         .run();
   }
+}
+
+void HashJoinTest::testPendingOutputSpill(
+    const std::vector<std::string>& serdes) {
+  constexpr vector_size_t kRows = 64;
+  const auto keys =
+      makeFlatVector<int64_t>(kRows, [](auto row) { return row; });
+  const auto stamps = makeFlatVector<Timestamp>(
+      kRows, [](auto row) { return Timestamp(1, 123 + row); });
+  const auto probe = makeRowVector({"pk"}, {keys});
+  const auto build = makeRowVector({"bk", "stamp"}, {keys, stamps});
+  const auto expected = makeRowVector({"pk", "stamp"}, {keys, stamps});
+  for (const auto& serde : serdes) {
+    SCOPED_TRACE(serde);
+    auto ids = std::make_shared<core::PlanNodeIdGenerator>();
+    auto dir = TempDirectoryPath::create();
+    CursorParameters params;
+    params.planNode = PlanBuilder(ids)
+                          .values({probe, probe})
+                          .hashJoin(
+                              {"pk"},
+                              {"bk"},
+                              PlanBuilder(ids).values({build}).planNode(),
+                              "",
+                              {"pk", "stamp"})
+                          .planNode();
+    params.serialExecution = true;
+    params.spillDirectory = dir->path;
+    auto queryPool = memory::memoryManager()->addRootPool(
+        "", memory::kMaxMemory, memory::MemoryReclaimer::create());
+    params.queryCtx = core::QueryCtx::create(
+        nullptr,
+        core::QueryConfig(
+            {{core::QueryConfig::kSpillEnabled, "true"},
+             {core::QueryConfig::kJoinSpillEnabled, "true"},
+             {core::QueryConfig::kSpillNumPartitionBits, "3"},
+             {core::QueryConfig::kPreferredOutputBatchRows, "1"},
+             {core::QueryConfig::kRowBasedSpillMode, "disable"},
+             {core::QueryConfig::kSinglePartitionSpillSerdeKind, serde}}),
+        {},
+        nullptr,
+        std::move(queryPool));
+    auto cursor = TaskCursor::create(params);
+    const auto& task = cursor->task();
+    auto cancel = folly::makeGuard([&] {
+      if (task->isRunning()) {
+        task->requestCancel().wait();
+      }
+    });
+    ASSERT_TRUE(cursor->moveNext());
+    ASSERT_EQ(cursor->current()->size(), 1);
+    std::vector<RowVectorPtr> results{cursor->current()};
+    {
+      memory::ScopedMemoryArbitrationContext arbitration;
+      memory::MemoryReclaimer::Stats stats;
+      EXPECT_GT(task->pool()->reclaim(1, 0, stats), 0);
+    }
+    while (cursor->moveNext()) {
+      results.push_back(cursor->current());
+    }
+    EXPECT_GT(
+        toPlanStats(task->taskStats()).at(params.planNode->id()).spilledBytes,
+        0);
+    // DuckDB stores microseconds, so use native vector equality for
+    // nanoseconds.
+    assertEqualResults({expected, expected}, results);
+  }
+}
+
+TEST_F(HashJoinTest, pendingOutputSpillPreservesTimestampPrecision) {
+  testPendingOutputSpill({"", "CompactRow", "UnsafeRow"});
+}
+
+TEST_F(HashJoinTest, pendingOutputSpillWithOnlyDefaultPrestoSerde) {
+  waitForAllTasksToBeDeleted();
+  constexpr auto kPresto = VectorSerde::Kind::kPresto;
+  ASSERT_EQ(getVectorSerde()->kind(), kPresto);
+  ASSERT_TRUE(isRegisteredNamedVectorSerde(kPresto));
+  deregisterNamedVectorSerde(kPresto);
+  auto restore = folly::makeGuard([] {
+    serializer::presto::PrestoVectorSerde::registerNamedVectorSerde();
+  });
+  testPendingOutputSpill({""});
+  waitForAllTasksToBeDeleted();
 }
 
 TEST_F(HashJoinTest, semiFilterOverLazyVectors) {

@@ -63,6 +63,11 @@ class LambdaExpr : public SpecialForm {
       EvalCtx& context,
       VectorPtr& result) override;
 
+  void clearCache() override {
+    Expr::clearCache();
+    body_->clearCache();
+  }
+
  protected:
   void computeDistinctFields() override;
 

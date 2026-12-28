@@ -191,6 +191,9 @@ void LazyVector::ensureLoadedRowsImpl(
       DecodedVector decodedChild;
       SelectivityVector childRows;
       for (auto child : rowVector->children()) {
+        if (!child) {
+          continue;
+        }
         decodedChild.decode(*child, baseRows, false);
         ensureLoadedRowsImpl(child, decodedChild, baseRows, childRows);
       }
