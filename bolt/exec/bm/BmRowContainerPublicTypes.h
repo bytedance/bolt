@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 
@@ -79,6 +80,17 @@ struct SegmentRowRange {
   RowNumber begin{0};
   // Number of rows in [begin, begin + count).
   RowNumber count{0};
+};
+
+// Contiguous range of fixed-width row slots inside one pinned BM chunk.
+struct BmRowSpan {
+  char* base{nullptr};
+  uint32_t count{0};
+  uint32_t stride{0};
+
+  char* rowAt(uint32_t index) const noexcept {
+    return base + static_cast<std::size_t>(index) * stride;
+  }
 };
 
 struct ChunkInfo {
