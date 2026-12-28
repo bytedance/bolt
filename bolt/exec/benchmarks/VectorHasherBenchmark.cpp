@@ -76,6 +76,29 @@ class BenchmarkBase {
   VectorMaker vectorMaker_{pool_.get()};
 };
 
+// Keep the batch size and number of distinct keys fixed as run length changes.
+void benchmarkBigintDistinct(int runLength, bool withNulls) {
+  folly::BenchmarkSuspender suspender;
+  constexpr vector_size_t kSize = 8192;
+  constexpr vector_size_t kDistinct = 1024;
+  BenchmarkBase base;
+  auto values = base.vectorMaker().flatVector<int64_t>(
+      kSize,
+      [runLength](vector_size_t row) { return (row / runLength) % kDistinct; },
+      withNulls ? test::VectorMaker::nullEvery(7) : nullptr);
+  SelectivityVector rows(kSize);
+  raw_vector<uint64_t> ids(kSize);
+  VectorHasher hasher(BIGINT(), 0);
+  hasher.decode(*values, rows);
+  hasher.computeValueIds(rows, ids);
+  hasher.enableValueIds(1, 0);
+  BOLT_CHECK(hasher.computeValueIds(rows, ids));
+  suspender.dismiss();
+  for (int i = 0; i < 256; ++i) {
+    folly::doNotOptimizeAway(hasher.computeValueIds(rows, ids));
+  }
+}
+
 template <typename T>
 void benchmarkComputeValueIds(bool withNulls) {
   folly::BenchmarkSuspender suspender;
@@ -101,6 +124,22 @@ void benchmarkComputeValueIds(bool withNulls) {
   }
 }
 } // namespace
+
+BENCHMARK(bigintDistinctInterleaved) {
+  benchmarkBigintDistinct(1, false);
+}
+
+BENCHMARK(bigintDistinctPairs) {
+  benchmarkBigintDistinct(2, false);
+}
+
+BENCHMARK(bigintDistinctRunsOfEight) {
+  benchmarkBigintDistinct(8, false);
+}
+
+BENCHMARK(bigintDistinctNullableRunsOfEight) {
+  benchmarkBigintDistinct(8, true);
+}
 
 // Uses SIMD acceleration
 BENCHMARK(computeValueIdsBigintNoNulls) {

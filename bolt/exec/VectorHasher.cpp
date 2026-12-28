@@ -33,6 +33,7 @@
 #include <functions/InlineFlatten.h>
 #include <type/StringView.h>
 #include <type/Type.h>
+#include <algorithm>
 #include <type_traits>
 #include "bolt/common/base/BitUtil.h"
 #include "bolt/common/base/Portability.h"
@@ -193,6 +194,13 @@ bool VectorHasher::makeValueIdsFlatWithNulls<bool>(
   return true;
 }
 
+// Local to one mapping attempt. ID zero is reserved for nulls, so the
+// first non-null key always goes through valueId(), even if it is zero.
+struct VectorHasher::PreviousBigint {
+  int64_t value{0};
+  uint64_t id{0};
+};
+
 template <typename T, bool mayHaveNulls>
 void VectorHasher::makeValueIdForOneRow(
     const uint64_t* nulls,
@@ -200,7 +208,8 @@ void VectorHasher::makeValueIdForOneRow(
     const T* values,
     vector_size_t valueRow,
     uint64_t* result,
-    bool& success) {
+    bool& success,
+    PreviousBigint* previous) {
   if constexpr (mayHaveNulls) {
     if (bits::isBitNull(nulls, row)) {
       if (multiplier_ == 1) {
@@ -210,11 +219,24 @@ void VectorHasher::makeValueIdForOneRow(
     }
   }
   T value = values[valueRow];
+  bool repeated = false;
+  if constexpr (std::is_same_v<T, int64_t>) {
+    if (previous != nullptr) {
+      repeated = previous->value == value && previous->id != 0;
+      previous->value = value;
+    }
+  }
   if (!success) {
-    analyzeValue(value);
+    if (!repeated) {
+      analyzeValue(value);
+    }
     return;
   }
-  auto id = valueId(value);
+  // Reuse this column's ID, never another row's combined key.
+  const auto id = repeated ? previous->id : valueId(value);
+  if (previous != nullptr) {
+    previous->id = id;
+  }
   if (id == kUnmappable) {
     success = false;
     analyzeValue(value);
@@ -233,17 +255,24 @@ bool VectorHasher::makeValueIdsFlatNoNulls(
   }
 
   bool success = true;
-  int64_t previous = 0;
-  rows.applyToSelected([&](vector_size_t row) INLINE_LAMBDA {
-    if constexpr (std::is_same_v<T, int64_t>) {
-      // After mapping fails, repeating the last selected key changes
-      // neither the range nor the set of distinct values.
-      if (!success && values[row] == previous) {
-        return;
-      }
-      previous = values[row];
+  if constexpr (std::is_same_v<T, int64_t>) {
+    // Avoid a per-row comparison on dense batches with no evidence of runs.
+    constexpr vector_size_t kSampleSize = 32;
+    if (rangeSize_ != 0 && !isRange_ && rows.isAllSelected() &&
+        rows.size() >= kSampleSize &&
+        std::adjacent_find(values, values + kSampleSize) ==
+            values + kSampleSize) {
+      rows.applyToSelected([&](vector_size_t row) INLINE_LAMBDA {
+        makeValueIdForOneRow<T, false>(
+            nullptr, row, values, row, result, success);
+      });
+      return success;
     }
-    makeValueIdForOneRow<T, false>(nullptr, row, values, row, result, success);
+  }
+  PreviousBigint previous;
+  rows.applyToSelected([&](vector_size_t row) INLINE_LAMBDA {
+    makeValueIdForOneRow<T, false>(
+        nullptr, row, values, row, result, success, &previous);
   });
 
   return success;
@@ -257,8 +286,18 @@ bool VectorHasher::makeValueIdsFlatWithNulls(
   const auto* nulls = decoded_.nulls(&rows);
 
   bool success = true;
+  if constexpr (std::is_same_v<T, int64_t>) {
+    if (isRange_) {
+      rows.applyToSelected([&](vector_size_t row) INLINE_LAMBDA {
+        makeValueIdForOneRow<T, true>(nulls, row, values, row, result, success);
+      });
+      return success;
+    }
+  }
+  PreviousBigint previous;
   rows.applyToSelected([&](vector_size_t row) INLINE_LAMBDA {
-    makeValueIdForOneRow<T, true>(nulls, row, values, row, result, success);
+    makeValueIdForOneRow<T, true>(
+        nulls, row, values, row, result, success, &previous);
   });
   return success;
 }

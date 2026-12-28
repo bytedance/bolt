@@ -31,6 +31,7 @@
 #include "bolt/exec/VectorHasher.h"
 #include <gtest/gtest.h>
 #include <bit>
+#include <numeric>
 #include "bolt/common/base/tests/GTestUtils.h"
 #include "bolt/type/Type.h"
 #include "bolt/vector/tests/utils/VectorTestBase.h"
@@ -846,6 +847,102 @@ TEST_F(VectorHasherTest, repeatedBigintKeysOnSelectedRows) {
   ASSERT_TRUE(hasher->computeValueIds(rows, ids));
   const std::vector<uint64_t> expected{0, 1, 0, 1, 0, 2, 0, 2, 0, 3};
   EXPECT_EQ(expected, std::vector<uint64_t>(ids.begin(), ids.end()));
+}
+
+TEST_F(VectorHasherTest, repeatedBigintPreservesRowPrefixes) {
+  // Adjacent selected keys can have different contributions from earlier
+  // columns. Unselected rows must not affect the previous key or the output.
+  auto vector = makeFlatVector<int64_t>({5, 0, 7, 0, 0, -1, 8, -1, 3, 0});
+  auto rows = makeOddRows(vector->size());
+  VectorHasher hasher(BIGINT(), 0);
+  hasher.enableValueIds(10, VectorHasher::kNoLimit);
+  raw_vector<uint64_t> ids(vector->size());
+  std::iota(ids.begin(), ids.end(), 0);
+  hasher.decode(*vector, rows);
+  ASSERT_TRUE(hasher.computeValueIds(rows, ids));
+  const std::vector<uint64_t> expected{0, 11, 2, 13, 4, 25, 6, 27, 8, 19};
+  EXPECT_EQ(expected, std::vector<uint64_t>(ids.begin(), ids.end()));
+}
+
+TEST_F(VectorHasherTest, repeatedBigintWithNulls) {
+  auto vector = makeNullableFlatVector<int64_t>(
+      {std::nullopt, 0, 0, std::nullopt, 0, -7, -7, std::nullopt});
+  SelectivityVector rows(vector->size());
+  VectorHasher hasher(BIGINT(), 0);
+  raw_vector<uint64_t> ids(vector->size());
+  hasher.decode(*vector, rows);
+  ASSERT_FALSE(hasher.computeValueIds(rows, ids));
+
+  for (uint64_t multiplier : {1, 10}) {
+    hasher.enableValueIds(multiplier, 0);
+    std::iota(ids.begin(), ids.end(), 0);
+    hasher.decode(*vector, rows);
+    ASSERT_TRUE(hasher.computeValueIds(rows, ids));
+    const std::vector<uint64_t> expected{0, 1, 1, 0, 1, 2, 2, 0};
+    for (vector_size_t i = 0; i < vector->size(); ++i) {
+      EXPECT_EQ(ids[i], multiplier == 1 ? expected[i] : i + 10 * expected[i]);
+    }
+  }
+}
+
+TEST_F(VectorHasherTest, repeatedBigintMixedRuns) {
+  // Exercise both orders: a run followed by isolated keys and isolated
+  // keys followed by a run. Neither order may affect per-row contributions.
+  constexpr vector_size_t kSize = 96;
+  for (bool runFirst : {false, true}) {
+    auto batch = makeFlatVector<int64_t>(kSize, [runFirst](vector_size_t row) {
+      if ((row < kSize / 2) == runFirst) {
+        return std::numeric_limits<int64_t>::min();
+      }
+      return std::numeric_limits<int64_t>::max() - row % 2;
+    });
+    SelectivityVector rows(kSize);
+    VectorHasher hasher(BIGINT(), 0);
+    raw_vector<uint64_t> ids(kSize);
+    hasher.decode(*batch, rows);
+    ASSERT_FALSE(hasher.computeValueIds(rows, ids));
+    hasher.enableValueIds(7, 0);
+    std::iota(ids.begin(), ids.end(), 0);
+    ASSERT_TRUE(hasher.computeValueIds(rows, ids));
+    for (vector_size_t row = 0; row < kSize; ++row) {
+      const bool inRun = (row < kSize / 2) == runFirst;
+      const uint64_t id = inRun ? (runFirst ? 1 : 3) : 1 + runFirst + row % 2;
+      EXPECT_EQ(row + 7 * id, ids[row]);
+    }
+  }
+}
+
+TEST_F(VectorHasherTest, repeatedBigintMappingFailureAndRetry) {
+  auto seed = makeFlatVector<int64_t>({7, 8});
+  auto batch = makeFlatVector<int64_t>({7, 7, 9, 9, -4, -4, 7});
+  SelectivityVector rows(batch->size());
+  raw_vector<uint64_t> ids(batch->size());
+  for (bool useRange : {false, true}) {
+    VectorHasher hasher(BIGINT(), 0);
+    SelectivityVector seedRows(seed->size());
+    hasher.decode(*seed, seedRows);
+    ASSERT_FALSE(hasher.computeValueIds(seedRows, ids));
+    if (useRange) {
+      hasher.enableValueRange(1, 0);
+    } else {
+      hasher.enableValueIds(1, 0);
+    }
+    hasher.decode(*batch, rows);
+    ASSERT_FALSE(hasher.computeValueIds(rows, ids));
+    uint64_t range;
+    uint64_t distinct;
+    hasher.cardinality(0, range, distinct);
+    EXPECT_EQ(15, range);
+    EXPECT_EQ(5, distinct);
+
+    // Re-encode the same batch with a different minimum. The first key
+    // equals the last key from the failed attempt but now has a new ID.
+    hasher.enableValueRange(1, 0);
+    hasher.decode(*batch, rows);
+    ASSERT_TRUE(hasher.computeValueIds(rows, ids));
+    const std::vector<uint64_t> expected{12, 12, 14, 14, 1, 1, 12};
+    EXPECT_EQ(expected, std::vector<uint64_t>(ids.begin(), ids.end()));
+  }
 }
 
 TEST_F(VectorHasherTest, computeValueIdsInteger) {
