@@ -679,11 +679,8 @@ TEST_P(TestColumnChunkLayout, ConsecutivePagesWithoutMetadataGaps) {
       }
       schema::NodeVector fields;
       for (int col = 0; col < kNumColumns; ++col) {
-        fields.push_back(
-            PrimitiveNode::Make(
-                "col" + std::to_string(col),
-                Repetition::REQUIRED,
-                Type::INT32));
+        fields.push_back(PrimitiveNode::Make(
+            "col" + std::to_string(col), Repetition::REQUIRED, Type::INT32));
       }
       auto schema = std::static_pointer_cast<GroupNode>(
           GroupNode::Make("schema", Repetition::REQUIRED, fields));
