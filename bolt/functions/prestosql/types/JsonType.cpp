@@ -1260,6 +1260,15 @@ struct CastFromJsonTypedImpl {
   }
 };
 
+FOLLY_ALWAYS_INLINE simdjson::padded_string_view preparePaddedJsonInput(
+    const StringView& input,
+    std::string& buffer) {
+  std::memset(buffer.data(), 0, buffer.size());
+  std::memcpy(buffer.data(), input.data(), input.size());
+  return simdjson::padded_string_view(
+      buffer.data(), input.size(), buffer.size());
+}
+
 template <TypeKind kind>
 simdjson::error_code castFromJsonOneRow(
     const simdjson::padded_string_view& input,
@@ -1512,13 +1521,9 @@ void JsonCastOperator::castFromJson(
   writer.init(*flatResult);
   // Input is guaranteed to be in flat or constant encodings when passed in.
   auto* inputVector = input.as<SimpleVector<StringView>>();
-  SimpleVector<bool>* logFailuresOnlyVector{nullptr};
-  if (logFailuresOnly) {
-    logFailuresOnlyVector = logFailuresOnly->as<SimpleVector<bool>>();
-  }
   size_t maxSize = 0;
 
-  rows.applyToSelected([&](auto row) {
+  rows.applyToSelected([&](vector_size_t row) {
     if (inputVector->isNullAt(row)) {
       return;
     }
@@ -1527,44 +1532,101 @@ void JsonCastOperator::castFromJson(
   });
 
   paddedInput_.resize(maxSize + simdjson::SIMDJSON_PADDING);
-  auto flinkCompatible =
+  const bool flinkCompatible =
       context.execCtx()->queryCtx()->queryConfig().enableFlinkCompatible();
 
-  context.applyToSelectedNoThrow(rows, [&](auto row) {
-    writer.setOffset(row);
-    if (inputVector->isNullAt(row)) {
-      if (flinkCompatible &&
-          (!logFailuresOnlyVector || !logFailuresOnlyVector->valueAt(row))) {
-        BOLT_FAIL("input is null.");
-      } else {
+  if (logFailuresOnly) {
+    castFromJsonWithLogFailuresOnly<kind>(
+        *inputVector,
+        *logFailuresOnly->as<SimpleVector<bool>>(),
+        context,
+        rows,
+        writer,
+        isFromJson,
+        flinkCompatible);
+  } else {
+    const bool allowEmptyInput = isFromJson || flinkCompatible;
+    context.applyToSelectedNoThrow(rows, [&](vector_size_t row) {
+      writer.setOffset(row);
+      if (inputVector->isNullAt(row)) {
+        if (flinkCompatible) {
+          BOLT_FAIL("input is null.");
+        }
+        writer.commitNull();
+        return;
+      }
+      const auto& input = inputVector->valueAt(row);
+      if (allowEmptyInput &&
+          (input.empty() || folly::trimWhitespace(input).empty())) {
+        writer.commitNull();
+        return;
+      }
+      const auto paddedInput = preparePaddedJsonInput(input, paddedInput_);
+      if (auto error =
+              castFromJsonOneRow<kind>(paddedInput, writer, isFromJson)) {
+        if (!isFromJson) {
+          context.setBoltExceptionError(row, errors_[error]);
+        }
         writer.commitNull();
       }
+    });
+  }
+  writer.finish();
+}
+
+template <TypeKind kind>
+FOLLY_NOINLINE void JsonCastOperator::castFromJsonWithLogFailuresOnly(
+    const SimpleVector<StringView>& inputVector,
+    const SimpleVector<bool>& logFailuresOnlyVector,
+    exec::EvalCtx& context,
+    const SelectivityVector& rows,
+    exec::VectorWriter<Any>& writer,
+    bool isFromJson,
+    bool flinkCompatible) const {
+  const auto logFailuresOnlyAt = [&](vector_size_t row) {
+    return !logFailuresOnlyVector.isNullAt(row) &&
+        logFailuresOnlyVector.valueAt(row);
+  };
+  const bool allowEmptyInput = isFromJson || flinkCompatible;
+  rows.applyToSelected([&](vector_size_t row) {
+    writer.setOffset(row);
+    if (inputVector.isNullAt(row)) {
+      if (flinkCompatible && !logFailuresOnlyAt(row)) {
+        BOLT_FAIL("input is null.");
+      }
+      writer.commitNull();
       return;
     }
-    const auto& input = inputVector->valueAt(row);
-    if ((isFromJson || flinkCompatible) &&
+    const auto& input = inputVector.valueAt(row);
+    if (allowEmptyInput &&
         (input.empty() || folly::trimWhitespace(input).empty())) {
       writer.commitNull();
       return;
     }
-    std::memset(paddedInput_.data(), 0, paddedInput_.size());
-    std::memcpy(paddedInput_.data(), input.data(), input.size());
-    simdjson::padded_string_view paddedInput(
-        paddedInput_.data(), input.size(), paddedInput_.size());
-    if (auto error =
-            castFromJsonOneRow<kind>(paddedInput, writer, isFromJson)) {
-      if (!isFromJson) {
-        if (logFailuresOnlyVector && logFailuresOnlyVector->valueAt(row)) {
-          LOG(WARNING) << "Failed to parse "
-                       << std::string_view(input.data(), input.size());
-        } else {
-          context.setBoltExceptionError(row, errors_[error]);
-        }
+    const auto paddedInput = preparePaddedJsonInput(input, paddedInput_);
+    simdjson::error_code error;
+    try {
+      error = castFromJsonOneRow<kind>(paddedInput, writer, isFromJson);
+    } catch (const simdjson::simdjson_error& e) {
+      if (e.error() == simdjson::MEMALLOC) {
+        throw;
       }
+      if (!logFailuresOnlyAt(row)) {
+        writer.commitNull();
+        throw;
+      }
+      error = e.error();
+    }
+    if (error) {
       writer.commitNull();
+      if (logFailuresOnlyAt(row)) {
+        LOG(WARNING) << "Failed to parse "
+                     << std::string_view(input.data(), input.size());
+      } else if (!isFromJson) {
+        context.setBoltExceptionError(row, errors_[error]);
+      }
     }
   });
-  writer.finish();
 }
 
 void registerJsonType() {
