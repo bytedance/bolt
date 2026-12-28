@@ -171,6 +171,8 @@ class PARQUET_EXPORT ColumnChunkMetaData {
   bool Equals(const ColumnChunkMetaData& other) const;
 
   // column chunk
+  // Deprecated byte offset of ColumnMetaData in file_path(). Writers set this
+  // to zero when column metadata is only stored in the footer.
   int64_t file_offset() const;
 
   // parameter is only used when a dataset is spread across multiple files
@@ -513,7 +515,7 @@ class PARQUET_EXPORT ColumnChunkMetaDataBuilder {
   // The metadata contents, suitable for passing to ColumnChunkMetaData::Make
   const void* contents() const;
 
-  // For writing metadata at end of column chunk
+  // For explicitly serializing metadata at the end of a column chunk.
   void WriteTo(::arrow::io::OutputStream* sink);
 
  private:

@@ -40,6 +40,7 @@
 
 #include "bolt/dwio/parquet/arrow/ColumnWriter.h"
 #include "bolt/dwio/parquet/arrow/FileWriter.h"
+#include "bolt/dwio/parquet/arrow/PageIndex.h"
 #include "bolt/dwio/parquet/arrow/Platform.h"
 #include "bolt/dwio/parquet/arrow/Types.h"
 #include "bolt/dwio/parquet/arrow/Writer.h"
@@ -612,6 +613,172 @@ TEST(TestPageBufferArenaIntegration, BufferedAndNonBufferedRowGroupRoundTrip) {
     }
   }
 }
+
+enum class ColumnChunkEncryption {
+  kNone,
+  kEncryptedFooter,
+  kPlaintextFooter,
+  kEncryptedFooterWithColumnKeys,
+  kPlaintextFooterWithColumnKeys,
+};
+
+class TestColumnChunkLayout
+    : public ::testing::TestWithParam<ColumnChunkEncryption> {};
+
+TEST_P(TestColumnChunkLayout, ConsecutivePagesWithoutMetadataGaps) {
+  constexpr int kNumRows = 2048;
+  constexpr int kNumColumns = 3;
+  const auto encryption = GetParam();
+  const bool encrypted = encryption != ColumnChunkEncryption::kNone;
+  const bool plaintextFooter =
+      encryption == ColumnChunkEncryption::kPlaintextFooter ||
+      encryption == ColumnChunkEncryption::kPlaintextFooterWithColumnKeys;
+  const bool columnKeys =
+      encryption == ColumnChunkEncryption::kEncryptedFooterWithColumnKeys ||
+      encryption == ColumnChunkEncryption::kPlaintextFooterWithColumnKeys;
+  const std::string footerKey(16, 'f');
+  const std::string columnKey(16, 'c');
+  std::vector<int32_t> values(kNumRows);
+  for (int i = 0; i < kNumRows; ++i) {
+    values[i] = i % 32;
+  }
+
+  for (bool dictionary : {false, true}) {
+    for (bool pageIndex : {false, true}) {
+      SCOPED_TRACE(
+          ::testing::Message()
+          << "dictionary=" << dictionary << ", pageIndex=" << pageIndex);
+      WriterProperties::Builder builder;
+      builder.data_pagesize(512)->enable_page_checksum();
+      if (dictionary) {
+        builder.enable_dictionary();
+      } else {
+        builder.disable_dictionary();
+      }
+      if (pageIndex) {
+        builder.enable_write_page_index();
+      } else {
+        builder.disable_write_page_index();
+      }
+      if (encrypted) {
+        FileEncryptionProperties::Builder encryptionBuilder(footerKey);
+        if (plaintextFooter) {
+          encryptionBuilder.set_plaintext_footer();
+        }
+        if (columnKeys) {
+          // Mix a footer-key column, a column-key column and an unencrypted
+          // column in the same file.
+          encryptionBuilder.encrypted_columns(
+              {{"col0", ColumnEncryptionProperties::Builder("col0").build()},
+               {"col1",
+                ColumnEncryptionProperties::Builder("col1")
+                    .key(columnKey)
+                    ->build()}});
+        }
+        builder.encryption(encryptionBuilder.build());
+      }
+      schema::NodeVector fields;
+      for (int col = 0; col < kNumColumns; ++col) {
+        fields.push_back(PrimitiveNode::Make(
+            "col" + std::to_string(col), Repetition::REQUIRED, Type::INT32));
+      }
+      auto schema = std::static_pointer_cast<GroupNode>(
+          GroupNode::Make("schema", Repetition::REQUIRED, fields));
+      auto sink = CreateOutputStream();
+      auto writer = ParquetFileWriter::Open(sink, schema, builder.build());
+      // Exercise both page writers in the same file, including the boundary
+      // between row groups.
+      for (bool buffered : {false, true}) {
+        auto rg = buffered ? writer->AppendBufferedRowGroup()
+                           : writer->AppendRowGroup();
+        for (int col = 0; col < kNumColumns; ++col) {
+          auto column = buffered ? rg->column(col) : rg->NextColumn();
+          static_cast<Int32Writer*>(column)->WriteBatch(
+              kNumRows, nullptr, nullptr, values.data());
+        }
+        rg->Close();
+      }
+      if (encrypted && pageIndex) {
+        // The current writer rejects this combination in WritePageIndex().
+        EXPECT_THROW(writer->Close(), ParquetException);
+        continue;
+      }
+      writer->Close();
+      PARQUET_ASSIGN_OR_THROW(auto buffer, sink->Finish());
+      ReaderProperties readerProperties;
+      readerProperties.set_page_checksum_verification(true);
+      if (encrypted) {
+        FileDecryptionProperties::Builder decryptionBuilder;
+        decryptionBuilder.footer_key(footerKey);
+        if (columnKeys) {
+          decryptionBuilder.column_keys(
+              {{"col1",
+                ColumnDecryptionProperties::Builder("col1")
+                    .key(columnKey)
+                    ->build()}});
+        }
+        readerProperties.file_decryption_properties(decryptionBuilder.build());
+      }
+      auto reader = ParquetFileReader::Open(
+          std::make_shared<::arrow::io::BufferReader>(buffer),
+          readerProperties);
+      ASSERT_EQ(2, reader->metadata()->num_row_groups());
+      int64_t previousEnd = 4; // Leading PAR1 magic.
+      for (int rowGroup = 0; rowGroup < 2; ++rowGroup) {
+        auto rg = reader->RowGroup(rowGroup);
+        for (int col = 0; col < kNumColumns; ++col) {
+          auto chunk = rg->metadata()->ColumnChunk(col);
+          ASSERT_EQ(0, chunk->file_offset());
+          ASSERT_EQ(dictionary, chunk->has_dictionary_page());
+          const auto start = chunk->has_dictionary_page()
+              ? chunk->dictionary_page_offset()
+              : chunk->data_page_offset();
+          ASSERT_EQ(previousEnd, start);
+          previousEnd = start + chunk->total_compressed_size();
+          if (pageIndex) {
+            auto indexes = reader->GetPageIndexReader()->RowGroup(rowGroup);
+            ASSERT_NE(nullptr, indexes->GetColumnIndex(col));
+            auto offsetIndex = indexes->GetOffsetIndex(col);
+            ASSERT_NE(nullptr, offsetIndex);
+            ASSERT_FALSE(offsetIndex->page_locations().empty());
+            int64_t pageEnd = chunk->data_page_offset();
+            for (const auto& page : offsetIndex->page_locations()) {
+              ASSERT_EQ(pageEnd, page.offset);
+              pageEnd = page.offset + page.compressed_page_size;
+            }
+            ASSERT_EQ(previousEnd, pageEnd);
+          }
+          auto column = std::static_pointer_cast<Int32Reader>(rg->Column(col));
+          std::vector<int32_t> actual(kNumRows, -1);
+          int64_t total = 0;
+          while (column->HasNext()) {
+            int64_t count = 0;
+            column->ReadBatch(
+                kNumRows - total,
+                nullptr,
+                nullptr,
+                actual.data() + total,
+                &count);
+            ASSERT_GT(count, 0);
+            total += count;
+          }
+          ASSERT_EQ(kNumRows, total);
+          ASSERT_EQ(values, actual);
+        }
+      }
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Encryption,
+    TestColumnChunkLayout,
+    ::testing::Values(
+        ColumnChunkEncryption::kNone,
+        ColumnChunkEncryption::kEncryptedFooter,
+        ColumnChunkEncryption::kPlaintextFooter,
+        ColumnChunkEncryption::kEncryptedFooterWithColumnKeys,
+        ColumnChunkEncryption::kPlaintextFooterWithColumnKeys));
 
 TEST(TestPageBufferArenaIntegration, BufferedRowGroupLazilyAllocatesArena) {
   constexpr int64_t kArenaSize = 1 << 20;
