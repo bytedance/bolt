@@ -953,7 +953,8 @@ void PageReader::prepareDataPageV2(
 
   auto levelsSize = repeatLength + defineLength;
   pageData_ += levelsSize;
-  if (pageHeader.data_page_header_v2.__isset.is_compressed ||
+  if (alwaysCompressed_ ||
+      !pageHeader.data_page_header_v2.__isset.is_compressed ||
       pageHeader.data_page_header_v2.is_compressed) {
     pageData_ = decompressData(
         pageData_,
