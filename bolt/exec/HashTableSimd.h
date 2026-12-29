@@ -20,6 +20,8 @@
 #include <memory>
 #include <vector>
 
+#include <folly/Range.h>
+
 #include "bolt/common/base/Portability.h"
 #include "bolt/exec/ContainerRowSerde.h"
 #include "bolt/exec/RowContainer.h"
@@ -75,8 +77,50 @@ bool tryRehash(
     uint8_t nullMask,
     uint64_t* __restrict hashes);
 
+// Fallback comparator for probe keys that cannot use the SIMD fast path.
+// `equals` must use null-as-value semantics (two null keys compare equal;
+// exactly one null key compares unequal), matching
+// CompareFlags::NullHandlingMode::kNullAsValue.
+struct ProbeFallbackCompare {
+  const void* context{nullptr};
+  bool (*equals)(
+      const void* context,
+      const char* group,
+      const KeyColumn& column,
+      vector_size_t probeRow){nullptr};
+};
+
+// Fallback comparator for build keys that cannot use the SIMD fast path.
+// `equals` must use null-as-value semantics (two null keys compare equal;
+// exactly one null key compares unequal), matching
+// CompareFlags::NullHandlingMode::kNullAsValue.
+struct BuildFallbackCompare {
+  const void* context{nullptr};
+  bool (*equals)(
+      const void* context,
+      const char* existingGroup,
+      const char* newGroup,
+      int32_t columnIndex){nullptr};
+};
+
 // matchMask and bothNullMask are caller-owned buffers of at least
 // numCandidates elements. bothNullMask may be null when no key is nullable.
+// The RowContainer* overload forwards to the callback overload.
+template <bool ignoreNullKeys>
+int32_t compareProbeColumns(
+    const std::vector<KeyColumn>& columns,
+    vector_size_t* candidateRows,
+    char** candidateGroups,
+    uint64_t* candidateSlots,
+    int32_t numCandidates,
+    vector_size_t* mismatchRows,
+    uint64_t* mismatchSlots,
+    int32_t& totalMismatches,
+    ProbeFallbackCompare fallback,
+    uint64_t tableMask,
+    uint8_t* matchMask,
+    uint8_t* bothNullMask);
+
 template <bool ignoreNullKeys>
 int32_t compareProbeColumns(
     const std::vector<KeyColumn>& columns,
@@ -94,7 +138,23 @@ int32_t compareProbeColumns(
 
 // matchMask, bothNullMask, and newGroupPointers are caller-owned buffers of at
 // least numCandidates elements. bothNullMask may be null when no key is
-// nullable.
+// nullable. The RowContainer* overload forwards to the callback overload.
+template <bool ignoreNullKeys>
+int32_t compareBuildColumns(
+    const std::vector<KeyColumn>& columns,
+    char** newGroups,
+    vector_size_t* candidateRows,
+    char** candidateGroups,
+    uint64_t* candidateSlots,
+    int32_t numCandidates,
+    vector_size_t* mismatchRows,
+    uint64_t* mismatchSlots,
+    int32_t& totalMismatches,
+    BuildFallbackCompare fallback,
+    uint8_t* matchMask,
+    uint8_t* bothNullMask,
+    char** newGroupPointers);
+
 template <bool ignoreNullKeys>
 int32_t compareBuildColumns(
     const std::vector<KeyColumn>& columns,
@@ -117,6 +177,18 @@ void storeKeysToRow(
     RowContainer* rows,
     char* group,
     vector_size_t row);
+
+// `rowColumns` must contain at least `lookup.hashers.size()` entries with key
+// columns first (matching `RowContainer::columns()`). The `RowContainer*`
+// overload forwards `rows->columns()` without copying.
+template <bool ignoreNullKeys>
+void buildKeyColumns(
+    const HashLookup& lookup,
+    std::vector<KeyColumn>& columns,
+    folly::Range<const RowColumn*> rowColumns,
+    bool stringsAreContiguous,
+    bool hasStoredNullKeys,
+    const std::vector<bool>& columnHasNulls);
 
 template <bool ignoreNullKeys>
 void buildKeyColumns(

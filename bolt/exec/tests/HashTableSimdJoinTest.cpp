@@ -23,6 +23,7 @@
 #include "bolt/common/base/tests/GTestUtils.h"
 #include "bolt/common/process/ProcessBase.h"
 #include "bolt/exec/HashTable.h"
+#include "bolt/exec/HashTableSimd.h"
 #include "bolt/exec/PlanNodeStats.h"
 #include "bolt/exec/tests/utils/AssertQueryBuilder.h"
 #include "bolt/exec/tests/utils/HashTableSimdTestUtil.h"
@@ -652,6 +653,485 @@ TEST_F(HashTableSimdJoinTest, encodedProbeAndBuildKeys) {
                       core::JoinType::kInner)
                   .planNode();
   assertQueryResultsEqualWithSimdHashTable(plan, pool_.get(), "HashJoin");
+}
+
+TEST_F(HashTableSimdJoinTest, varbinaryKeysAndEncodings) {
+  if (!process::hasAvx2()) {
+    GTEST_SKIP() << "SIMD requires AVX2";
+  }
+  auto assertJoinMatchesScalarInHashMode = [&](const core::PlanNodePtr& plan) {
+    auto run = [&](bool enableSimd, bool useMonoAlloc) {
+      std::shared_ptr<Task> task;
+      auto result = AssertQueryBuilder(plan)
+                        .config(
+                            core::QueryConfig::kSimdHashTableEnabled,
+                            enableSimd ? "true" : "false")
+                        .config(
+                            core::QueryConfig::kUseMonoAlloc,
+                            useMonoAlloc ? "true" : "false")
+                        .maxDrivers(1)
+                        .copyResults(pool_.get(), task);
+      return std::pair{std::move(result), std::move(task)};
+    };
+    for (bool useMonoAlloc : {false, true}) {
+      SCOPED_TRACE(useMonoAlloc);
+      auto [scalarResult, scalarTask] = run(false, useMonoAlloc);
+      auto [simdResult, simdTask] = run(true, useMonoAlloc);
+      const auto stats =
+          toPlanStats(simdTask->taskStats()).at(plan->id()).customStats;
+      ASSERT_EQ(stats.at("hashtable.hashModeHash").sum, 1);
+      ASSERT_TRUE(test::assertEqualResults(
+          std::vector<RowVectorPtr>{simdResult},
+          std::vector<RowVectorPtr>{scalarResult}));
+    }
+  };
+  auto makeVarbinaryVector = [&](const std::vector<std::string>& palette,
+                                 int32_t numRows,
+                                 int32_t salt,
+                                 bool includeNulls) {
+    auto vec = BaseVector::create<FlatVector<StringView>>(
+        VARBINARY(), numRows, pool_.get());
+    for (int32_t row = 0; row < numRows; ++row) {
+      if (includeNulls && (row + salt) % 19 == 0) {
+        vec->setNull(row, true);
+      } else {
+        // Stride 5 is coprime with buildPalette (14) and probePalette (16).
+        const auto& val = palette[(row * 5 + salt) % palette.size()];
+        vec->set(row, StringView(val.data(), val.size()));
+      }
+    }
+    return vec;
+  };
+
+  auto buildPalette = hashTableSimdVarcharValues();
+  buildPalette.push_back(std::string("ab\0cd\0ef", 8));
+  auto probePalette = buildPalette;
+  probePalette.push_back(std::string(16 * 1024, '\x5A'));
+  probePalette.push_back(std::string("miss\0bin", 8));
+
+  // Flat VARBINARY keys with nulls, inline (incl. embedded NUL), non-inline
+  // (>12B), shared prefixes, and multi-chunk 16 KiB payloads.
+  std::vector<RowVectorPtr> buildFlat;
+  std::vector<RowVectorPtr> probeFlat;
+  for (int32_t b = 0; b < 3; ++b) {
+    buildFlat.push_back(makeRowVector(
+        {"u_k", "u_ts", "u_v"},
+        {makeVarbinaryVector(buildPalette, 400, b, true),
+         makeFlatVector<Timestamp>(
+             400,
+             [b](auto r) {
+               return Timestamp(1'700'000'000 + ((r + b) % 3), 0);
+             }),
+         makeFlatVector<int64_t>(400, [b](auto r) { return r * 11 + b; })}));
+    probeFlat.push_back(makeRowVector(
+        {"t_k", "t_ts", "t_v"},
+        {makeVarbinaryVector(probePalette, 450, b + 5, true),
+         makeFlatVector<Timestamp>(
+             450,
+             [b](auto r) {
+               return Timestamp(1'700'000'000 + ((r + b) % 3), 0);
+             }),
+         makeFlatVector<int64_t>(450, [b](auto r) { return r * 13 + b; })}));
+  }
+  for (auto joinType : {core::JoinType::kInner, core::JoinType::kLeft}) {
+    SCOPED_TRACE(core::joinTypeName(joinType));
+    {
+      auto idGen = std::make_shared<core::PlanNodeIdGenerator>();
+      auto plan = PlanBuilder(idGen)
+                      .values(probeFlat)
+                      .hashJoin(
+                          {"t_k"},
+                          {"u_k"},
+                          PlanBuilder(idGen).values(buildFlat).planNode(),
+                          "",
+                          {"t_k", "t_v", "u_v"},
+                          joinType)
+                      .planNode();
+      assertQueryResultsEqualWithSimdHashTable(plan, pool_.get(), "HashJoin");
+    }
+    {
+      // Extra TIMESTAMP key disables value-ID hashing so kHash exercises
+      // compareBuildColumns / compareProbeColumns for VARBINARY.
+      auto idGen = std::make_shared<core::PlanNodeIdGenerator>();
+      auto plan = PlanBuilder(idGen)
+                      .values(probeFlat)
+                      .hashJoin(
+                          {"t_k", "t_ts"},
+                          {"u_k", "u_ts"},
+                          PlanBuilder(idGen).values(buildFlat).planNode(),
+                          "",
+                          {"t_k", "t_v", "u_v"},
+                          joinType)
+                      .planNode();
+      assertJoinMatchesScalarInHashMode(plan);
+    }
+  }
+
+  // Dictionary- and constant-encoded VARBINARY keys with nulls.
+  auto makeEncodedBatch = [&](const std::string& kName,
+                              const std::string& cName,
+                              const std::string& tsName,
+                              const std::string& vName,
+                              const std::vector<std::string>& palette,
+                              int32_t rows,
+                              int32_t salt) {
+    auto base = makeVarbinaryVector(
+        palette, static_cast<int32_t>(palette.size()) * 2, salt, true);
+    auto indices = makeIndices(rows, [salt, &palette](auto r) {
+      return (r * 29 + salt * 7) % (static_cast<int32_t>(palette.size()) * 2);
+    });
+    auto dictKey = BaseVector::wrapInDictionary(nullptr, indices, rows, base);
+    auto constBase =
+        makeVarbinaryVector({std::string("c\0k", 3), "other"}, 2, 0, false);
+    auto constKey = BaseVector::wrapInConstant(rows, 0, constBase);
+    auto tsKey = makeFlatVector<Timestamp>(rows, [salt](auto r) {
+      return Timestamp(1'700'000'000 + ((r + salt) % 3), 0);
+    });
+    return makeRowVector(
+        {kName, cName, tsName, vName},
+        {dictKey,
+         constKey,
+         tsKey,
+         makeFlatVector<int64_t>(rows, [salt](auto r) { return r + salt; })});
+  };
+  std::vector<RowVectorPtr> buildEnc{
+      makeEncodedBatch("u_k", "u_c", "u_ts", "u_v", buildPalette, 360, 0),
+      makeEncodedBatch("u_k", "u_c", "u_ts", "u_v", buildPalette, 360, 1)};
+  std::vector<RowVectorPtr> probeEnc{
+      makeEncodedBatch("t_k", "t_c", "t_ts", "t_v", probePalette, 400, 3),
+      makeEncodedBatch("t_k", "t_c", "t_ts", "t_v", probePalette, 400, 4)};
+  {
+    auto idGen = std::make_shared<core::PlanNodeIdGenerator>();
+    auto encPlan = PlanBuilder(idGen)
+                       .values(probeEnc)
+                       .hashJoin(
+                           {"t_k", "t_c"},
+                           {"u_k", "u_c"},
+                           PlanBuilder(idGen).values(buildEnc).planNode(),
+                           "",
+                           {"t_k", "t_c", "t_v", "u_v"},
+                           core::JoinType::kInner)
+                       .planNode();
+    assertQueryResultsEqualWithSimdHashTable(encPlan, pool_.get(), "HashJoin");
+  }
+  {
+    auto idGen = std::make_shared<core::PlanNodeIdGenerator>();
+    auto encHashPlan = PlanBuilder(idGen)
+                           .values(probeEnc)
+                           .hashJoin(
+                               {"t_k", "t_c", "t_ts"},
+                               {"u_k", "u_c", "u_ts"},
+                               PlanBuilder(idGen).values(buildEnc).planNode(),
+                               "",
+                               {"t_k", "t_c", "t_v", "u_v"},
+                               core::JoinType::kInner)
+                           .planNode();
+    assertJoinMatchesScalarInHashMode(encHashPlan);
+  }
+}
+
+TEST_F(HashTableSimdJoinTest, manyKeysOverEight) {
+  if (!process::hasAvx2()) {
+    GTEST_SKIP() << "SIMD requires AVX2";
+  }
+  auto makeBatch = [&](const std::string& p, int32_t rows, int32_t salt) {
+    auto vb = BaseVector::create<FlatVector<StringView>>(
+        VARBINARY(), rows, pool_.get());
+    for (int32_t r = 0; r < rows; ++r) {
+      if ((r + salt) % 23 == 0) {
+        vb->setNull(r, true);
+      } else {
+        auto s =
+            fmt::format("bin_{}_{}", (r + salt) % 17, std::string(14, 'x'));
+        vb->set(r, StringView(s.data(), s.size()));
+      }
+    }
+    return makeRowVector(
+        {p + "k0",
+         p + "k1",
+         p + "k2",
+         p + "k3",
+         p + "k4",
+         p + "k5",
+         p + "k6",
+         p + "k7",
+         p + "k8",
+         p + "k9",
+         p + "v"},
+        {// Use TIMESTAMP for k0 so the 10-key join runs in HashMode::kHash
+         // rather than kNormalizedKey.
+         makeFlatVector<Timestamp>(
+             rows,
+             [salt](auto r) {
+               return Timestamp(1'700'000'000 + ((r + salt) % 17), 0);
+             },
+             [salt](auto r) { return (r + salt) % 29 == 0; }),
+         makeFlatVector<int64_t>(
+             rows, [salt](auto r) { return (r + salt) % 5; }),
+         makeFlatVector<int64_t>(
+             rows, [salt](auto r) { return (r + salt) % 3; }),
+         makeFlatVector<int64_t>(
+             rows, [salt](auto r) { return (r + salt) % 7; }),
+         makeFlatVector<int64_t>(
+             rows, [salt](auto r) { return (r + salt) % 2; }),
+         makeFlatVector<int64_t>(
+             rows, [salt](auto r) { return (r + salt) % 11; }),
+         makeFlatVector<int32_t>(
+             rows, [salt](auto r) { return (r + salt) % 13; }),
+         makeFlatVector<int32_t>(
+             rows, [salt](auto r) { return (r + salt) % 19; }),
+         makeFlatVector<std::string>(
+             rows,
+             [salt](auto r) { return fmt::format("s_{}", (r + salt) % 17); }),
+         vb,
+         makeFlatVector<int64_t>(
+             rows, [salt](auto r) { return r * 3 + salt; })});
+  };
+  auto idGen = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan =
+      PlanBuilder(idGen)
+          .values({makeBatch("t_", 600, 0), makeBatch("t_", 600, 2)})
+          .hashJoin(
+              {"t_k0",
+               "t_k1",
+               "t_k2",
+               "t_k3",
+               "t_k4",
+               "t_k5",
+               "t_k6",
+               "t_k7",
+               "t_k8",
+               "t_k9"},
+              {"u_k0",
+               "u_k1",
+               "u_k2",
+               "u_k3",
+               "u_k4",
+               "u_k5",
+               "u_k6",
+               "u_k7",
+               "u_k8",
+               "u_k9"},
+              PlanBuilder(idGen)
+                  .values({makeBatch("u_", 500, 0), makeBatch("u_", 500, 1)})
+                  .planNode(),
+              "",
+              {"t_k0", "t_k9", "t_v", "u_v"},
+              core::JoinType::kInner)
+          .planNode();
+  for (bool useMonoAlloc : {false, true}) {
+    SCOPED_TRACE(useMonoAlloc);
+    auto run = [&](bool enableSimd) {
+      std::shared_ptr<Task> task;
+      auto result = AssertQueryBuilder(plan)
+                        .config(
+                            core::QueryConfig::kSimdHashTableEnabled,
+                            enableSimd ? "true" : "false")
+                        .config(
+                            core::QueryConfig::kUseMonoAlloc,
+                            useMonoAlloc ? "true" : "false")
+                        .maxDrivers(1)
+                        .copyResults(pool_.get(), task);
+      return std::pair{std::move(result), std::move(task)};
+    };
+    auto [scalarResult, scalarTask] = run(false);
+    auto [simdResult, simdTask] = run(true);
+    const auto stats =
+        toPlanStats(simdTask->taskStats()).at(plan->id()).customStats;
+    ASSERT_EQ(stats.at("hashtable.hashModeHash").sum, 1);
+    ASSERT_TRUE(test::assertEqualResults(
+        std::vector<RowVectorPtr>{simdResult},
+        std::vector<RowVectorPtr>{scalarResult}));
+  }
+}
+
+TEST_F(HashTableSimdJoinTest, fallbackCallbackContract) {
+  RowContainer rows(
+      {TIMESTAMP()}, {BIGINT()}, /*useListRowIndex=*/false, pool_.get());
+  ASSERT_EQ(rows.columns().size(), 2);
+
+  auto storedData = makeRowVector(
+      {makeNullableFlatVector<Timestamp>(
+           {Timestamp(100, 1),
+            Timestamp(200, 2),
+            std::nullopt,
+            Timestamp(100, 1)}),
+       makeFlatVector<int64_t>({10, 20, 30, 40})});
+  std::vector<char*> storedPtrs;
+  for (vector_size_t r = 0; r < storedData->size(); ++r) {
+    char* row = rows.newRow();
+    DecodedVector keyDec(*storedData->childAt(0));
+    DecodedVector depDec(*storedData->childAt(1));
+    rows.store(keyDec, r, row, 0);
+    rows.store(depDec, r, row, 1);
+    storedPtrs.push_back(row);
+  }
+
+  std::vector<std::unique_ptr<VectorHasher>> hashers;
+  hashers.push_back(std::make_unique<VectorHasher>(TIMESTAMP(), 0));
+  auto probeKey = makeNullableFlatVector<Timestamp>(
+      {Timestamp(100, 1), Timestamp(999, 9), std::nullopt, std::nullopt});
+  SelectivityVector sel(probeKey->size());
+  hashers[0]->decode(*probeKey, sel);
+  HashLookup lookup(hashers);
+
+  // Pass full rows->columns() (size 2 > 1 hasher) to verify >= contract.
+  std::vector<hash_table_simd::KeyColumn> cols;
+  const auto& fullCols = rows.columns();
+  hash_table_simd::buildKeyColumns<false>(
+      lookup,
+      cols,
+      folly::Range<const RowColumn*>(fullCols.data(), fullCols.size()),
+      /*stringsAreContiguous=*/false,
+      /*hasStoredNullKeys=*/true,
+      {true});
+  ASSERT_EQ(cols.size(), 1);
+  EXPECT_EQ(cols[0].columnIndex, 0);
+  EXPECT_EQ(cols[0].typeKind, TypeKind::TIMESTAMP);
+
+  // ProbeFallbackCompare contract: exact args + null-as-value semantics.
+  struct ProbeRecorder {
+    RowContainer* rows;
+    std::vector<std::pair<int32_t, vector_size_t>> calls;
+  } probeRec{&rows, {}};
+  const hash_table_simd::ProbeFallbackCompare probeFallback{
+      .context = &probeRec,
+      .equals = [](const void* ctx,
+                   const char* group,
+                   const hash_table_simd::KeyColumn& col,
+                   vector_size_t probeRow) -> bool {
+        auto* rec =
+            const_cast<ProbeRecorder*>(static_cast<const ProbeRecorder*>(ctx));
+        rec->calls.emplace_back(col.columnIndex, probeRow);
+        return rec->rows->compare(
+                   group,
+                   col.rowColumn,
+                   *col.decoded,
+                   probeRow,
+                   CompareFlags::equality(
+                       CompareFlags::NullHandlingMode::kNullAsValue)) == 0;
+      },
+  };
+  std::vector<vector_size_t> candRows{0, 1, 2, 3};
+  std::vector<char*> candGroups{
+      storedPtrs[0], storedPtrs[1], storedPtrs[2], storedPtrs[3]};
+  std::vector<uint64_t> candSlots{0, 8, 16, 24};
+  std::vector<vector_size_t> mismatchRows(4);
+  std::vector<uint64_t> mismatchSlots(4);
+  std::vector<uint8_t> matchMask(4);
+  std::vector<uint8_t> bothNullMask(4);
+  int32_t totalMismatches = 0;
+
+  const int32_t probeMatches = hash_table_simd::compareProbeColumns<false>(
+      cols,
+      candRows.data(),
+      candGroups.data(),
+      candSlots.data(),
+      4,
+      mismatchRows.data(),
+      mismatchSlots.data(),
+      totalMismatches,
+      probeFallback,
+      /*tableMask=*/63,
+      matchMask.data(),
+      bothNullMask.data());
+  ASSERT_EQ(probeRec.calls.size(), 4);
+  for (int32_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(probeRec.calls[i].first, 0);
+    EXPECT_EQ(probeRec.calls[i].second, i);
+  }
+  EXPECT_EQ(probeMatches, 2); // row 0 (eq non-null) and row 2 (both null)
+  EXPECT_EQ(totalMismatches, 2); // row 1 (neq) and row 3 (one null)
+  EXPECT_EQ(candRows[0], 0);
+  EXPECT_EQ(candRows[1], 2);
+  EXPECT_EQ(mismatchRows[0], 1);
+  EXPECT_EQ(mismatchRows[1], 3);
+
+  // BuildFallbackCompare contract: exact args + null-as-value semantics.
+  struct BuildRecorder {
+    RowContainer* rows;
+    std::vector<std::tuple<const char*, const char*, int32_t>> calls;
+  } buildRec{&rows, {}};
+  const hash_table_simd::BuildFallbackCompare buildFallback{
+      .context = &buildRec,
+      .equals = [](const void* ctx,
+                   const char* existingGroup,
+                   const char* newGroup,
+                   int32_t columnIndex) -> bool {
+        auto* rec =
+            const_cast<BuildRecorder*>(static_cast<const BuildRecorder*>(ctx));
+        rec->calls.emplace_back(existingGroup, newGroup, columnIndex);
+        return rec->rows->compare(
+                   existingGroup,
+                   newGroup,
+                   columnIndex,
+                   CompareFlags::equality(
+                       CompareFlags::NullHandlingMode::kNullAsValue)) == 0;
+      },
+  };
+  std::vector<char*> newGroups{
+      storedPtrs[3], storedPtrs[1], storedPtrs[2], storedPtrs[0]};
+  candRows = {0, 1, 2, 3};
+  candGroups = {storedPtrs[0], storedPtrs[0], storedPtrs[2], storedPtrs[2]};
+  candSlots = {0, 1, 2, 3};
+  std::vector<char*> newGroupPtrs(4);
+
+  const int32_t buildMatches = hash_table_simd::compareBuildColumns<false>(
+      cols,
+      newGroups.data(),
+      candRows.data(),
+      candGroups.data(),
+      candSlots.data(),
+      4,
+      mismatchRows.data(),
+      mismatchSlots.data(),
+      totalMismatches,
+      buildFallback,
+      matchMask.data(),
+      bothNullMask.data(),
+      newGroupPtrs.data());
+  ASSERT_EQ(buildRec.calls.size(), 4);
+  EXPECT_EQ(std::get<0>(buildRec.calls[0]), storedPtrs[0]);
+  EXPECT_EQ(std::get<1>(buildRec.calls[0]), storedPtrs[3]);
+  EXPECT_EQ(std::get<2>(buildRec.calls[0]), 0);
+  EXPECT_EQ(buildMatches, 2); // (0 vs 3: eq non-null) and (2 vs 2: both null)
+  EXPECT_EQ(totalMismatches, 2); // (0 vs 1: neq) and (2 vs 0: one null)
+
+  // Missing fallback callback throws cleanly.
+  candRows = {0};
+  candGroups = {storedPtrs[0]};
+  candSlots = {0};
+  BOLT_ASSERT_THROW(
+      hash_table_simd::compareProbeColumns<false>(
+          cols,
+          candRows.data(),
+          candGroups.data(),
+          candSlots.data(),
+          1,
+          mismatchRows.data(),
+          mismatchSlots.data(),
+          totalMismatches,
+          hash_table_simd::ProbeFallbackCompare{nullptr, nullptr},
+          63,
+          matchMask.data(),
+          bothNullMask.data()),
+      "");
+  BOLT_ASSERT_THROW(
+      hash_table_simd::compareBuildColumns<false>(
+          cols,
+          newGroups.data(),
+          candRows.data(),
+          candGroups.data(),
+          candSlots.data(),
+          1,
+          mismatchRows.data(),
+          mismatchSlots.data(),
+          totalMismatches,
+          hash_table_simd::BuildFallbackCompare{nullptr, nullptr},
+          matchMask.data(),
+          bothNullMask.data(),
+          newGroupPtrs.data()),
+      "");
 }
 
 } // namespace bytedance::bolt::exec::test

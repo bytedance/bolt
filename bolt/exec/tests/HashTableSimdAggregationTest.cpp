@@ -709,4 +709,117 @@ TEST_F(HashTableSimdAggregationTest, forcedNormalizedKey) {
       std::vector<RowVectorPtr>{scalarResult}));
 }
 
+TEST_F(HashTableSimdAggregationTest, varbinaryKeysAndEncodings) {
+  if (!process::hasAvx2()) {
+    GTEST_SKIP() << "SIMD requires AVX2";
+  }
+  auto makeVarbinaryVector = [&](const std::vector<std::string>& palette,
+                                 int32_t numRows,
+                                 int32_t salt,
+                                 bool includeNulls) {
+    auto vec = BaseVector::create<FlatVector<StringView>>(
+        VARBINARY(), numRows, pool());
+    for (int32_t row = 0; row < numRows; ++row) {
+      if (includeNulls && (row + salt) % 17 == 0) {
+        vec->setNull(row, true);
+      } else {
+        // Stride 5 is coprime with palette size (14) so every entry is hit.
+        const auto& val = palette[(row * 5 + salt) % palette.size()];
+        vec->set(row, StringView(val.data(), val.size()));
+      }
+    }
+    return vec;
+  };
+
+  auto palette = hashTableSimdVarcharValues();
+  palette.push_back(std::string("ab\0cd\0ef", 8));
+
+  std::vector<RowVectorPtr> flatBatches;
+  for (int32_t b = 0; b < 6; ++b) {
+    constexpr int32_t kRows = 600;
+    flatBatches.push_back(makeRowVector(
+        {"k", "v"},
+        {makeVarbinaryVector(palette, kRows, b, true),
+         makeFlatVector<int64_t>(
+             kRows, [b](auto row) { return (row * 17 + b) % 997; })}));
+  }
+  auto flatPlan =
+      PlanBuilder()
+          .values(flatBatches)
+          .singleAggregation({"k"}, {"count(1) AS c", "sum(v) AS s"})
+          .planNode();
+  assertAggregationMatchesScalar(flatPlan, pool());
+
+  std::vector<RowVectorPtr> encBatches;
+  for (int32_t b = 0; b < 4; ++b) {
+    constexpr int32_t kRows = 500;
+    auto base = makeVarbinaryVector(
+        palette, static_cast<int32_t>(palette.size()) * 2, b, true);
+    auto indices = makeIndices(kRows, [b, &palette](auto r) {
+      return (r * 31 + b * 5) % (static_cast<int32_t>(palette.size()) * 2);
+    });
+    auto dictKey = BaseVector::wrapInDictionary(nullptr, indices, kRows, base);
+    auto constBase =
+        makeVarbinaryVector({std::string("c\0k", 3), "other"}, 2, 0, false);
+    auto constKey = BaseVector::wrapInConstant(kRows, 0, constBase);
+    encBatches.push_back(makeRowVector(
+        {"dict_k", "const_k", "v"},
+        {dictKey, constKey, makeFlatVector<int64_t>(kRows, [b](auto row) {
+           return (row * 13 + b) % 991;
+         })}));
+  }
+  auto encPlan =
+      PlanBuilder()
+          .values(encBatches)
+          .singleAggregation(
+              {"dict_k", "const_k"}, {"count(1) AS c", "sum(v) AS s"})
+          .planNode();
+  assertAggregationMatchesScalar(encPlan, pool());
+}
+
+TEST_F(HashTableSimdAggregationTest, manyKeysOverEight) {
+  if (!process::hasAvx2()) {
+    GTEST_SKIP() << "SIMD requires AVX2";
+  }
+  std::vector<RowVectorPtr> batches;
+  for (int32_t b = 0; b < 4; ++b) {
+    constexpr int32_t kRows = 500;
+    auto vb =
+        BaseVector::create<FlatVector<StringView>>(VARBINARY(), kRows, pool());
+    for (int32_t r = 0; r < kRows; ++r) {
+      if ((r + b) % 23 == 0) {
+        vb->setNull(r, true);
+      } else {
+        auto s = fmt::format("bin_{}_{}", (r + b) % 17, std::string(14, 'x'));
+        vb->set(r, StringView(s.data(), s.size()));
+      }
+    }
+    batches.push_back(makeRowVector(
+        {"k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9", "v"},
+        {makeFlatVector<int64_t>(
+             kRows,
+             [b](auto r) { return (r + b) % 17; },
+             [b](auto r) { return (r + b) % 29 == 0; }),
+         makeFlatVector<int64_t>(kRows, [b](auto r) { return (r + b) % 5; }),
+         makeFlatVector<int64_t>(kRows, [b](auto r) { return (r + b) % 3; }),
+         makeFlatVector<int64_t>(kRows, [b](auto r) { return (r + b) % 7; }),
+         makeFlatVector<int64_t>(kRows, [b](auto r) { return (r + b) % 2; }),
+         makeFlatVector<int64_t>(kRows, [b](auto r) { return (r + b) % 11; }),
+         makeFlatVector<int32_t>(kRows, [b](auto r) { return (r + b) % 13; }),
+         makeFlatVector<int32_t>(kRows, [b](auto r) { return (r + b) % 19; }),
+         makeFlatVector<std::string>(
+             kRows, [b](auto r) { return fmt::format("s_{}", (r + b) % 17); }),
+         vb,
+         makeFlatVector<int64_t>(kRows, [b](auto r) { return r * 3 + b; })}));
+  }
+  auto plan =
+      PlanBuilder()
+          .values(batches)
+          .singleAggregation(
+              {"k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9"},
+              {"count(1) AS c", "sum(v) AS s"})
+          .planNode();
+  assertAggregationMatchesScalar(plan, pool());
+}
+
 } // namespace bytedance::bolt::exec::test
