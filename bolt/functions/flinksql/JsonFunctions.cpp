@@ -216,7 +216,8 @@ class JsonStrToMapFunction : public bytedance::bolt::exec::VectorFunction {
         writer.setOffset(row);
         writer.commitNull();
         remainingRows->setValid(row, false);
-        if (logFailuresOnlyVector && logFailuresOnlyVector->valueAt(row)) {
+        if (logFailuresOnlyVector && !logFailuresOnlyVector->isNullAt(row) &&
+            logFailuresOnlyVector->valueAt(row)) {
           LOG(WARNING) << "Failed to parse "
                        << std::string_view(value.data(), value.size());
         } else {

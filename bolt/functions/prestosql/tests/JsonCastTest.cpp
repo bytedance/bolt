@@ -1262,6 +1262,21 @@ TEST_F(JsonCastTest, castInTry) {
       jsonExpected);
 }
 
+TEST_F(JsonCastTest, parseExceptionsPreserveCastBehavior) {
+  auto input = makeRowVector(
+      {makeFlatVector<JsonNativeType>({R"({"ok":"x","nested":[-]})"}, JSON())});
+  auto resultType = MAP(VARCHAR(), VARCHAR());
+  auto castExpr = buildCastExpr(JSON(), resultType, false);
+  auto tryCastExpr = buildCastExpr(JSON(), resultType, true);
+  auto tryExpr = std::make_shared<const core::CallTypedExpr>(
+      resultType, std::vector<core::TypedExprPtr>{castExpr}, "try");
+
+  BOLT_ASSERT_THROW(evaluate(castExpr, input), "NUMBER_ERROR");
+  auto expected = BaseVector::createNullConstant(resultType, 1, pool());
+  test::assertEqualVectors(expected, evaluate(tryCastExpr, input));
+  test::assertEqualVectors(expected, evaluate(tryExpr, input));
+}
+
 TEST_F(JsonCastTest, tryCastFromJson) {
   // Test try_cast to map when there are error in the conversions of map
   // elements.

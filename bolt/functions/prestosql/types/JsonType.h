@@ -100,6 +100,16 @@ class JsonCastOperator : public exec::CastOperator {
       const bool isFromJson,
       const VectorPtr& logFailuresOnly = nullptr) const;
 
+  template <TypeKind kind>
+  void castFromJsonWithLogFailuresOnly(
+      const SimpleVector<StringView>& inputVector,
+      const SimpleVector<bool>& logFailuresOnlyVector,
+      exec::EvalCtx& context,
+      const SelectivityVector& rows,
+      exec::VectorWriter<Any>& writer,
+      bool isFromJson,
+      bool flinkCompatible) const;
+
   mutable folly::once_flag initializeErrors_;
   mutable std::exception_ptr errors_[simdjson::NUM_ERROR_CODES];
   mutable std::string paddedInput_;

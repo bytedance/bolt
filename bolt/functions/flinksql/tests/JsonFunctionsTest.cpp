@@ -15,7 +15,9 @@
  */
 
 #include "bolt/common/base/tests/GTestUtils.h"
+#include "bolt/expression/RegisterSpecialForm.h"
 #include "bolt/functions/flinksql/tests/FlinkFunctionBaseTest.h"
+#include "bolt/functions/lib/IsNull.h"
 
 using bytedance::bolt::test::emptyArray;
 
@@ -24,6 +26,12 @@ namespace bytedance::bolt::functions::flinksql::test {
 namespace {
 class JsonFunctionsTest : public FlinkFunctionBaseTest {
  protected:
+  static void SetUpTestCase() {
+    FlinkFunctionBaseTest::SetUpTestCase();
+    exec::registerFunctionCallToSpecialForms();
+    registerIsNullFunction("is_null");
+  }
+
   void setFlinkCompatible(bool value) {
     auto config = queryCtx_->queryConfig().rawConfigsCopy();
     config[core::QueryConfig::kEnableFlinkCompatible] = std::to_string(value);
@@ -130,6 +138,56 @@ TEST_F(JsonFunctionsTest, jsonStrToMapNonObjectDoesNotReusePreviousValue) {
   ::bytedance::bolt::test::assertEqualVectors(expected, actual);
 }
 
+TEST_F(JsonFunctionsTest, jsonStrToMapParseExceptions) {
+  setFlinkCompatible(true);
+  auto json = makeFlatVector<StringView>(
+      {R"({"a":"1"})", R"({"ok":"x","nested":{"n":-}})", R"({"b":"2"})"});
+  auto flags = makeFlatVector<bool>({true, true, false});
+  auto input = makeRowVector({json, flags});
+  using T = std::optional<
+      std::vector<std::pair<StringView, std::optional<StringView>>>>;
+  auto expected = makeNullableMapVector(
+      std::vector<T>{{{{"a", "1"}}}, std::nullopt, {{{"b", "2"}}}});
+  ::bytedance::bolt::test::assertEqualVectors(
+      expected, evaluate("json_str_to_map(c0, c1)", input));
+
+  flags->set(1, false);
+  BOLT_ASSERT_THROW(evaluate("json_str_to_map(c0, c1)", input), "NUMBER_ERROR");
+
+  auto config = queryCtx_->queryConfig().rawConfigsCopy();
+  config[core::QueryConfig::kAdaptiveFilterReorderingEnabled] = "false";
+  queryCtx_->testingOverrideConfigUnsafe(std::move(config));
+  constexpr auto expression = "json_str_to_map(c0, c1) is null and c1";
+  BOLT_ASSERT_THROW(evaluate(expression, input), "NUMBER_ERROR");
+
+  // An unclosed string returns an error code that the false conjunct can mask.
+  json->set(1, R"({"a":"1})");
+  BOLT_ASSERT_THROW(
+      evaluate("json_str_to_map(c0, c1)", input),
+      "A string is opened, but never closed");
+  ::bytedance::bolt::test::assertEqualVectors(
+      makeFlatVector<bool>({false, false, false}), evaluate(expression, input));
+}
+
+TEST_F(JsonFunctionsTest, jsonStrToMapNullLogFailuresOnly) {
+  setFlinkCompatible(true);
+  const std::vector<std::pair<std::optional<StringView>, const char*>> cases{
+      {R"({"nested":{"n":-}})", "NUMBER_ERROR"},
+      {"[1e]", "NUMBER_ERROR"},
+      {std::nullopt, "input is null"}};
+  auto flags = makeFlatVector<bool>({true, false});
+  flags->setNull(0, true);
+  ASSERT_TRUE(flags->valueAt(0));
+  for (const auto& [json, expectedError] : cases) {
+    SCOPED_TRACE(json ? json->str() : "NULL");
+    auto input = makeRowVector(
+        {makeNullableFlatVector<StringView>({json, R"({"valid":"entry"})"}),
+         flags});
+    BOLT_ASSERT_THROW(
+        evaluate("json_str_to_map(c0, c1)", input), expectedError);
+  }
+}
+
 TEST_F(JsonFunctionsTest, jsonStrToMapNestedEncoding) {
   auto testJsonStrToMap =
       [&](StringView json,
@@ -204,6 +262,35 @@ TEST_F(JsonFunctionsTest, jsonStrToArray) {
   assertResult(evaluateExpr("  "), std::nullopt);
   assertResult(evaluateExpr("[\"a\", null]"), {{{"a"}, std::nullopt}});
 }
+
+TEST_F(JsonFunctionsTest, jsonStrToArrayParseExceptions) {
+  setFlinkCompatible(true);
+  auto flags = makeFlatVector<bool>({true, true, false});
+  auto input = makeRowVector(
+      {makeFlatVector<StringView>({R"(["a"])", R"(["ok",[-]])", R"(["b"])"}),
+       flags});
+  using T = std::optional<std::vector<std::optional<StringView>>>;
+  auto expected = makeNullableArrayVector<StringView>(
+      std::vector<T>{{{"a"}}, std::nullopt, {{"b"}}});
+  ::bytedance::bolt::test::assertEqualVectors(
+      expected, evaluate("json_str_to_array(c0, c1)", input));
+
+  flags->set(1, false);
+  BOLT_ASSERT_THROW(
+      evaluate("json_str_to_array(c0, c1)", input), "NUMBER_ERROR");
+
+  auto config = queryCtx_->queryConfig().rawConfigsCopy();
+  config[core::QueryConfig::kAdaptiveFilterReorderingEnabled] = "false";
+  queryCtx_->testingOverrideConfigUnsafe(std::move(config));
+  BOLT_ASSERT_THROW(
+      evaluate("json_str_to_array(c0, c1) is null and c1", input),
+      "NUMBER_ERROR");
+
+  flags->setNull(1, true);
+  ::bytedance::bolt::test::assertEqualVectors(
+      expected, evaluate("json_str_to_array(c0, c1)", input));
+}
+
 } // namespace
 
 } // namespace bytedance::bolt::functions::flinksql::test
