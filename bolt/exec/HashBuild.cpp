@@ -59,6 +59,24 @@ bool canSpillHashJoin(
       joinNode.canSpill(queryConfig);
 }
 
+// Minimal spill configuration for a published hash table. Callbacks and the
+// executor are rebound from the live task inside the spill callback instead of
+// capturing the builder DriverCtx or a full SpillConfig.
+struct PublishedTableSpillConfig {
+  std::string fileNamePrefix;
+  uint64_t maxFileSize;
+  bool spillUringEnabled;
+  uint64_t writeBufferSize;
+  common::CompressionKind compressionKind;
+  std::string fileCreateConfig;
+  std::string singlePartitionSerdeKind;
+  uint64_t maxSpillRunRows;
+  common::RowBasedSpillMode rowBasedSpillMode;
+  bool jitEnabled;
+  bool needSetNextEqual;
+  size_t aggBypassHTEqualNum;
+};
+
 // Map HashBuild 'state' to the corresponding driver blocking reason.
 BlockingReason fromStateToBlockingReason(HashBuild::State state) {
   switch (state) {
@@ -1323,18 +1341,58 @@ bool HashBuild::finishHashBuild() {
         operatorCtx_->task()->numDrivers(operatorCtx_->driverCtx()) == 1 &&
         spiller_->hashBits().begin() == spillConfig_->startPartitionBit &&
         table_->allRows().size() == 1;
-    // Own the spill configuration and partition layout independently of the
-    // drivers that built the now-shared table.
+    // Own only the minimal spill configuration needed by the published table
+    // spill and the partition layout. Do not capture spillConfig_ (which
+    // contains DriverCtx-bound callbacks) or the builder DriverCtx. Rebind the
+    // callbacks from the live task and keep the task alive for the spill so
+    // the spill executor and query context remain valid.
+    const std::weak_ptr<Task> task(operatorCtx_->task());
+    const PublishedTableSpillConfig publishedConfig{
+        spillConfig_->fileNamePrefix,
+        spillConfig_->maxFileSize,
+        spillConfig_->spillUringEnabled,
+        spillConfig_->writeBufferSize,
+        spillConfig_->compressionKind,
+        spillConfig_->fileCreateConfig,
+        spillConfig_->singlePartitionSerdeKind,
+        spillConfig_->maxSpillRunRows,
+        spillConfig_->rowBasedSpillMode,
+        spillConfig_->getJITenabledForSpill(),
+        spillConfig_->needSetNextEqual,
+        spillConfig_->aggBypassHTEqualNum};
     spillPublishedTable =
-        [config = *spillConfig(),
+        [config = std::move(publishedConfig),
          tableType = tableType_,
          hashBits = spiller_->hashBits(),
-         task = std::weak_ptr<Task>(operatorCtx_->task()),
+         task,
          supportRangePartition,
          skewFileSizeRatioThreshold = skewFileSizeRatioThreshold_,
          skewRowCountRatioThreshold = skewRowCountRatioThreshold_](
             const std::shared_ptr<BaseHashTable>& table)
         -> HashJoinTableSpillResult {
+      auto owner = task.lock();
+      BOLT_CHECK(owner, "Hash join task expired during spill");
+      common::SpillConfig spillConfig;
+      spillConfig.getSpillDirPathCb = [owner]() -> const std::string& {
+        return owner->getOrCreateSpillDirectory();
+      };
+      spillConfig.updateAndCheckSpillLimitCb = [owner](uint64_t bytes) {
+        owner->queryCtx()->updateSpilledBytesAndCheckLimit(bytes);
+      };
+      spillConfig.fileNamePrefix = config.fileNamePrefix;
+      spillConfig.maxFileSize = config.maxFileSize;
+      spillConfig.spillUringEnabled = config.spillUringEnabled;
+      spillConfig.writeBufferSize = config.writeBufferSize;
+      spillConfig.compressionKind = config.compressionKind;
+      spillConfig.fileCreateConfig = config.fileCreateConfig;
+      spillConfig.singlePartitionSerdeKind = config.singlePartitionSerdeKind;
+      spillConfig.maxSpillRunRows = config.maxSpillRunRows;
+      spillConfig.rowBasedSpillMode = config.rowBasedSpillMode;
+      spillConfig.executor = owner->queryCtx()->spillExecutor();
+      spillConfig.jitEnabled = config.jitEnabled;
+      spillConfig.needSetNextEqual = config.needSetNextEqual;
+      spillConfig.aggBypassHTEqualNum = config.aggBypassHTEqualNum;
+
       SpillPartitionSet partitions;
       common::SpillStats stats;
       uint32_t containerIndex = 0;
@@ -1342,15 +1400,11 @@ bool HashBuild::finishHashBuild() {
         if (rows->numRows() == 0) {
           continue;
         }
-        auto spillConfig = config;
-        spillConfig.getSpillDirPathCb = [getPath = config.getSpillDirPathCb,
-                                         task]() -> const std::string& {
-          auto owner = task.lock();
-          BOLT_CHECK(owner, "Hash join task expired during spill");
-          return getPath();
-        };
-        spillConfig.fileNamePrefix +=
-            fmt::format("-published-{}-{}", hashBits.begin(), containerIndex++);
+        spillConfig.fileNamePrefix = fmt::format(
+            "{}-published-{}-{}",
+            config.fileNamePrefix,
+            hashBits.begin(),
+            containerIndex++);
         Spiller spiller(
             Spiller::Type::kHashJoinBuild,
             rows,

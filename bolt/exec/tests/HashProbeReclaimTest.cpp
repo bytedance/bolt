@@ -93,7 +93,8 @@ class HashProbeReclaimTest : public OperatorTestBase {
   std::shared_ptr<core::QueryCtx> newSpillQuery(
       folly::Executor* executor = nullptr,
       std::unordered_map<std::string, std::string> configs = {},
-      std::shared_ptr<memory::MemoryPool> queryPool = nullptr) {
+      std::shared_ptr<memory::MemoryPool> queryPool = nullptr,
+      folly::Executor* spillExecutor = nullptr) {
     configs.emplace(core::QueryConfig::kSpillEnabled, "true");
     configs.emplace(core::QueryConfig::kJoinSpillEnabled, "true");
     if (!queryPool) {
@@ -105,7 +106,8 @@ class HashProbeReclaimTest : public OperatorTestBase {
         core::QueryConfig{std::move(configs)},
         {},
         nullptr,
-        std::move(queryPool));
+        std::move(queryPool),
+        spillExecutor);
   }
 
   void SetUp() override {
@@ -738,6 +740,129 @@ TEST_F(HashProbeReclaimTest, reclaimPublishedTableBeforeFirstProbeRequest) {
         plan->outputType(),
         "SELECT pk, payload FROM probe JOIN build ON pk = bk",
         duckDbQueryRunner_);
+  }
+}
+
+TEST_F(HashProbeReclaimTest, publishedTableSpillUsesTaskCallbacks) {
+  constexpr int32_t kRows = 256;
+  const std::string prefix(4096, 'x');
+  auto build = makeRowVector(
+      {"bk", "payload"},
+      {makeFlatVector<int64_t>(kRows, [](auto row) { return row; }),
+       makeFlatVector<std::string>(
+           kRows, [&](auto row) { return fmt::format("{}{}", prefix, row); })});
+  auto probe = makeRowVector(
+      {"pk"}, {makeFlatVector<int64_t>({-1, 0, 13, 13, kRows - 1, kRows})});
+  createDuckDbTable("build", {build});
+  createDuckDbTable("probe", {probe});
+  auto id = std::make_shared<core::PlanNodeIdGenerator>();
+  const auto plan = PlanBuilder(id)
+                        .values({probe})
+                        .hashJoin(
+                            {"pk"},
+                            {"bk"},
+                            PlanBuilder(id).values({build}).planNode(),
+                            "",
+                            {"pk", "payload"})
+                        .planNode();
+
+  auto waitForPublishedTable = [&](const std::shared_ptr<Task>& task) {
+    std::shared_ptr<Driver> buildDriver;
+    task->testingVisitDrivers([&](Driver* driver) {
+      auto* op = driver->findOperator(plan->id());
+      if (op != nullptr && op->operatorType() == "HashBuild") {
+        buildDriver = driver->shared_from_this();
+      }
+    });
+    EXPECT_NE(buildDriver, nullptr);
+    if (buildDriver == nullptr) {
+      return;
+    }
+    std::shared_ptr<BlockingState> blocked;
+    EXPECT_EQ(buildDriver->next(blocked), nullptr);
+    EXPECT_NE(blocked, nullptr);
+    if (blocked != nullptr) {
+      EXPECT_EQ(blocked->reason(), BlockingReason::kWaitForJoinProbe);
+    }
+    auto bridge = task->getHashJoinBridge(kUngroupedGroupId, plan->id());
+    EXPECT_TRUE(bridge->canSpillHashTable());
+  };
+
+  {
+    auto baseDir = TempDirectoryPath::create();
+    auto dynamicDir = baseDir->path + "/dynamic";
+    std::atomic<int32_t> spillDirCalls{0};
+    std::optional<common::SpillDiskOptions> spillOpts;
+    spillOpts = common::SpillDiskOptions{
+        .spillDirPath = baseDir->path,
+        .spillDirCreated = false,
+        .spillDirCreateCb = [&, dynamicDir]() -> std::string {
+          ++spillDirCalls;
+          auto fs = filesystems::getFileSystem(dynamicDir, nullptr);
+          if (!fs->exists(dynamicDir)) {
+            fs->mkdir(dynamicDir);
+          }
+          return dynamicDir;
+        }};
+    folly::CPUThreadPoolExecutor spillExecutor(2);
+    auto task = Task::create(
+        "published_table_spill_callbacks",
+        core::PlanFragment{plan},
+        0,
+        newSpillQuery(
+            nullptr,
+            {{core::QueryConfig::kMaxSpillBytes, std::to_string(1ULL << 30)}},
+            nullptr,
+            &spillExecutor),
+        Task::ExecutionMode::kSerial,
+        exec::Consumer{},
+        0,
+        std::move(spillOpts));
+    auto cancel = folly::makeGuard([&] {
+      if (task->isRunning()) {
+        task->requestCancel().wait();
+      }
+    });
+    waitForPublishedTable(task);
+    ASSERT_TRUE(task->getHashJoinBridge(kUngroupedGroupId, plan->id())
+                    ->canSpillHashTable());
+    EXPECT_GT(reclaimTaskMemory(*task), 0);
+    EXPECT_GT(spillDirCalls.load(), 0);
+    const auto buildStats = toOperatorStats(task->taskStats()).at("HashBuild");
+    EXPECT_EQ(buildStats.spilledRows, kRows);
+    EXPECT_GT(buildStats.spilledBytes, 0);
+    EXPECT_GT(buildStats.spilledFiles, 0);
+    auto fs = filesystems::getFileSystem(dynamicDir, nullptr);
+    EXPECT_TRUE(fs->exists(dynamicDir));
+    while (task->next() != nullptr) {
+    }
+    EXPECT_TRUE(task->isFinished());
+    cancel.dismiss();
+  }
+
+  {
+    auto dir = TempDirectoryPath::create();
+    auto task = Task::create(
+        "published_table_spill_limit",
+        core::PlanFragment{plan},
+        0,
+        newSpillQuery(nullptr, {{core::QueryConfig::kMaxSpillBytes, "1"}}),
+        Task::ExecutionMode::kSerial,
+        exec::Consumer{},
+        0,
+        common::SpillDiskOptions{
+            .spillDirPath = dir->path,
+            .spillDirCreated = true,
+            .spillDirCreateCb = nullptr});
+    auto cancel = folly::makeGuard([&] {
+      if (task->isRunning()) {
+        task->requestCancel().wait();
+      }
+    });
+    waitForPublishedTable(task);
+    ASSERT_TRUE(task->getHashJoinBridge(kUngroupedGroupId, plan->id())
+                    ->canSpillHashTable());
+    BOLT_ASSERT_THROW(reclaimTaskMemory(*task), "spill limit");
   }
 }
 
