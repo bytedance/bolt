@@ -1557,7 +1557,11 @@ TEST_F(HashProbeReclaimTest, supportedJoinTypes) {
       {core::JoinType::kRightSemiProject,
        true,
        {"payload", "match"},
-       "SELECT payload, build_key IN (SELECT probe_key FROM probe) FROM build"}};
+       "SELECT payload, build_key IN (SELECT probe_key FROM probe) FROM build"},
+      {core::JoinType::kLeftSemiProject,
+       true,
+       {"probe_id", "match"},
+       "SELECT probe_id, probe_key IN (SELECT build_key FROM build) FROM probe"}};
   for (const auto& test : cases) {
     SCOPED_TRACE(test.sql);
     auto idGenerator = std::make_shared<core::PlanNodeIdGenerator>();
@@ -1595,6 +1599,102 @@ TEST_F(HashProbeReclaimTest, supportedJoinTypes) {
     assertResults(
         results, params.planNode->outputType(), test.sql, duckDbQueryRunner_);
   }
+}
+
+TEST_F(HashProbeReclaimTest, nullAwareAntiJoinUnderSpillFiltersNullProbeKeys) {
+  auto probe = makeRowVector(
+      {"pk", "id"},
+      {makeNullableFlatVector<int64_t>({std::nullopt, 1, 2, 3}),
+       makeFlatVector<int64_t>({0, 1, 2, 3})});
+  auto buildBatch1 = makeRowVector({"bk"}, {makeFlatVector<int64_t>({1})});
+  auto buildBatch2 = makeRowVector({"bk"}, {makeFlatVector<int64_t>({2})});
+  createDuckDbTable("probe", {probe});
+  createDuckDbTable("build", {buildBatch1, buildBatch2});
+
+  auto id = std::make_shared<core::PlanNodeIdGenerator>();
+  auto dir = TempDirectoryPath::create();
+  CursorParameters params;
+  params.planNode =
+      PlanBuilder(id)
+          .values({probe})
+          .hashJoin(
+              {"pk"},
+              {"bk"},
+              PlanBuilder(id).values({buildBatch1, buildBatch2}).planNode(),
+              "",
+              {"id"},
+              core::JoinType::kAnti,
+              /*nullAware=*/true)
+          .planNode();
+  params.serialExecution = true;
+  params.spillDirectory = dir->path;
+  params.queryCtx = newSpillQuery(
+      nullptr,
+      {{core::QueryConfig::kSpillNumPartitionBits, "2"},
+       {core::QueryConfig::kHashJoinSkewedPartitionEnabled, "false"}});
+  TestScopedSpillInjection injection(100, 1);
+  auto cursor = TaskCursor::create(params);
+  std::vector<RowVectorPtr> results;
+  while (cursor->moveNext()) {
+    results.push_back(cursor->current());
+  }
+  assertResults(
+      results,
+      params.planNode->outputType(),
+      "SELECT id FROM probe WHERE pk NOT IN (SELECT bk FROM build)",
+      duckDbQueryRunner_);
+}
+
+TEST_F(HashProbeReclaimTest, nullAwareAntiJoinWithoutFilterReclaims) {
+  const auto build = makeRowVector(
+      {"build_key", "payload"},
+      {makeFlatVector<int64_t>({1, 2, 3}),
+       makeFlatVector<std::string>(3, [](auto row) {
+         return fmt::format("{}{}", std::string(8192, 'x'), row);
+       })});
+  const auto probe = makeRowVector(
+      {"probe_key", "probe_id"},
+      {makeNullableFlatVector<int64_t>({1, 5, std::nullopt, 2}),
+       makeFlatVector<int64_t>({0, 1, 2, 3})});
+  createDuckDbTable("probe", {probe, probe});
+  createDuckDbTable("build", {build});
+  auto idGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto spillDirectory = TempDirectoryPath::create();
+  CursorParameters params;
+  params.planNode = PlanBuilder(idGenerator)
+                        .values({probe, probe})
+                        .hashJoin(
+                            {"probe_key"},
+                            {"build_key"},
+                            PlanBuilder(idGenerator).values({build}).planNode(),
+                            "",
+                            {"probe_id"},
+                            core::JoinType::kAnti,
+                            /*nullAware=*/true)
+                        .planNode();
+  params.serialExecution = true;
+  params.spillDirectory = spillDirectory->path;
+  params.queryCtx = newSpillQuery(
+      nullptr, {{core::QueryConfig::kPreferredOutputBatchRows, "1"}});
+  auto cursor = TaskCursor::create(params);
+  const auto& task = cursor->task();
+  auto cancelOnFailure = folly::makeGuard([&] {
+    if (task->isRunning()) {
+      task->requestCancel().wait();
+    }
+  });
+  ASSERT_TRUE(cursor->moveNext());
+  EXPECT_GT(reclaimTaskMemory(*task), 0);
+  std::vector<RowVectorPtr> results{cursor->current()};
+  while (cursor->moveNext()) {
+    results.push_back(cursor->current());
+  }
+  assertResults(
+      results,
+      params.planNode->outputType(),
+      "SELECT probe_id FROM probe WHERE probe_key NOT IN (SELECT build_key FROM build)",
+      duckDbQueryRunner_);
+  cancelOnFailure.dismiss();
 }
 
 TEST_F(HashProbeReclaimTest, releasesFilterCacheAfterReclaim) {
@@ -2196,9 +2296,7 @@ TEST_F(HashProbeReclaimTest, lazyArrayMapColumnsAcrossSlicedProbeBatches) {
       {"pk", "payload", "map_payload"},
       {keys,
        makeArrayVector<int64_t>(
-           kRows,
-           [](auto) { return 1; },
-           [](auto row) { return 100 + row; }),
+           kRows, [](auto) { return 1; }, [](auto row) { return 100 + row; }),
        makeMapVector<int64_t, int64_t>(
            kRows,
            [](auto) { return 1; },
@@ -2277,8 +2375,7 @@ TEST_F(HashProbeReclaimTest, lazyArrayColumnLoadsOnlyPassingRows) {
   auto keys = makeFlatVector<int64_t>(kRows, [](auto row) { return row; });
   auto arrays = makeArrayVector<int64_t>(
       kRows, [](auto) { return 1; }, [](auto row) { return row; });
-  auto matches =
-      makeFlatVector<int64_t>({0, 2, 4, 6});
+  auto matches = makeFlatVector<int64_t>({0, 2, 4, 6});
   int32_t loads = 0;
   std::vector<vector_size_t> requestedRows;
   auto lazyArray = std::make_shared<LazyVector>(
@@ -2292,7 +2389,8 @@ TEST_F(HashProbeReclaimTest, lazyArrayColumnLoadsOnlyPassingRows) {
       }));
   auto probe = makeRowVector({"pk", "payload"}, {keys, lazyArray});
   auto build = makeRowVector({"bk"}, {matches});
-  createDuckDbTable("probe", {makeRowVector({"pk", "payload"}, {keys, arrays})});
+  createDuckDbTable(
+      "probe", {makeRowVector({"pk", "payload"}, {keys, arrays})});
   createDuckDbTable("build", {build});
   auto id = std::make_shared<core::PlanNodeIdGenerator>();
   auto dir = TempDirectoryPath::create();

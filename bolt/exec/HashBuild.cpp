@@ -1305,8 +1305,6 @@ bool HashBuild::finishHashBuild() {
       !restoringRangePartition_ && table_->numDistinct() > 0 &&
       joinNode_->reusableHashTable() == nullptr &&
       (!isInputFromSpill() || spiller_->hashBits().numBits() > 0) &&
-      !(nullAware_ &&
-        (isAntiJoin(joinType_) || isLeftSemiProjectJoin(joinType_))) &&
       !operatorCtx_->task()->isGroupedExecution() &&
       !operatorCtx_->driverCtx()->queryConfig().morselDrivenEnabled()) {
     // The driver's shared ownership also keeps its build operator alive.

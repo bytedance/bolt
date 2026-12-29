@@ -767,6 +767,10 @@ void HashProbe::decodeAndDetectNonNullKeys() {
   }
 }
 
+bool HashProbe::filterNullKeysOnEmptyTable() const {
+  return isAntiJoin(joinType_) && nullAware_ && !filter_ && !emptyBuildSide();
+}
+
 void HashProbe::addInput(RowVectorPtr input) {
   if (skipInput_) {
     BOLT_CHECK_NULL(input_);
@@ -812,17 +816,16 @@ void HashProbe::addInput(RowVectorPtr input) {
       input_ = nullptr;
       return;
     }
-    // Build side is empty. This state is valid only for anti, left and full
-    // joins.
+    // An empty table can still have spilled build partitions. Join types
+    // reaching this path must include probe rows without a match.
     BOLT_CHECK(
         isAntiJoin(joinType_) || isLeftJoin(joinType_) ||
         isFullJoin(joinType_) || isLeftSemiProjectJoin(joinType_));
     if (isLeftSemiProjectJoin(joinType_) ||
-        (isAntiJoin(joinType_) && filter_)) {
-      // For anti join with filter and semi project join we need to decode the
-      // join keys columns to initialize 'nonNullInputRows_'. The anti join
-      // filter evaluation and semi project join output generation will access
-      // 'nonNullInputRows_' later.
+        (isAntiJoin(joinType_) && filter_) || filterNullKeysOnEmptyTable()) {
+      // Filter evaluation and semi project output need 'nonNullInputRows_'.
+      // Null-aware anti joins also need it to exclude NULL probe keys when
+      // non-empty build partitions have been spilled.
       decodeAndDetectNonNullKeys();
     }
     // Re-probing after reclaim can leave rows in an empty build partition.
@@ -1268,14 +1271,14 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
       (isLeftSemiFilterJoin(joinType_) || isLeftSemiProjectJoin(joinType_) ||
        isAntiJoin(joinType_));
 
-  const bool emptyBuildSide = (table_->numDistinct() == 0);
+  const bool emptyTable = (table_->numDistinct() == 0);
 
   // Left semi and anti joins are always cardinality reducing, e.g. for a
   // given row of input they produce zero or 1 row of output. Therefore, if
   // there is no extra filter we can process each batch of input in one go.
-  const auto maxOutputBatchRows =
-      (isLeftSemiOrAntiJoinNoFilter || emptyBuildSide) ? inputSize
-                                                       : outputBatchSize_;
+  const auto maxOutputBatchRows = (isLeftSemiOrAntiJoinNoFilter || emptyTable)
+      ? inputSize
+      : outputBatchSize_;
   auto mapping =
       initializeRowNumberMapping(outputRowMapping_, maxOutputBatchRows, pool());
   outputTableRows_.resize(maxOutputBatchRows);
@@ -1312,15 +1315,26 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
     }
     int numJoinedRows = 0;
 
-    if (emptyBuildSide) {
-      // When build side is empty, anti and left joins return all probe side
-      // rows, including ones with null join keys.
-      std::iota(mapping.begin(), mapping.begin() + inputSize, 0);
+    if (emptyTable) {
+      if (filterNullKeysOnEmptyTable()) {
+        // NULL probe keys do not pass a null-aware anti join when the build
+        // side is non-empty, even if its rows have been spilled.
+        for (auto i = 0; i < inputSize; ++i) {
+          if (nonNullInputRows_.isValid(i)) {
+            mapping[numJoinedRows] = i;
+            ++numJoinedRows;
+          }
+        }
+      } else {
+        // When build side is empty, anti and left joins return all probe side
+        // rows, including ones with null join keys.
+        std::iota(mapping.begin(), mapping.begin() + inputSize, 0);
+        numJoinedRows = inputSize;
+      }
       std::fill(
           outputTableRows_.begin(),
-          outputTableRows_.begin() + inputSize,
+          outputTableRows_.begin() + numJoinedRows,
           nullptr);
-      numJoinedRows = inputSize;
     } else if (isAntiJoin(joinType_) && !filter_) {
       if (nullAware_) {
         // When build side is not empty, anti join without a filter returns
@@ -1391,7 +1405,7 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
     // table while the loader runs, invalidating all previously listed rows.
     if (!toSpillOutput && numOutputRows == 0) {
       ensureLazyInputLoaded();
-      if (!emptyBuildSide && table_->numDistinct() == 0) {
+      if (!emptyTable && table_->numDistinct() == 0) {
         BOLT_CHECK(needSpillInput());
         addInput(std::move(input_));
         return nullptr;
@@ -1402,7 +1416,7 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
         evalFilter(numJoinedRows, numOutputRows, maxOutputBatchRows);
 
     if (numJoinedRowsAfterFilter == 0) {
-      if (emptyBuildSide) {
+      if (emptyTable) {
         input_ = nullptr;
         return nullptr;
       }
@@ -1429,7 +1443,7 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
 
     if (!filter_) {
       fillOutput(numJoinedRowsAfterFilter);
-      if (isLeftSemiOrAntiJoinNoFilter || emptyBuildSide) {
+      if (isLeftSemiOrAntiJoinNoFilter || emptyTable) {
         input_ = nullptr;
       }
       return output_;
@@ -1437,7 +1451,7 @@ RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
 
     numOutputRows += numJoinedRowsAfterFilter;
     const bool inputExhausted =
-        emptyBuildSide || (results_.atEnd() && !hasPendingInputRow());
+        emptyTable || (results_.atEnd() && !hasPendingInputRow());
 
     if (numOutputRows >= maxOutputBatchRows || inputExhausted) {
       if (inputExhausted && probeRangePartition_ && needLastProbeSideOutput() &&
@@ -2081,9 +2095,7 @@ void HashProbe::setRunning() {
 }
 
 bool HashProbe::canReclaim() const {
-  return registeredProber_.load(std::memory_order_relaxed) && spillEnabled() &&
-      !(nullAware_ &&
-        (isAntiJoin(joinType_) || isLeftSemiProjectJoin(joinType_)));
+  return registeredProber_.load(std::memory_order_relaxed) && spillEnabled();
 }
 
 bool HashProbe::canSpillTable() const {
