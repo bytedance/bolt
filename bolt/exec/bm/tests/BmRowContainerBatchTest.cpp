@@ -1031,6 +1031,68 @@ TEST_F(BmRowContainerTest, BatchEstimateUsesPiecesForStringDictionary) {
       BaseVector::wrapInConstant(kRows, 0, values),
       wrapInDictionary(makeIndices(indices), values),
   });
+  const BmRowLayout layout(types, nullable, 0, kBlockBytes);
+
+  auto verify = [&](uint64_t targetBytes, bool expectWholeBatch) {
+    BmRowContainer container(
+        types,
+        nullable,
+        0,
+        bufferManager_,
+        MemoryTag::kTesting,
+        kBlockBytes,
+        kBlockBytes,
+        nullptr,
+        targetBytes);
+    std::vector<char*> rows;
+    container.appendBatch(input, kDefaultPartition, &rows);
+    ASSERT_EQ(kRows, rows.size());
+    const auto offset = layout.column(0).offset;
+    const auto* previous =
+        reinterpret_cast<const StringView*>(rows[31] + offset);
+    const auto* next = reinterpret_cast<const StringView*>(rows[32] + offset);
+    EXPECT_EQ(
+        expectWholeBatch, previous->data() + previous->size() == next->data());
+    for (column_index_t column = 0; column < 2; ++column) {
+      auto output = BaseVector::create(VARCHAR(), kRows, pool());
+      container.extractColumnResident(rows.data(), rows.size(), column, output);
+      test::assertEqualVectors(input->childAt(column), output);
+    }
+  };
+  verify(1 << 20, true);
+  verify(2048, false);
+}
+
+TEST_F(
+    BmRowContainerTest,
+    NullableStringDictionaryPrefetchAndEstimateSkipNullIndices) {
+  constexpr vector_size_t kRows = 64;
+  constexpr uint32_t kBlockBytes = 4096;
+  const std::vector<TypePtr> types{VARCHAR(), VARBINARY()};
+  const std::vector<bool> nullable{true, true};
+  const std::vector<std::string> baseValues{
+      "inline",
+      std::string(64, 'a'),
+      "ok",
+      std::string(72, 'b'),
+  };
+  auto varcharBase = makeFlatVector<std::string>(baseValues);
+  auto varbinaryBase = makeFlatVector<std::string>(baseValues, VARBINARY());
+
+  auto nulls = AlignedBuffer::allocate<bool>(kRows, pool());
+  auto* rawNulls = nulls->asMutable<uint64_t>();
+  bits::fillBits(rawNulls, 0, kRows, bits::kNotNull);
+  auto indices = makeIndices(kRows, [](auto row) { return row % 4; });
+  auto* rawIndices = indices->asMutable<vector_size_t>();
+  for (vector_size_t i = 0; i < kRows; i += 5) {
+    bits::setNull(rawNulls, i, true);
+    rawIndices[i] = (i % 10 == 0) ? -1 : 1'000'000;
+  }
+  auto input = makeRowVector({
+      BaseVector::wrapInDictionary(nulls, indices, kRows, varcharBase),
+      BaseVector::wrapInDictionary(nulls, indices, kRows, varbinaryBase),
+  });
+
   BmRowContainer container(
       types,
       nullable,
@@ -1040,19 +1102,14 @@ TEST_F(BmRowContainerTest, BatchEstimateUsesPiecesForStringDictionary) {
       kBlockBytes,
       kBlockBytes,
       nullptr,
-      1 << 20);
+      2048);
   std::vector<char*> rows;
   container.appendBatch(input, kDefaultPartition, &rows);
   ASSERT_EQ(kRows, rows.size());
-  const BmRowLayout layout(types, nullable, 0, kBlockBytes);
-  const auto offset = layout.column(0).offset;
-  const auto* previous = reinterpret_cast<const StringView*>(rows[31] + offset);
-  const auto* next = reinterpret_cast<const StringView*>(rows[32] + offset);
-  EXPECT_NE(previous->data() + previous->size(), next->data());
-  for (column_index_t column = 0; column < 2; ++column) {
-    auto output = BaseVector::create(VARCHAR(), kRows, pool());
-    container.extractColumnResident(rows.data(), rows.size(), column, output);
-    test::assertEqualVectors(input->childAt(column), output);
+  for (column_index_t col = 0; col < 2; ++col) {
+    auto output = BaseVector::create(types[col], kRows, pool());
+    container.extractColumnResident(rows.data(), rows.size(), col, output);
+    test::assertEqualVectors(input->childAt(col), output);
   }
 }
 

@@ -42,13 +42,39 @@ uint64_t estimateExtraBytes(const BaseVector& vector, bool& incomplete) {
         return 0;
       }
       return estimateExtraBytes(*vector.loadedVector(), incomplete);
-    case Encoding::DICTIONARY:
+    case Encoding::DICTIONARY: {
+      if (isLazyNotLoaded(vector)) {
+        incomplete = true;
+        return 0;
+      }
+      if (vector.type()->isFixedWidth() || vector.size() == 0) {
+        return 0;
+      }
+      if (vector.typeKind() != TypeKind::VARCHAR &&
+          vector.typeKind() != TypeKind::VARBINARY) {
+        incomplete = true;
+        return 0;
+      }
+      DecodedVector decoded(vector, /*loadLazy=*/false);
+      if (decoded.base()->isLazy()) {
+        incomplete = true;
+        return 0;
+      }
+      uint64_t totalBytes =
+          static_cast<uint64_t>(vector.size()) * sizeof(StringView);
+      for (vector_size_t i = 0; i < vector.size(); ++i) {
+        if (!decoded.isNullAt(i)) {
+          const auto size = decoded.valueAt<StringView>(i).size();
+          if (!StringView::isInline(size)) {
+            totalBytes += static_cast<uint64_t>(size);
+          }
+        }
+      }
+      const auto usedBytes = vector.usedSize();
+      return totalBytes > usedBytes ? totalBytes - usedBytes : 0;
+    }
     case Encoding::SEQUENCE:
-      // Dictionary indices may repeatedly select a wide value even when the
-      // backing vector's average value size is small.
-      incomplete |= isLazyNotLoaded(vector) ||
-          (vector.encoding() == Encoding::DICTIONARY &&
-           !vector.type()->isFixedWidth());
+      incomplete |= isLazyNotLoaded(vector) || !vector.type()->isFixedWidth();
       return 0;
     case Encoding::CONSTANT: {
       const auto& backing = vector.valueVector();
