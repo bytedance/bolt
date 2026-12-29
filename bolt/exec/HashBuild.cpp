@@ -1307,13 +1307,25 @@ bool HashBuild::finishHashBuild() {
         owner->Operator::recordSpillStats(stats);
       }
     };
+    // Range partitioning is only safe for the first-level spill of a
+    // single-builder/single-driver table with one row container, matching
+    // HashBuild::setupSpiller()'s skew-partition conditions.
+    const bool supportRangePartition = supportSkewPartition() &&
+        joinBridge_->numBuilders() == 1 &&
+        operatorCtx_->task()->numDrivers(operatorCtx_->driverCtx()) == 1 &&
+        spiller_->hashBits().begin() == spillConfig_->startPartitionBit &&
+        table_->allRows().size() == 1;
     // Own the spill configuration and partition layout independently of the
     // drivers that built the now-shared table.
-    spillPublishedTable = [config = *spillConfig(),
-                           tableType = tableType_,
-                           hashBits = spiller_->hashBits(),
-                           task = std::weak_ptr<Task>(operatorCtx_->task())](
-                              const std::shared_ptr<BaseHashTable>& table)
+    spillPublishedTable =
+        [config = *spillConfig(),
+         tableType = tableType_,
+         hashBits = spiller_->hashBits(),
+         task = std::weak_ptr<Task>(operatorCtx_->task()),
+         supportRangePartition,
+         skewFileSizeRatioThreshold = skewFileSizeRatioThreshold_,
+         skewRowCountRatioThreshold = skewRowCountRatioThreshold_](
+            const std::shared_ptr<BaseHashTable>& table)
         -> HashJoinTableSpillResult {
       SpillPartitionSet partitions;
       common::SpillStats stats;
@@ -1338,8 +1350,12 @@ bool HashBuild::finishHashBuild() {
             hashBits,
             &spillConfig,
             spillConfig.maxFileSize,
-            /*supportSkewPartition=*/false,
+            supportRangePartition,
             /*spillProbedFlags=*/rows->probedFlagOffset() > 0);
+        if (supportRangePartition) {
+          spiller.setSkewThreshold(
+              skewFileSizeRatioThreshold, skewRowCountRatioThreshold);
+        }
         spiller.spill();
         spiller.finishSpill(partitions);
         stats += spiller.stats();

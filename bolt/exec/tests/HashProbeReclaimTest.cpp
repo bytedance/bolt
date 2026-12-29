@@ -32,6 +32,7 @@
 #include "bolt/common/testutil/TestValue.h"
 #include "bolt/exec/HashJoinBridge.h"
 #include "bolt/exec/PlanNodeStats.h"
+#include "bolt/exec/Spill.h"
 #include "bolt/exec/tests/utils/ArbitratorTestUtil.h"
 #include "bolt/exec/tests/utils/OperatorTestBase.h"
 #include "bolt/exec/tests/utils/PlanBuilder.h"
@@ -60,6 +61,12 @@ bool waitForFinishedDrivers(const Task& task, uint32_t count) {
   return true;
 }
 
+enum class RangeSpillTrigger {
+  kBuildSpill,
+  kProbeReclaim,
+  kBridgeReclaim,
+};
+
 class HashProbeReclaimTest : public OperatorTestBase {
  protected:
   void testPartialLimit(
@@ -74,6 +81,14 @@ class HashProbeReclaimTest : public OperatorTestBase {
       bool spillEnabled = true,
       bool hybridJoin = false,
       bool zeroPartitionBits = false);
+
+  void testRangePartitionProbeSpill(
+      RangeSpillTrigger trigger,
+      core::JoinType joinType,
+      const std::string& filter,
+      const std::vector<std::string>& output,
+      const std::string& sql,
+      const std::string& rowBasedSpillMode = "");
 
   std::shared_ptr<core::QueryCtx> newSpillQuery(
       folly::Executor* executor = nullptr,
@@ -98,6 +113,136 @@ class HashProbeReclaimTest : public OperatorTestBase {
     filesystems::registerLocalFileSystem();
   }
 };
+
+void HashProbeReclaimTest::testRangePartitionProbeSpill(
+    RangeSpillTrigger trigger,
+    core::JoinType joinType,
+    const std::string& filter,
+    const std::vector<std::string>& output,
+    const std::string& sql,
+    const std::string& rowBasedSpillMode) {
+  constexpr int32_t kBuildRows = 512;
+  constexpr int32_t kProbeRows = 64;
+  const std::string payload(4096, 'x');
+  std::vector<RowVectorPtr> buildVectors;
+  for (int32_t batch = 0; batch < 4; ++batch) {
+    constexpr int32_t kBatchRows = kBuildRows / 4;
+    buildVectors.push_back(makeRowVector(
+        {"bk", "build_id", "payload"},
+        {makeFlatVector<int64_t>(
+             kBatchRows,
+             [batch](auto row) {
+               const auto global = batch * kBatchRows + row;
+               return global < 480 ? 0 : (global - 480) % 4 + 1;
+             }),
+         makeFlatVector<int64_t>(
+             kBatchRows,
+             [batch](auto row) { return batch * kBatchRows + row; }),
+         makeFlatVector<std::string>(kBatchRows, [&](auto row) {
+           return fmt::format("{}-{}", payload, row);
+         })}));
+  }
+  std::vector<RowVectorPtr> probeVectors;
+  for (int32_t batch = 0; batch < 2; ++batch) {
+    probeVectors.push_back(makeRowVector(
+        {"pk", "probe_id"},
+        {makeFlatVector<int64_t>(
+             kProbeRows, [batch](auto row) { return (row + batch) % 8; }),
+         makeFlatVector<int64_t>(kProbeRows, [batch](auto row) {
+           return batch * kProbeRows + row;
+         })}));
+  }
+  createDuckDbTable("probe", probeVectors);
+  createDuckDbTable("build", buildVectors);
+
+  auto idGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto spillDirectory = TempDirectoryPath::create();
+  core::PlanNodeId joinId;
+  CursorParameters params;
+  params.planNode =
+      PlanBuilder(idGenerator)
+          .values(probeVectors)
+          .hashJoin(
+              {"pk"},
+              {"bk"},
+              PlanBuilder(idGenerator).values(buildVectors).planNode(),
+              filter,
+              output,
+              joinType)
+          .capturePlanNodeId(joinId)
+          .planNode();
+  params.serialExecution = true;
+  params.spillDirectory = spillDirectory->path;
+  std::unordered_map<std::string, std::string> configs{
+      {core::QueryConfig::kSpillWriteBufferSize, "0"},
+      {core::QueryConfig::kSpillNumPartitionBits, "2"},
+      {core::QueryConfig::kMaxSpillFileSize, "1024"},
+      {core::QueryConfig::kPreferredOutputBatchRows, "64"},
+      {core::QueryConfig::kHashJoinSkewedPartitionEnabled, "true"}};
+  if (!rowBasedSpillMode.empty()) {
+    configs.emplace(core::QueryConfig::kRowBasedSpillMode, rowBasedSpillMode);
+  }
+  params.queryCtx = newSpillQuery(nullptr, std::move(configs));
+  std::optional<TestScopedSpillInjection> spillInjection;
+  if (trigger == RangeSpillTrigger::kBuildSpill) {
+    spillInjection.emplace(100);
+  }
+  auto cursor = TaskCursor::create(params);
+  const auto& task = cursor->task();
+  auto bridge = task->getHashJoinBridge(kUngroupedGroupId, joinId);
+  if (trigger == RangeSpillTrigger::kBridgeReclaim) {
+    std::shared_ptr<Driver> buildDriver;
+    task->testingVisitDrivers([&](Driver* driver) {
+      auto* op = driver->findOperator(joinId);
+      if (op != nullptr && op->operatorType() == "HashBuild") {
+        buildDriver = driver->shared_from_this();
+      }
+    });
+    ASSERT_NE(buildDriver, nullptr);
+    std::shared_ptr<BlockingState> blocked;
+    ASSERT_EQ(buildDriver->next(blocked), nullptr);
+    ASSERT_NE(blocked, nullptr);
+    ASSERT_EQ(blocked->reason(), BlockingReason::kWaitForJoinProbe);
+    ASSERT_TRUE(bridge->canSpillHashTable());
+    EXPECT_GT(reclaimTaskMemory(*task), 0);
+  } else {
+    ASSERT_TRUE(cursor->moveNext());
+    if (trigger == RangeSpillTrigger::kProbeReclaim) {
+      EXPECT_GT(reclaimTaskMemory(*task), 0);
+    }
+  }
+  if (trigger == RangeSpillTrigger::kBuildSpill) {
+    const auto stats = toPlanStats(task->taskStats());
+    const auto& joinStats = stats.at(joinId);
+    EXPECT_GT(
+        joinStats.customStats.count("skewedHashBuildUsingRangePartition") == 0
+            ? 0
+            : joinStats.customStats.at("skewedHashBuildUsingRangePartition")
+                  .sum,
+        0);
+  } else {
+    auto future = ContinueFuture::makeEmpty();
+    auto result = bridge->tableOrFuture(&future);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_TRUE(std::any_of(
+        result->spillPartitionIds.begin(),
+        result->spillPartitionIds.end(),
+        [](const SpillPartitionId& id) { return id.isSubRangePartiton(); }));
+  }
+  {
+    std::vector<RowVectorPtr> results;
+    if (trigger != RangeSpillTrigger::kBridgeReclaim) {
+      results.push_back(cursor->current());
+    }
+    while (cursor->moveNext()) {
+      results.push_back(cursor->current());
+    }
+    assertResults(
+        results, params.planNode->outputType(), sql, duckDbQueryRunner_);
+  }
+  cursor.reset();
+  waitForAllTasksToBeDeleted();
+}
 
 void HashProbeReclaimTest::testReclaimAfterOutput(
     bool reclaimOnRestoredPartition,
@@ -217,6 +362,241 @@ TEST_F(HashProbeReclaimTest, spillDisabledDoesNotReclaim) {
 
 TEST_F(HashProbeReclaimTest, hybridJoinDoesNotReclaim) {
   testReclaimAfterOutput(false, true, true);
+}
+
+TEST_F(HashProbeReclaimTest, probeTriggeredRangePartitionSpill) {
+  const std::vector<std::string> output{"probe_id", "build_id"};
+  testRangePartitionProbeSpill(
+      RangeSpillTrigger::kProbeReclaim,
+      core::JoinType::kInner,
+      "",
+      output,
+      "SELECT probe_id, build_id FROM probe JOIN build ON pk = bk");
+  testRangePartitionProbeSpill(
+      RangeSpillTrigger::kProbeReclaim,
+      core::JoinType::kLeft,
+      "",
+      output,
+      "SELECT probe_id, build_id FROM probe LEFT JOIN build ON pk = bk");
+  testRangePartitionProbeSpill(
+      RangeSpillTrigger::kProbeReclaim,
+      core::JoinType::kLeft,
+      "probe_id % 5 = build_id % 5",
+      output,
+      "SELECT probe_id, build_id FROM probe LEFT JOIN build ON pk = bk AND probe_id % 5 = build_id % 5");
+  testRangePartitionProbeSpill(
+      RangeSpillTrigger::kProbeReclaim,
+      core::JoinType::kFull,
+      "",
+      output,
+      "SELECT probe_id, build_id FROM probe FULL JOIN build ON pk = bk");
+  testRangePartitionProbeSpill(
+      RangeSpillTrigger::kProbeReclaim,
+      core::JoinType::kFull,
+      "probe_id % 5 = build_id % 5",
+      output,
+      "SELECT probe_id, build_id FROM probe FULL JOIN build ON pk = bk AND probe_id % 5 = build_id % 5");
+  testRangePartitionProbeSpill(
+      RangeSpillTrigger::kProbeReclaim,
+      core::JoinType::kLeft,
+      "probe_id % 5 = build_id % 5",
+      output,
+      "SELECT probe_id, build_id FROM probe LEFT JOIN build ON pk = bk AND probe_id % 5 = build_id % 5",
+      "raw");
+  testRangePartitionProbeSpill(
+      RangeSpillTrigger::kProbeReclaim,
+      core::JoinType::kFull,
+      "probe_id % 5 = build_id % 5",
+      output,
+      "SELECT probe_id, build_id FROM probe FULL JOIN build ON pk = bk AND probe_id % 5 = build_id % 5",
+      "compression");
+}
+
+TEST_F(HashProbeReclaimTest, probeTriggeredRangePartitionSpillTwoDrivers) {
+  constexpr int32_t kBuildRows = 512;
+  const std::string payload(4096, 'x');
+  auto build = makeRowVector(
+      {"bk", "build_id", "payload"},
+      {makeFlatVector<int64_t>(
+           kBuildRows,
+           [](auto row) { return row < 480 ? 0 : (row - 480) % 4 + 1; }),
+       makeFlatVector<int64_t>(kBuildRows, [](auto row) { return row; }),
+       makeFlatVector<std::string>(kBuildRows, [&](auto row) {
+         return fmt::format("{}-{}", payload, row);
+       })});
+  constexpr int32_t kProbeRows = 256;
+  auto probe = makeRowVector(
+      {"pk", "probe_id"},
+      {makeFlatVector<int64_t>(
+           kProbeRows, [](auto row) { return row < 5 ? row : 100 + row; }),
+       makeFlatVector<int64_t>(kProbeRows, [](auto row) { return row; })});
+  createDuckDbTable("probe", {probe, probe});
+  createDuckDbTable("build", {build});
+
+  struct Case {
+    core::JoinType joinType;
+    std::string filter;
+    std::string sql;
+  };
+  const std::vector<Case> cases{
+      {core::JoinType::kInner,
+       "",
+       "SELECT probe_id, build_id FROM probe JOIN build ON pk = bk"},
+      {core::JoinType::kLeft,
+       "probe_id % 5 = build_id % 5",
+       "SELECT probe_id, build_id FROM probe LEFT JOIN build ON pk = bk AND probe_id % 5 = build_id % 5"},
+      {core::JoinType::kFull,
+       "probe_id % 5 = build_id % 5",
+       "SELECT probe_id, build_id FROM probe FULL JOIN build ON pk = bk AND probe_id % 5 = build_id % 5"}};
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(testCase.sql);
+    auto idGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+    auto plan = PlanBuilder(idGenerator)
+                    .values({probe}, true)
+                    .hashJoin(
+                        {"pk"},
+                        {"bk"},
+                        PlanBuilder(idGenerator).values({build}).planNode(),
+                        testCase.filter,
+                        {"probe_id", "build_id"},
+                        testCase.joinType)
+                    .planNode();
+    auto spillDirectory = TempDirectoryPath::create();
+    std::mutex mutex;
+    std::condition_variable firstOutputs;
+    std::vector<ContinuePromise> unblock;
+    std::vector<RowVectorPtr> results;
+    auto task = Task::create(
+        "probe-range-two-drivers",
+        core::PlanFragment{plan},
+        0,
+        newSpillQuery(
+            driverExecutor_.get(),
+            {{core::QueryConfig::kSpillWriteBufferSize, "0"},
+             {core::QueryConfig::kSpillNumPartitionBits, "2"},
+             {core::QueryConfig::kMaxSpillFileSize, "1024"},
+             {core::QueryConfig::kPreferredOutputBatchRows, "32"},
+             {core::QueryConfig::kHashJoinSkewedPartitionEnabled, "true"}}),
+        Task::ExecutionMode::kParallel,
+        [&](RowVectorPtr output, ContinueFuture* future, uint32_t) {
+          if (!output) {
+            return BlockingReason::kNotBlocked;
+          }
+          auto copy = BaseVector::create<RowVector>(
+              output->type(), output->size(), pool());
+          copy->copy(output.get(), 0, 0, output->size());
+          std::lock_guard<std::mutex> lock(mutex);
+          results.push_back(std::move(copy));
+          if (unblock.size() == 2) {
+            return BlockingReason::kNotBlocked;
+          }
+          auto [promise, blocked] = makeBoltContinuePromiseContract();
+          unblock.push_back(std::move(promise));
+          *future = std::move(blocked);
+          firstOutputs.notify_one();
+          return BlockingReason::kWaitForConsumer;
+        });
+    task->setSpillDirectory(spillDirectory->path);
+    task->start(2);
+    auto cancelOnFailure =
+        folly::makeGuard([&] { task->requestCancel().wait(); });
+    {
+      std::unique_lock<std::mutex> lock(mutex);
+      ASSERT_TRUE(firstOutputs.wait_for(
+          lock, std::chrono::seconds(10), [&] { return unblock.size() == 2; }));
+    }
+    EXPECT_GT(reclaimTaskMemory(*task), 0);
+    auto bridge = task->getHashJoinBridge(kUngroupedGroupId, plan->id());
+    auto future = ContinueFuture::makeEmpty();
+    auto result = bridge->tableOrFuture(&future);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_TRUE(std::any_of(
+        result->spillPartitionIds.begin(),
+        result->spillPartitionIds.end(),
+        [](const SpillPartitionId& id) { return id.isSubRangePartiton(); }));
+    for (auto& promise : unblock) {
+      promise.setValue();
+    }
+    ASSERT_TRUE(task->taskCompletionFuture().wait(std::chrono::seconds(10)));
+    ASSERT_TRUE(task->isFinished()) << task->errorMessage();
+    cancelOnFailure.dismiss();
+    assertResults(
+        results, plan->outputType(), testCase.sql, duckDbQueryRunner_);
+  }
+}
+
+TEST_F(HashProbeReclaimTest, buildTriggeredRangePartitionSpill) {
+  const std::vector<std::string> output{"probe_id", "build_id"};
+  testRangePartitionProbeSpill(
+      RangeSpillTrigger::kBuildSpill,
+      core::JoinType::kInner,
+      "",
+      output,
+      "SELECT probe_id, build_id FROM probe JOIN build ON pk = bk");
+  testRangePartitionProbeSpill(
+      RangeSpillTrigger::kBuildSpill,
+      core::JoinType::kLeft,
+      "",
+      output,
+      "SELECT probe_id, build_id FROM probe LEFT JOIN build ON pk = bk");
+  testRangePartitionProbeSpill(
+      RangeSpillTrigger::kBuildSpill,
+      core::JoinType::kLeft,
+      "probe_id % 5 = build_id % 5",
+      output,
+      "SELECT probe_id, build_id FROM probe LEFT JOIN build ON pk = bk AND probe_id % 5 = build_id % 5");
+  testRangePartitionProbeSpill(
+      RangeSpillTrigger::kBuildSpill,
+      core::JoinType::kFull,
+      "",
+      output,
+      "SELECT probe_id, build_id FROM probe FULL JOIN build ON pk = bk");
+  testRangePartitionProbeSpill(
+      RangeSpillTrigger::kBuildSpill,
+      core::JoinType::kFull,
+      "probe_id % 5 = build_id % 5",
+      output,
+      "SELECT probe_id, build_id FROM probe FULL JOIN build ON pk = bk AND probe_id % 5 = build_id % 5");
+  testRangePartitionProbeSpill(
+      RangeSpillTrigger::kBuildSpill,
+      core::JoinType::kRight,
+      "",
+      output,
+      "SELECT probe_id, build_id FROM probe RIGHT JOIN build ON pk = bk");
+  testRangePartitionProbeSpill(
+      RangeSpillTrigger::kBuildSpill,
+      core::JoinType::kRight,
+      "probe_id % 5 = build_id % 5",
+      output,
+      "SELECT probe_id, build_id FROM probe RIGHT JOIN build ON pk = bk AND probe_id % 5 = build_id % 5");
+}
+
+TEST_F(HashProbeReclaimTest, bridgeReclaimRangePartitionSpill) {
+  const std::vector<std::string> output{"probe_id", "build_id"};
+  testRangePartitionProbeSpill(
+      RangeSpillTrigger::kBridgeReclaim,
+      core::JoinType::kInner,
+      "",
+      output,
+      "SELECT probe_id, build_id FROM probe JOIN build ON pk = bk");
+  testRangePartitionProbeSpill(
+      RangeSpillTrigger::kBridgeReclaim,
+      core::JoinType::kLeft,
+      "probe_id % 5 = build_id % 5",
+      output,
+      "SELECT probe_id, build_id FROM probe LEFT JOIN build ON pk = bk AND probe_id % 5 = build_id % 5");
+  testRangePartitionProbeSpill(
+      RangeSpillTrigger::kBridgeReclaim,
+      core::JoinType::kFull,
+      "probe_id % 5 = build_id % 5",
+      output,
+      "SELECT probe_id, build_id FROM probe FULL JOIN build ON pk = bk AND probe_id % 5 = build_id % 5");
+  testRangePartitionProbeSpill(
+      RangeSpillTrigger::kBridgeReclaim,
+      core::JoinType::kRight,
+      "probe_id % 5 = build_id % 5",
+      output,
+      "SELECT probe_id, build_id FROM probe RIGHT JOIN build ON pk = bk AND probe_id % 5 = build_id % 5");
 }
 
 TEST_F(HashProbeReclaimTest, publishedTablePreservesAllMatchesAndRecordsStats) {

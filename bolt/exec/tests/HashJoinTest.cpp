@@ -8854,6 +8854,183 @@ TEST_F(HashJoinTest, reuseHashTable) {
 #endif
 }
 
+TEST_F(HashJoinTest, reusedHashTableDisablesSpill) {
+  // Build once (Gluten production path): reusableHashTable is set while
+  // useHashTableCache remains false.
+  std::vector<RowVectorPtr> probeVectors = makeBatches(1, [&](int32_t) {
+    return makeRowVector({"t_0"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  });
+  std::vector<RowVectorPtr> buildVectors = makeBatches(1, [&](int32_t) {
+    return makeRowVector({"u_0"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  });
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", buildVectors);
+
+  std::vector<std::unique_ptr<VectorHasher>> hashers;
+  hashers.push_back(std::make_unique<VectorHasher>(BIGINT(), 0));
+  std::shared_ptr<BaseHashTable> table = HashTable<false>::createForJoin(
+      std::move(hashers),
+      {}, /*dependentTypes*/
+      true /*allowDuplicates*/,
+      true /*hasProbedFlag*/,
+      BaseHashTable::HashMode::kArray,
+      1 /*minTableSizeForParallelJoinBuild*/,
+      pool(),
+      true);
+  auto rowContainer = table->rows();
+  auto nextOffset = rowContainer->nextOffset();
+  SelectivityVector rows(buildVectors[0]->size());
+  DecodedVector decoded(*buildVectors[0]->childAt(0), rows);
+  for (auto i = 0; i < buildVectors[0]->size(); ++i) {
+    auto* row = rowContainer->newRow();
+    if (nextOffset) {
+      *reinterpret_cast<char**>(row + nextOffset) = nullptr;
+    }
+    rowContainer->store(decoded, i, row, 0);
+  }
+  table->prepareJoinTable(
+      {}, nullptr, false, BaseHashTable::kNoSpillInputStartPartitionBit);
+  auto opaqueSharedHashTable = std::shared_ptr<core::OpaqueHashTable>(
+      table, reinterpret_cast<core::OpaqueHashTable*>(table.get()));
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto probeNode = PlanBuilder(planNodeIdGenerator, pool_.get())
+                       .values(probeVectors)
+                       .planNode();
+  auto buildNode = PlanBuilder(planNodeIdGenerator, pool_.get())
+                       .values(buildVectors)
+                       .planNode();
+  auto joinNode = std::make_shared<core::HashJoinNode>(
+      "reused_hash_table_spill_disabled_join",
+      core::JoinType::kInner,
+      false /*nullAware*/,
+      std::vector<core::FieldAccessTypedExprPtr>{
+          std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "t_0")},
+      std::vector<core::FieldAccessTypedExprPtr>{
+          std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "u_0")},
+      nullptr /*filter*/,
+      probeNode,
+      buildNode,
+      ROW({"t_0", "u_0"}, {BIGINT(), BIGINT()}),
+      false /*useHashTableCache*/,
+      false /*joinHasNullKeys*/,
+      opaqueSharedHashTable);
+
+  std::unordered_map<std::string, std::string> spillConfigs{
+      {core::QueryConfig::kSpillEnabled, "true"},
+      {core::QueryConfig::kJoinSpillEnabled, "true"}};
+  EXPECT_FALSE(joinNode->canSpill(
+      core::QueryConfig{std::unordered_map<std::string, std::string>{
+          {core::QueryConfig::kSpillEnabled, "true"},
+          {core::QueryConfig::kJoinSpillEnabled, "true"}}}));
+  auto cacheOnlyJoinNode = std::make_shared<core::HashJoinNode>(
+      "cached_hash_table_spill_disabled_join",
+      core::JoinType::kInner,
+      false /*nullAware*/,
+      std::vector<core::FieldAccessTypedExprPtr>{
+          std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "t_0")},
+      std::vector<core::FieldAccessTypedExprPtr>{
+          std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "u_0")},
+      nullptr /*filter*/,
+      probeNode,
+      buildNode,
+      ROW({"t_0", "u_0"}, {BIGINT(), BIGINT()}),
+      true /*useHashTableCache*/,
+      false /*joinHasNullKeys*/,
+      nullptr);
+  EXPECT_FALSE(cacheOnlyJoinNode->canSpill(
+      core::QueryConfig{std::unordered_map<std::string, std::string>{
+          {core::QueryConfig::kSpillEnabled, "true"},
+          {core::QueryConfig::kJoinSpillEnabled, "true"}}}));
+  auto queryPool = memory::memoryManager()->addRootPool(
+      "", memory::kMaxMemory, memory::MemoryReclaimer::create());
+  auto queryCtx = core::QueryCtx::create(
+      nullptr,
+      core::QueryConfig{std::move(spillConfigs)},
+      {},
+      nullptr,
+      std::move(queryPool));
+  auto spillDirectory = TempDirectoryPath::create();
+
+  CursorParameters params;
+  params.planNode = joinNode;
+  params.serialExecution = true;
+  params.spillDirectory = spillDirectory->path;
+  params.queryCtx = queryCtx;
+  auto cursor = TaskCursor::create(params);
+  const auto& task = cursor->task();
+
+  bool foundBuild = false;
+  bool foundProbe = false;
+  task->testingVisitDrivers([&](Driver* driver) {
+    auto* op = driver->findOperator(joinNode->id());
+    if (op == nullptr) {
+      return;
+    }
+    if (op->operatorType() == "HashBuild") {
+      foundBuild = true;
+      EXPECT_FALSE(op->canReclaim());
+    } else if (op->operatorType() == "HashProbe") {
+      foundProbe = true;
+      EXPECT_FALSE(op->canReclaim());
+    }
+  });
+  EXPECT_TRUE(foundBuild);
+  EXPECT_TRUE(foundProbe);
+
+  {
+    std::vector<RowVectorPtr> results;
+    while (cursor->moveNext()) {
+      results.push_back(cursor->current());
+    }
+    assertResults(
+        results,
+        joinNode->outputType(),
+        "SELECT t.t_0, u.u_0 FROM t, u WHERE t.t_0 = u.u_0",
+        duckDbQueryRunner_);
+  }
+  cursor.reset();
+  waitForAllTasksToBeDeleted();
+}
+
+TEST_F(HashJoinTest, nullAwareLeftSemiProjectWithFilterDisablesSpill) {
+  auto probeVectors = makeBatches(1, [&](int32_t) {
+    return makeRowVector({"t_0"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  });
+  auto buildVectors = makeBatches(1, [&](int32_t) {
+    return makeRowVector({"u_0"}, {makeFlatVector<int64_t>({1, 2, 3})});
+  });
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan = PlanBuilder(planNodeIdGenerator, pool_.get())
+                  .values(probeVectors)
+                  .hashJoin(
+                      {"t_0"},
+                      {"u_0"},
+                      PlanBuilder(planNodeIdGenerator, pool_.get())
+                          .values(buildVectors)
+                          .planNode(),
+                      "t_0 = u_0",
+                      {"t_0", "match"},
+                      core::JoinType::kLeftSemiProject,
+                      /*nullAware=*/true)
+                  .planNode();
+  auto joinNode = std::dynamic_pointer_cast<const core::HashJoinNode>(plan);
+  ASSERT_NE(joinNode, nullptr);
+  EXPECT_FALSE(joinNode->canSpill(
+      core::QueryConfig{std::unordered_map<std::string, std::string>{
+          {core::QueryConfig::kSpillEnabled, "true"},
+          {core::QueryConfig::kJoinSpillEnabled, "true"}}}));
+  const auto expected = makeRowVector(
+      {"t_0", "match"},
+      {makeFlatVector<int64_t>({1, 2, 3}),
+       makeFlatVector<bool>({true, true, true})});
+  auto task = AssertQueryBuilder(joinNode, duckDbQueryRunner_)
+                  .config(core::QueryConfig::kSpillEnabled, "true")
+                  .config(core::QueryConfig::kJoinSpillEnabled, "true")
+                  .assertResults(expected);
+  EXPECT_EQ(toPlanStats(task->taskStats()).at(joinNode->id()).spilledBytes, 0);
+}
+
 TEST_F(HashJoinTest, reuseHashTableRightSemiProjectNotSupported) {
   auto buildVectors = makeBatches(1, [&](int32_t) {
     return makeRowVector(
