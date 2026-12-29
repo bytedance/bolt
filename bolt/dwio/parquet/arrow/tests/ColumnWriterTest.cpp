@@ -2429,6 +2429,112 @@ TEST_F(
   writer->Close();
 }
 
+TEST(TestColumnWriter, AdaptiveIntegerFallbackWithOnlyOneDataPage) {
+  constexpr int64_t values[] = {0, 1, 2, 3, 4, 5, 6, 7};
+  constexpr int64_t kCount = std::size(values);
+  for (const int64_t page_size :
+       {7 * int64_t{sizeof(int64_t)}, int64_t{1} << 20}) {
+    // Exercise both a page just over the target and one flushed only on Close.
+    auto sink = CreateOutputStream();
+    auto schema = std::static_pointer_cast<GroupNode>(GroupNode::Make(
+        "schema",
+        Repetition::REQUIRED,
+        {schema::Int64("value", Repetition::REQUIRED)}));
+    auto properties = WriterProperties::Builder()
+                          .enable_adaptive_dictionary_fallback(true)
+                          ->write_batch_size(kCount)
+                          ->data_pagesize(page_size)
+                          ->build();
+    auto file_writer = ParquetFileWriter::Open(sink, schema, properties);
+    auto* writer =
+        static_cast<Int64Writer*>(file_writer->AppendRowGroup()->NextColumn());
+    writer->WriteBatch(kCount, nullptr, nullptr, values);
+    file_writer->Close();
+
+    ASSERT_OK_AND_ASSIGN(auto buffer, sink->Finish());
+    auto file_reader = ParquetFileReader::Open(
+        std::make_shared<::arrow::io::BufferReader>(buffer));
+    auto row_group = file_reader->RowGroup(0);
+    EXPECT_FALSE(row_group->metadata()->ColumnChunk(0)->has_dictionary_page());
+    auto pages = row_group->GetColumnPageReader(0);
+    auto page = pages->NextPage();
+    ASSERT_NE(nullptr, page);
+    ASSERT_EQ(PageType::DATA_PAGE, page->type());
+    EXPECT_EQ(Encoding::PLAIN, static_cast<DataPageV1&>(*page).encoding());
+    EXPECT_EQ(nullptr, pages->NextPage());
+  }
+}
+
+TEST(TestColumnWriter, DeferOversizedIntegerDictionaryReplayToNextRow) {
+  constexpr int32_t kRepeatedValues = 64;
+  constexpr int64_t kCommon = 42;
+  constexpr int64_t kUncommon = 37;
+  const std::vector<int64_t> values(kRepeatedValues, kCommon);
+  const std::vector<int16_t> definitions(kRepeatedValues, 1);
+  std::vector<int16_t> repetitions(kRepeatedValues, 1);
+  repetitions[0] = 0;
+
+  auto sink = CreateOutputStream();
+  auto schema = std::static_pointer_cast<GroupNode>(GroupNode::Make(
+      "schema",
+      Repetition::REQUIRED,
+      {schema::Int64("value", Repetition::REPEATED)}));
+  auto properties = WriterProperties::Builder()
+                        .enable_adaptive_dictionary_fallback(true)
+                        ->write_batch_size(8)
+                        ->data_page_version(ParquetDataPageVersion::V2)
+                        ->data_pagesize(128)
+                        ->dictionary_pagesize_limit(2 * sizeof(int64_t))
+                        ->build();
+  auto file_writer = ParquetFileWriter::Open(sink, schema, properties);
+  auto* writer =
+      static_cast<Int64Writer*>(file_writer->AppendRowGroup()->NextColumn());
+  writer->WriteBatch(
+      kRepeatedValues, definitions.data(), repetitions.data(), values.data());
+  // Cross the dictionary threshold in the middle of the oversized record.
+  writer->WriteBatch(1, &definitions[0], &repetitions[1], &kUncommon);
+  writer->WriteBatch(1, &definitions[0], &repetitions[0], &kCommon);
+  file_writer->Close();
+
+  ASSERT_OK_AND_ASSIGN(auto buffer, sink->Finish());
+  auto file_reader = ParquetFileReader::Open(
+      std::make_shared<::arrow::io::BufferReader>(buffer));
+  auto row_group = file_reader->RowGroup(0);
+  auto pages = row_group->GetColumnPageReader(0);
+  auto dictionary = pages->NextPage();
+  ASSERT_NE(nullptr, dictionary);
+  EXPECT_EQ(PageType::DICTIONARY_PAGE, dictionary->type());
+  auto first = pages->NextPage();
+  ASSERT_NE(nullptr, first);
+  ASSERT_EQ(PageType::DATA_PAGE_V2, first->type());
+  const auto& first_data = static_cast<const DataPageV2&>(*first);
+  EXPECT_EQ(1, first_data.num_rows());
+  EXPECT_EQ(kRepeatedValues + 1, first_data.num_values());
+  EXPECT_EQ(Encoding::RLE_DICTIONARY, first_data.encoding());
+  auto second = pages->NextPage();
+  ASSERT_NE(nullptr, second);
+  ASSERT_EQ(PageType::DATA_PAGE_V2, second->type());
+  EXPECT_EQ(
+      Encoding::PLAIN, static_cast<const DataPageV2&>(*second).encoding());
+  EXPECT_EQ(nullptr, pages->NextPage());
+
+  auto reader = std::static_pointer_cast<Int64Reader>(row_group->Column(0));
+  for (int32_t i = 0; i < kRepeatedValues + 2; ++i) {
+    int64_t value;
+    int16_t definition;
+    int16_t repetition;
+    int64_t values_read = 0;
+    ASSERT_EQ(
+        1,
+        reader->ReadBatch(1, &definition, &repetition, &value, &values_read));
+    ASSERT_EQ(1, values_read);
+    EXPECT_EQ(1, definition);
+    EXPECT_EQ(i == 0 || i == kRepeatedValues + 1 ? 0 : 1, repetition);
+    EXPECT_EQ(i == kRepeatedValues ? kUncommon : kCommon, value);
+  }
+  EXPECT_FALSE(reader->HasNext());
+}
+
 TEST(TestColumnWriter, AllNullOptionalColumnRespectsMaxRowsPerPage) {
   constexpr int64_t kNumRows = 10;
   constexpr int64_t kMaxRowsPerPage = 3;

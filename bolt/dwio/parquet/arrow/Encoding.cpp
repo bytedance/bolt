@@ -647,6 +647,15 @@ class DictEncoderImpl : public EncoderImpl, virtual public DictEncoder<DType> {
   }
 
   int WriteIndices(uint8_t* buffer, int buffer_len) override {
+    const int size = EncodeIndices(buffer, buffer_len);
+    if (size >= 0) {
+      ClearIndices();
+    }
+    return size;
+  }
+
+ private:
+  int EncodeIndices(uint8_t* buffer, int buffer_len) const {
     // Write bit width in first byte
     *buffer = static_cast<uint8_t>(bit_width());
     ++buffer;
@@ -660,10 +669,10 @@ class DictEncoderImpl : public EncoderImpl, virtual public DictEncoder<DType> {
     }
     encoder.Flush();
 
-    ClearIndices();
     return kDataPageBitWidthBytes + encoder.len();
   }
 
+ public:
   void set_type_length(int type_length) {
     this->type_length_ = type_length;
   }
@@ -758,12 +767,53 @@ class DictEncoderImpl : public EncoderImpl, virtual public DictEncoder<DType> {
   }
 
   std::shared_ptr<::arrow::Buffer> FlushValues() override {
-    std::shared_ptr<ResizableBuffer> buffer =
-        AllocateBuffer(this->pool_, EstimatedDataEncodedSize());
-    int result_size = WriteIndices(
-        buffer->mutable_data(), static_cast<int>(EstimatedDataEncodedSize()));
-    PARQUET_THROW_NOT_OK(buffer->Resize(result_size, false));
-    return std::move(buffer);
+    auto buffer = EncodeBufferedIndices();
+    ClearIndices();
+    return buffer;
+  }
+
+  int64_t num_buffered_indices() const override {
+    return buffered_indices_.size();
+  }
+
+  std::shared_ptr<::arrow::Buffer> FlushIndicesIfSmaller(
+      int64_t limit) override {
+    if (limit <= 0) {
+      return nullptr;
+    }
+    auto buffer = EncodeBufferedIndices();
+    if (buffer->size() >= limit) {
+      return nullptr;
+    }
+    ClearIndices();
+    return buffer;
+  }
+
+  void ReplayValues(TypedEncoder<DType>& encoder) override {
+    if constexpr (
+        DType::type_num == Type::INT32 || DType::type_num == Type::INT64) {
+      if (buffered_indices_.empty()) {
+        return;
+      }
+      ArrowPoolVector<T> dictionary{::arrow::stl::allocator<T>(this->pool_)};
+      dictionary.resize(num_entries());
+      memo_table_.CopyValues(0, dictionary.data());
+
+      ArrowPoolVector<T> batch{::arrow::stl::allocator<T>(this->pool_)};
+      batch.resize(std::min<size_t>(buffered_indices_.size(), 1024));
+      for (size_t offset = 0; offset < buffered_indices_.size();
+           offset += batch.size()) {
+        const size_t size =
+            std::min(batch.size(), buffered_indices_.size() - offset);
+        for (size_t i = 0; i < size; ++i) {
+          batch[i] = dictionary[buffered_indices_[offset + i]];
+        }
+        encoder.Put(batch.data(), static_cast<int>(size));
+      }
+      ClearIndices();
+    } else {
+      throw ParquetException("Dictionary replay requires INT32 or INT64");
+    }
   }
 
   /// Writes out the encoded dictionary to buffer. buffer must be preallocated
@@ -776,6 +826,18 @@ class DictEncoderImpl : public EncoderImpl, virtual public DictEncoder<DType> {
   }
 
  private:
+  std::shared_ptr<::arrow::Buffer> EncodeBufferedIndices() {
+    const int64_t size = EstimatedDataEncodedSize();
+    if (size <= 0 || size > std::numeric_limits<int32_t>::max()) {
+      throw ParquetException("Dictionary index buffer exceeds int32 size");
+    }
+    auto buffer = AllocateBuffer(this->pool_, size);
+    const int encoded_size =
+        EncodeIndices(buffer->mutable_data(), static_cast<int>(size));
+    PARQUET_THROW_NOT_OK(buffer->Resize(encoded_size, false));
+    return buffer;
+  }
+
   /// Clears all the indices (but leaves the dictionary).
   void ClearIndices() {
     buffered_indices_.clear();

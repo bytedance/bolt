@@ -151,6 +151,8 @@ std::shared_ptr<WriterProperties::Builder> getArrowParquetWriterOptionsBuilder(
   auto builder = std::make_shared<WriterProperties::Builder>();
   WriterProperties::Builder* properties = builder.get();
   properties->memory_pool(arrowPool);
+  properties->enable_adaptive_dictionary_fallback(
+      options.enableAdaptiveDictionaryFallback);
   if (!options.enableDictionary) {
     properties = properties->disable_dictionary();
   }

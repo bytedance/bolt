@@ -1130,6 +1130,65 @@ TEST_F(ParquetWriterTest, columnPageSize) {
   ASSERT_EQ(4, chunk2PageEncodingStats[0].count); // data page num
 }
 
+TEST_F(ParquetWriterTest, adaptiveIntegerDictionaryFallback) {
+  constexpr int32_t kRows = 96;
+  constexpr int32_t kRowsPerPage = 32;
+  auto data = makeRowVector({
+      makeFlatVector<int64_t>(
+          kRows,
+          [](auto row) { return row == kRowsPerPage - 1 ? row - 1 : row; }),
+      makeFlatVector<int64_t>(
+          kRows, [](auto row) { return row < kRowsPerPage ? -1 : row; }),
+      makeArrayVector<int32_t>(
+          kRows,
+          [](auto) { return 1; },
+          [](auto i) { return i; },
+          nullptr,
+          [](auto i) { return i % 5 == 0; }),
+      makeNullConstant(TypeKind::BIGINT, kRows),
+      makeFlatVector<double>(kRows, [](auto row) { return row; }),
+  });
+  const auto schema = asRowType(data->type());
+  for (const auto pageVersion :
+       {vp::arrow::ParquetDataPageVersion::V1,
+        vp::arrow::ParquetDataPageVersion::V2}) {
+    for (const bool adaptive : {false, true}) {
+      auto sink = std::make_unique<MemorySink>(
+          1 << 20, dwio::common::FileSink::Options{.pool = leafPool_.get()});
+      auto* sinkPtr = sink.get();
+      vp::WriterOptions options{};
+      options.memoryPool = leafPool_.get();
+      options.enableAdaptiveDictionaryFallback = adaptive;
+      options.maxRowsPerDataPage = kRowsPerPage;
+      options.columnDictionaryPageSizeLimitMap[schema->nameOf(1)] = 32;
+      options.dataPageVersion = pageVersion;
+      vp::Writer writer(
+          std::move(sink),
+          options,
+          rootPool_,
+          ::arrow::default_memory_pool(),
+          schema);
+      writer.write(data);
+      writer.close();
+
+      auto reader = createReaderInMemory(
+          *sinkPtr, dwio::common::ReaderOptions{leafPool_.get()});
+      auto group = reader->fileMetaData().rowGroup(0);
+      for (auto column : {0, 2, 3}) {
+        const auto stats = group.columnChunk(column).pageEncodingStats();
+        ASSERT_EQ(adaptive ? 1 : 2, stats.size());
+        if (adaptive) {
+          EXPECT_EQ(vp::thrift::Encoding::PLAIN, stats[0].encoding);
+        }
+      }
+      EXPECT_EQ(3, group.columnChunk(1).pageEncodingStats().size());
+      EXPECT_EQ(2, group.columnChunk(4).pageEncodingStats().size());
+      auto rowReader = createRowReaderWithSchema(std::move(reader), schema);
+      assertReadWithReaderAndExpected(schema, *rowReader, data, *leafPool_);
+    }
+  }
+}
+
 TEST_F(ParquetWriterTest, byteArrayPlainEncodingRespectsDataPageSize) {
   std::string c0{"c0"};
   auto schema = ROW({c0}, {VARCHAR()});

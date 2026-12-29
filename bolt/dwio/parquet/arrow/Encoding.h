@@ -245,6 +245,15 @@ class DictEncoder : virtual public TypedEncoder<DType> {
   /// bytes. Use EstimatedDataEncodedSize() to size buffer.
   virtual int WriteIndices(uint8_t* buffer, int buffer_len) = 0;
 
+  virtual int64_t num_buffered_indices() const = 0;
+
+  // Consume the indices only if their actual encoded size is below the limit.
+  virtual std::shared_ptr<::arrow::Buffer> FlushIndicesIfSmaller(
+      int64_t limit) = 0;
+
+  // Replay the buffered INT32 or INT64 values in order and consume the indices.
+  virtual void ReplayValues(TypedEncoder<DType>& encoder) = 0;
+
   virtual int64_t dict_encoded_size() const = 0;
 
   virtual int bit_width() const = 0;

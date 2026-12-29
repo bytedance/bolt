@@ -211,6 +211,8 @@ struct WriterOptions {
   int32_t threadPoolSize = 0;
   // Encode known contiguous definition and repetition levels in bulk.
   bool enableLevelRunOptimization = true;
+  // Consider switching INT32 and INT64 columns to PLAIN on their first page.
+  bool enableAdaptiveDictionaryFallback = false;
 
   std::shared_ptr<arrow::WriterProperties::Builder> getWriterPropertiesBuilder(
       arrow::MemoryPool* arrowPool) const;

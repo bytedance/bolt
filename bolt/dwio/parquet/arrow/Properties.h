@@ -519,6 +519,12 @@ class PARQUET_EXPORT WriterProperties {
       return this;
     }
 
+    /// Consider PLAIN encoding for the first data page of INT32/INT64 columns.
+    Builder* enable_adaptive_dictionary_fallback(bool enabled) {
+      adaptive_dictionary_fallback_enabled_ = enabled;
+      return this;
+    }
+
     /// Specify the data page version.
     /// Default V1.
     Builder* data_page_version(ParquetDataPageVersion data_page_version) {
@@ -904,6 +910,7 @@ class PARQUET_EXPORT WriterProperties {
           column_properties,
           data_page_version_,
           store_decimal_as_integer_,
+          adaptive_dictionary_fallback_enabled_,
           std::move(sorting_columns_),
           std::move(writerMetrics_)));
     }
@@ -919,6 +926,7 @@ class PARQUET_EXPORT WriterProperties {
     std::string created_by_;
     bool store_decimal_as_integer_;
     bool page_checksum_enabled_;
+    bool adaptive_dictionary_fallback_enabled_{false};
 
     std::shared_ptr<FileEncryptionProperties> file_encryption_properties_;
 
@@ -973,6 +981,10 @@ class PARQUET_EXPORT WriterProperties {
 
   inline bool store_decimal_as_integer() const {
     return store_decimal_as_integer_;
+  }
+
+  bool adaptive_dictionary_fallback_enabled() const {
+    return adaptive_dictionary_fallback_enabled_;
   }
 
   inline bool page_checksum_enabled() const {
@@ -1108,6 +1120,7 @@ class PARQUET_EXPORT WriterProperties {
           column_properties,
       ParquetDataPageVersion data_page_version,
       bool store_short_decimal_as_integer,
+      bool adaptive_dictionary_fallback_enabled,
       std::vector<SortingColumn> sorting_columns,
       std::shared_ptr<WriterMetricsCollector> writerMetrics)
       : pool_(pool),
@@ -1120,6 +1133,8 @@ class PARQUET_EXPORT WriterProperties {
         parquet_created_by_(created_by),
         store_decimal_as_integer_(store_short_decimal_as_integer),
         page_checksum_enabled_(page_write_checksum_enabled),
+        adaptive_dictionary_fallback_enabled_(
+            adaptive_dictionary_fallback_enabled),
         file_encryption_properties_(file_encryption_properties),
         sorting_columns_(std::move(sorting_columns)),
         default_column_properties_(default_column_properties),
@@ -1138,6 +1153,7 @@ class PARQUET_EXPORT WriterProperties {
   std::string parquet_created_by_;
   bool store_decimal_as_integer_;
   bool page_checksum_enabled_;
+  bool adaptive_dictionary_fallback_enabled_;
 
   std::shared_ptr<FileEncryptionProperties> file_encryption_properties_;
 
