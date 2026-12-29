@@ -194,7 +194,9 @@ void BufferedFile::copyFrom(
   if (srcOffset < src.flushedEnd_) {
     uint64_t onFd = std::min(bytes, src.flushedEnd_ - srcOffset);
     bytes -= onFd;
-#ifdef __linux__
+    // Older glibc headers lack copy_file_range. Use the pread path below.
+#if defined(__linux__) && \
+    (!defined(__GLIBC__) || __GLIBC__ * 100 + __GLIBC_MINOR__ >= 227)
     if (onFd >= kCopyFileRangeMinBytes) {
       flush(writeTimeNs);
       while (onFd > 0) {
