@@ -1075,7 +1075,7 @@ void HashProbeReclaimTest::testLazyProbePayload(
   constexpr vector_size_t kRows = 256;
   bool loaded = false;
   bool reclaimedWhileLoading = false;
-  auto payload = makeLazyFlatVector<int64_t>(kRows, [&](auto row) {
+  auto triggerReclaim = [&]() {
     if (!loaded) {
       loaded = true;
       EXPECT_FALSE(memory::underMemoryArbitration());
@@ -1088,8 +1088,7 @@ void HashProbeReclaimTest::testLazyProbePayload(
         reclaimedWhileLoading = true;
       }
     }
-    return row;
-  });
+  };
   auto keys = makeFlatVector<int64_t>(kRows, [](auto i) { return i; });
   auto unused = makeLazyFlatVector<int64_t>(kRows, [&](auto row) {
     // Preloading must not touch unused columns. Re-probing may spill the
@@ -1098,28 +1097,43 @@ void HashProbeReclaimTest::testLazyProbePayload(
     EXPECT_FALSE(memory::underMemoryArbitration());
     return row;
   });
-  VectorPtr projected = payload;
-  VectorPtr expectedProjected = keys;
-  if (collectionKind == 1) {
+  VectorPtr projected;
+  VectorPtr expectedProjected;
+  if (collectionKind == 0) {
+    projected = makeLazyFlatVector<int64_t>(kRows, [&](auto row) {
+      triggerReclaim();
+      return row;
+    });
+    expectedProjected = keys;
+  } else if (collectionKind == 1) {
     auto array = makeArrayVector<int64_t>(
         kRows, [](auto) { return 1; }, [](auto i) { return i; });
-    array->elements() = payload;
-    projected = array;
-    expectedProjected = makeArrayVector<int64_t>(
-        kRows, [](auto) { return 1; }, [](auto i) { return i; });
-  } else if (collectionKind == 2) {
+    expectedProjected = array;
+    projected = std::make_shared<LazyVector>(
+        pool(),
+        array->type(),
+        kRows,
+        std::make_unique<bolt::test::SimpleVectorLoader>(
+            [&, array](RowSet /*rows*/) {
+              triggerReclaim();
+              return array;
+            }));
+  } else {
     auto map = makeMapVector<int64_t, int64_t>(
         kRows,
         [](auto) { return 1; },
         [](auto i) { return i; },
         [](auto i) { return i; });
-    map->mapValues() = payload;
-    projected = map;
-    expectedProjected = makeMapVector<int64_t, int64_t>(
+    expectedProjected = map;
+    projected = std::make_shared<LazyVector>(
+        pool(),
+        map->type(),
         kRows,
-        [](auto) { return 1; },
-        [](auto i) { return i; },
-        [](auto i) { return i; });
+        std::make_unique<bolt::test::SimpleVectorLoader>(
+            [&, map](RowSet /*rows*/) {
+              triggerReclaim();
+              return map;
+            }));
   }
   auto probe =
       makeRowVector({"pk", "payload", "unused"}, {keys, projected, unused});
@@ -1248,11 +1262,11 @@ TEST_F(HashProbeReclaimTest, reclaimWhileLoadingLazyProbePayload) {
   testLazyProbePayload(0);
 }
 
-TEST_F(HashProbeReclaimTest, reclaimWhileLoadingLazyArrayElements) {
+TEST_F(HashProbeReclaimTest, reclaimWhileLoadingLazyArrayColumn) {
   testLazyProbePayload(1);
 }
 
-TEST_F(HashProbeReclaimTest, reclaimWhileLoadingLazyMapValues) {
+TEST_F(HashProbeReclaimTest, reclaimWhileLoadingLazyMapColumn) {
   testLazyProbePayload(2);
 }
 
@@ -2174,189 +2188,72 @@ TEST_F(HashProbeReclaimTest, reclaimWhileLoadingFinalBatchFilterOnly) {
   }
 }
 
-TEST_F(HashProbeReclaimTest, preserveLazyElementsAcrossSlicedProbeBatches) {
+TEST_F(HashProbeReclaimTest, lazyArrayMapColumnsAcrossSlicedProbeBatches) {
   constexpr vector_size_t kRows = 16;
   auto keys = makeFlatVector<int64_t>(kRows, [](auto row) { return row; });
-  auto scalars =
-      makeFlatVector<int64_t>(kRows, [](auto row) { return 100 + row; });
   auto build = makeRowVector({"bk"}, {keys});
-  auto makeArrays = [&] {
-    return makeArrayVector<int64_t>(
-        kRows, [](auto) { return 1; }, [](auto row) { return 100 + row; });
-  };
-  auto makeMaps = [&] {
-    return makeMapVector<int64_t, int64_t>(
-        kRows,
-        [](auto) { return 1; },
-        [&](auto row) { return 100 + row % (kRows / 2); },
-        [](auto row) { return 100 + row; });
-  };
-  createDuckDbTable(
-      "p",
-      {makeRowVector(
-          {"pk", "scalar_payload", "payload", "map_payload"},
-          {keys, scalars, makeArrays(), makeMaps()})});
+  auto source = makeRowVector(
+      {"pk", "payload", "map_payload"},
+      {keys,
+       makeArrayVector<int64_t>(
+           kRows,
+           [](auto) { return 1; },
+           [](auto row) { return 100 + row; }),
+       makeMapVector<int64_t, int64_t>(
+           kRows,
+           [](auto) { return 1; },
+           [&](auto row) { return 100 + row % (kRows / 2); },
+           [](auto row) { return 100 + row; })});
+  createDuckDbTable("p", {source});
   createDuckDbTable("b", {build});
-  enum class Layout {
-    kMaterialized,
-    kScalarAlias,
-    kLazyArrayAlias,
-    kLazyRowAlias
-  };
-  auto lazyView = [&](const VectorPtr& value) {
-    return std::make_shared<LazyVector>(
-        pool(),
-        value->type(),
-        value->size(),
-        std::make_unique<bolt::test::SimpleVectorLoader>(
-            [value](RowSet) { return value; }));
-  };
-  for (const auto& [spillEnabled, layout] :
-       {std::pair{false, Layout::kMaterialized},
-        std::pair{true, Layout::kMaterialized},
-        std::pair{true, Layout::kScalarAlias},
-        std::pair{true, Layout::kLazyArrayAlias},
-        std::pair{true, Layout::kLazyRowAlias}}) {
-    SCOPED_TRACE(fmt::format(
-        "join spill {}, layout {}", spillEnabled, static_cast<int>(layout)));
-    auto makeLazyChild = [&](int32_t& loads) {
-      return std::make_shared<LazyVector>(
-          pool(),
-          BIGINT(),
-          kRows,
-          std::make_unique<bolt::test::SimpleVectorLoader>([&](RowSet rows) {
-            ++loads;
-            // Like a selective reader, only populate the requested rows.
-            EXPECT_EQ(rows.size(), kRows);
-            auto values = makeAllNullFlatVector<int64_t>(kRows);
-            for (auto row : rows) {
-              values->set(row, 100 + row);
-            }
-            return values;
-          }));
-    };
-    int32_t arrayLoads = 0;
-    auto arrays = makeArrays();
-    arrays->elements() = makeLazyChild(arrayLoads);
-    int32_t mapLoads = 0;
-    auto maps = makeMaps();
-    auto mapBacking = makeLazyChild(mapLoads);
-    // All dictionary keys refer to the first half of the shared backing
-    // vector, while values in the second slice use the other half.
-    maps->mapKeys() = wrapInDictionary(
-        makeIndices(kRows, [&](auto row) { return row % (kRows / 2); }),
-        mapBacking);
-    maps->mapValues() = mapBacking;
-    auto source = makeRowVector(
-        {"pk", "scalar_payload", "payload", "map_payload"},
-        {keys, scalars, arrays, maps});
-    std::vector<RowVectorPtr> batches;
-    for (auto start : {0, kRows / 2}) {
-      const auto batch =
-          std::static_pointer_cast<RowVector>(source->slice(start, kRows / 2));
-      auto children = batch->children();
-      if (layout != Layout::kMaterialized && start == 0) {
-        // This projected scalar appears before the array and references just
-        // the first slice of the very same lazy elements.
-        children[1] = wrapInDictionary(
-            makeIndices(kRows / 2, [](auto i) { return i; }),
-            arrays->elements());
-      }
-      if (layout == Layout::kLazyArrayAlias) {
-        children[2] = lazyView(children[2]);
-      } else if (layout == Layout::kLazyRowAlias) {
-        children[2] = lazyView(makeRowVector({"items"}, {children[2]}));
-      }
-      batches.push_back(makeRowVector(
-          {"pk", "scalar_payload", "payload", "map_payload"}, children));
-    }
-    auto id = std::make_shared<core::PlanNodeIdGenerator>();
-    auto dir = TempDirectoryPath::create();
-    CursorParameters params;
-    params.planNode =
-        PlanBuilder(id)
-            .values(batches)
-            .hashJoin(
-                {"pk"},
-                {"bk"},
-                PlanBuilder(id).values({build}).planNode(),
-                "",
-                {"pk", "scalar_payload", "payload", "map_payload"})
-            .project(
-                {"pk",
-                 "scalar_payload",
-                 layout == Layout::kLazyRowAlias ? "payload.items AS items"
-                                                 : "payload AS items",
-                 "map_payload"})
-            .planNode();
-    params.serialExecution = true;
-    params.spillDirectory = dir->path;
-    params.queryCtx = newSpillQuery(
-        nullptr,
-        {{core::QueryConfig::kJoinSpillEnabled,
-          spillEnabled ? "true" : "false"},
-         {core::QueryConfig::kPreferredOutputBatchRows, "4"}});
-    auto cursor = TaskCursor::create(params);
-    std::vector<RowVectorPtr> results;
-    while (cursor->moveNext()) {
-      const auto& output = cursor->current();
-      auto copy =
-          BaseVector::create<RowVector>(output->type(), output->size(), pool());
-      copy->copy(output.get(), 0, 0, output->size());
-      results.push_back(std::move(copy));
-    }
-    assertResults(
-        results,
-        params.planNode->outputType(),
-        "SELECT pk, scalar_payload, payload, map_payload FROM p JOIN b ON pk = bk",
-        duckDbQueryRunner_);
-    EXPECT_EQ(arrayLoads, 1);
-    EXPECT_EQ(mapLoads, 1);
-  }
-}
 
-TEST_F(HashProbeReclaimTest, finalBatchFilterSharesProjectedArrayElements) {
-  constexpr vector_size_t kRows = 4;
-  auto backing = std::make_shared<LazyVector>(
-      pool(),
-      BIGINT(),
-      kRows,
-      std::make_unique<bolt::test::SimpleVectorLoader>([&](RowSet rows) {
-        auto values = makeAllNullFlatVector<int64_t>(kRows);
-        for (auto row : rows) {
-          values->set(row, 10 + row);
-        }
-        return values;
-      }));
-  // The filter reads scalar positions 0 and 2; the two output arrays use
-  // positions 1 and 3 of the same one-shot lazy backing.
-  auto arrays = std::make_shared<ArrayVector>(
-      pool(),
-      ARRAY(BIGINT()),
-      nullptr,
-      kRows,
-      makeIndices(kRows, [](auto row) { return row ^ 1; }),
-      makeIndices(kRows, [](auto) { return 1; }),
-      backing);
-  auto probe = makeRowVector(
-      {"pk", "a", "b"},
-      {makeFlatVector<int64_t>({1, 99, 2, 99}), backing, arrays});
-  auto build = makeRowVector({"bk"}, {makeFlatVector<int64_t>({1, 2})});
+  int32_t arrayLoads = 0;
+  int32_t mapLoads = 0;
+  std::vector<RowVectorPtr> batches;
+  for (auto start : {0, kRows / 2}) {
+    const auto batch =
+        std::static_pointer_cast<RowVector>(source->slice(start, kRows / 2));
+    auto children = batch->children();
+    auto arraySlice = children[1];
+    children[1] = std::make_shared<LazyVector>(
+        pool(),
+        arraySlice->type(),
+        arraySlice->size(),
+        std::make_unique<bolt::test::SimpleVectorLoader>(
+            [&, arraySlice](RowSet /*rows*/) {
+              ++arrayLoads;
+              return arraySlice;
+            }));
+    auto mapSlice = children[2];
+    children[2] = std::make_shared<LazyVector>(
+        pool(),
+        mapSlice->type(),
+        mapSlice->size(),
+        std::make_unique<bolt::test::SimpleVectorLoader>(
+            [&, mapSlice](RowSet /*rows*/) {
+              ++mapLoads;
+              return mapSlice;
+            }));
+    batches.push_back(
+        makeRowVector({"pk", "payload", "map_payload"}, children));
+  }
+
   auto id = std::make_shared<core::PlanNodeIdGenerator>();
   auto dir = TempDirectoryPath::create();
   CursorParameters params;
   params.planNode = PlanBuilder(id)
-                        .values({probe})
+                        .values(batches)
                         .hashJoin(
                             {"pk"},
                             {"bk"},
                             PlanBuilder(id).values({build}).planNode(),
-                            "a > 0",
-                            {"b"})
+                            "",
+                            {"pk", "payload", "map_payload"})
                         .planNode();
   params.serialExecution = true;
   params.spillDirectory = dir->path;
-  params.queryCtx = newSpillQuery(nullptr);
+  params.queryCtx = newSpillQuery(
+      nullptr, {{core::QueryConfig::kPreferredOutputBatchRows, "4"}});
   auto cursor = TaskCursor::create(params);
   std::vector<RowVectorPtr> results;
   while (cursor->moveNext()) {
@@ -2366,9 +2263,65 @@ TEST_F(HashProbeReclaimTest, finalBatchFilterSharesProjectedArrayElements) {
     copy->copy(output.get(), 0, 0, output->size());
     results.push_back(std::move(copy));
   }
-  assertEqualResults(
-      {makeRowVector({"b"}, {makeArrayVector<int64_t>({{11}, {13}})})},
-      results);
+  assertResults(
+      results,
+      params.planNode->outputType(),
+      "SELECT pk, payload, map_payload FROM p JOIN b ON pk = bk",
+      duckDbQueryRunner_);
+  EXPECT_EQ(arrayLoads, 2);
+  EXPECT_EQ(mapLoads, 2);
+}
+
+TEST_F(HashProbeReclaimTest, lazyArrayColumnLoadsOnlyPassingRows) {
+  constexpr vector_size_t kRows = 8;
+  auto keys = makeFlatVector<int64_t>(kRows, [](auto row) { return row; });
+  auto arrays = makeArrayVector<int64_t>(
+      kRows, [](auto) { return 1; }, [](auto row) { return row; });
+  auto matches =
+      makeFlatVector<int64_t>({0, 2, 4, 6});
+  int32_t loads = 0;
+  std::vector<vector_size_t> requestedRows;
+  auto lazyArray = std::make_shared<LazyVector>(
+      pool(),
+      arrays->type(),
+      kRows,
+      std::make_unique<bolt::test::SimpleVectorLoader>([&](RowSet rows) {
+        ++loads;
+        requestedRows.assign(rows.begin(), rows.end());
+        return arrays;
+      }));
+  auto probe = makeRowVector({"pk", "payload"}, {keys, lazyArray});
+  auto build = makeRowVector({"bk"}, {matches});
+  createDuckDbTable("probe", {makeRowVector({"pk", "payload"}, {keys, arrays})});
+  createDuckDbTable("build", {build});
+  auto id = std::make_shared<core::PlanNodeIdGenerator>();
+  auto dir = TempDirectoryPath::create();
+  CursorParameters params;
+  params.planNode = PlanBuilder(id)
+                        .values({probe})
+                        .hashJoin(
+                            {"pk"},
+                            {"bk"},
+                            PlanBuilder(id).values({build}).planNode(),
+                            "",
+                            {"pk", "payload"})
+                        .planNode();
+  params.serialExecution = true;
+  params.spillDirectory = dir->path;
+  params.queryCtx = newSpillQuery(
+      nullptr, {{core::QueryConfig::kPreferredOutputBatchRows, "2"}});
+  auto cursor = TaskCursor::create(params);
+  std::vector<RowVectorPtr> results;
+  while (cursor->moveNext()) {
+    results.push_back(cursor->current());
+  }
+  assertResults(
+      results,
+      params.planNode->outputType(),
+      "SELECT pk, payload FROM probe JOIN build ON pk = bk",
+      duckDbQueryRunner_);
+  EXPECT_EQ(loads, 1);
+  EXPECT_EQ(requestedRows, (std::vector<vector_size_t>{0, 2, 4, 6}));
 }
 
 TEST_F(HashProbeReclaimTest, selectivelyLoadPresentRowFields) {

@@ -49,122 +49,6 @@ namespace {
 // Batch size used when iterating the row container.
 constexpr int kBatchSize = 1024;
 
-// Collection children can be lazy even when their parent is materialized.
-bool hasUnloadedLazy(const BaseVector& vector) {
-  if (isLazyNotLoaded(vector)) {
-    return true;
-  }
-  switch (vector.encoding()) {
-    case VectorEncoding::Simple::LAZY:
-      return hasUnloadedLazy(
-          *vector.asUnchecked<LazyVector>()->loadedVectorShared());
-    case VectorEncoding::Simple::DICTIONARY:
-    case VectorEncoding::Simple::SEQUENCE:
-    case VectorEncoding::Simple::CONSTANT:
-      return vector.valueVector() && hasUnloadedLazy(*vector.valueVector());
-    case VectorEncoding::Simple::ROW:
-      for (const auto& child : vector.asUnchecked<RowVector>()->children()) {
-        if (child && hasUnloadedLazy(*child)) {
-          return true;
-        }
-      }
-      return false;
-    case VectorEncoding::Simple::ARRAY:
-      return hasUnloadedLazy(*vector.asUnchecked<ArrayVector>()->elements());
-    case VectorEncoding::Simple::MAP: {
-      const auto* map = vector.asUnchecked<MapVector>();
-      return hasUnloadedLazy(*map->mapKeys()) ||
-          hasUnloadedLazy(*map->mapValues());
-    }
-    default:
-      return false;
-  }
-}
-
-bool containsCollection(const Type& type) {
-  if (type.isArray() || type.isMap()) {
-    return true;
-  }
-  if (type.isRow()) {
-    for (const auto& field : type.asRow().children()) {
-      if (containsCollection(*field)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-// Different ArrayVector or MapVector slices share their child vectors. A
-// one-shot loader below a collection must supply every backing position,
-// including those referenced by later input batches. Descend through wrappers
-// before initializing them, since a dictionary may select only part of a leaf.
-void loadCollectionContents(
-    const VectorPtr& vector,
-    bool belowCollection,
-    folly::F14FastSet<VectorPtr>& visited) {
-  if (vector->isFlatEncoding() || (!belowCollection && vector->isScalar()) ||
-      (belowCollection && !visited.insert(vector).second)) {
-    return;
-  }
-  switch (vector->encoding()) {
-    case VectorEncoding::Simple::LAZY: {
-      const auto* lazy = vector->asUnchecked<LazyVector>();
-      if (!lazy->isLoaded()) {
-        // An opaque collection-bearing parent can hide a backing vector that
-        // is also projected as a scalar. Expose its structure first, without
-        // eagerly loading scalar-only fields of a ROW it returns.
-        if (!belowCollection && !containsCollection(*vector->type())) {
-          return;
-        }
-        raw_vector<vector_size_t> indices;
-        lazy->load(RowSet(iota(lazy->size(), indices), lazy->size()), nullptr);
-      }
-      loadCollectionContents(
-          lazy->loadedVectorShared(), belowCollection, visited);
-      break;
-    }
-    case VectorEncoding::Simple::DICTIONARY:
-    case VectorEncoding::Simple::SEQUENCE:
-    case VectorEncoding::Simple::CONSTANT:
-      if (const auto& base = vector->valueVector()) {
-        loadCollectionContents(base, belowCollection, visited);
-      }
-      break;
-    case VectorEncoding::Simple::ROW:
-      for (const auto& child : vector->asUnchecked<RowVector>()->children()) {
-        if (child) {
-          loadCollectionContents(child, belowCollection, visited);
-        }
-      }
-      break;
-    case VectorEncoding::Simple::ARRAY:
-      loadCollectionContents(
-          vector->asUnchecked<ArrayVector>()->elements(), true, visited);
-      break;
-    case VectorEncoding::Simple::MAP: {
-      const auto* map = vector->asUnchecked<MapVector>();
-      loadCollectionContents(map->mapKeys(), true, visited);
-      loadCollectionContents(map->mapValues(), true, visited);
-      break;
-    }
-    default:
-      return;
-  }
-  if (belowCollection) {
-    vector->loadedVector();
-  }
-}
-
-void ensureLazyCollectionContents(const VectorPtr& vector) {
-  if (!vector->isScalar()) {
-    // Initializing wrappers can replace their children. Keep visited objects
-    // alive until the walk finishes so their identities stay distinct.
-    folly::F14FastSet<VectorPtr> visited;
-    loadCollectionContents(vector, false, visited);
-  }
-}
-
 // Returns the type for the hash table row. Build side keys first,
 // then dependent build side columns.
 RowTypePtr makeTableType(
@@ -2236,7 +2120,7 @@ void HashProbe::ensureLazyInputLoaded() {
   std::vector<column_index_t> channels;
   const auto add = [&](column_index_t channel, bool needsLoad) {
     if ((needsLoad || mustLoadBeforeWrapping(channel)) &&
-        hasUnloadedLazy(*input_->childAt(channel)) &&
+        isLazyNotLoaded(*input_->childAt(channel)) &&
         std::find(channels.begin(), channels.end(), channel) ==
             channels.end()) {
       channels.push_back(channel);
@@ -2256,25 +2140,6 @@ void HashProbe::ensureLazyInputLoaded() {
   loadingLazyInput_ = true;
   auto clearLoading = folly::makeGuard([this] { loadingLazyInput_ = false; });
   Operator::ReclaimableSectionGuard guard(this);
-  // Collections may share one-shot backing elements with a scalar channel
-  // or a later input slice. Load those before any selective scalar load.
-  // Even a final-batch projection that can be wrapped without loading may
-  // reference backing positions outside a filter column's selected rows.
-  for (const auto& projection : projectedInputColumns_) {
-    const auto& vector = input_->childAt(projection.inputChannel);
-    if (containsCollection(*vector->type())) {
-      ensureLazyCollectionContents(vector);
-      if (table_->numDistinct() == 0) {
-        return;
-      }
-    }
-  }
-  for (const auto channel : channels) {
-    ensureLazyCollectionContents(input_->childAt(channel));
-    if (table_->numDistinct() == 0) {
-      return;
-    }
-  }
   for (const auto channel : channels) {
     LazyVector::ensureLoadedRows(input_->childAt(channel), passingInputRows());
     if (table_->numDistinct() == 0) {
