@@ -241,7 +241,19 @@ void decodeVarcharBatch(
           readVarint(c.cur, c.end, v),
           "DenseRow: malformed varchar length at row {}",
           r);
-      lengths.push_back(v == 0 ? -1 : static_cast<int32_t>(v - 1));
+      if (v == 0) {
+        lengths.push_back(-1);
+      } else {
+        const uint64_t len = v - 1;
+        BOLT_USER_CHECK(
+            len <= static_cast<uint64_t>(c.end - c.cur) &&
+                len <=
+                    static_cast<uint64_t>(std::numeric_limits<int32_t>::max()),
+            "DenseRow: varchar length {} exceeds remaining bytes at row {}",
+            len,
+            r);
+        lengths.push_back(static_cast<int32_t>(len));
+      }
     });
 
     size_t idx = 0;
@@ -337,6 +349,21 @@ void decodeNullColumnBatch(
   }
 }
 
+namespace {
+
+// Out-of-line cold throw so GCC keeps decodeArrayLikePass1 inlined in
+// decodeArrayBatch / decodeMapBatch.
+[[noreturn]] FOLLY_NOINLINE void
+failCardinality(const char* what, uint64_t card, vector_size_t row) {
+  BOLT_USER_FAIL(
+      "DenseRow: {} cardinality {} exceeds remaining bytes or vector limit at row {}",
+      what,
+      card,
+      row);
+}
+
+} // namespace
+
 // Pass 1 for ARRAY/MAP decode: read cardinality varints in row/parent-slot
 // order. Allocates one (off, sz) child-slot entry per parent slot — null
 // parent slots get (0, 0) entries as placeholders for index alignment with
@@ -366,6 +393,7 @@ void decodeArrayLikePass1(
       continue;
     }
     RowCursor& c = cursors[r];
+    uint64_t rowCardSum = 0;
     forEachLivePos(out, r, [&](uint32_t p) {
       uint64_t e{0};
       BOLT_USER_CHECK(
@@ -376,19 +404,18 @@ void decodeArrayLikePass1(
       if (e == 0) {
         assign(static_cast<vector_size_t>(p), /*isNull=*/true, 0, 0);
       } else {
-        // Bound the cardinality before the (narrowing) cast: each element
-        // consumes >= 1 byte further in this row's blob, so a cardinality
-        // larger than the bytes remaining for this row is corrupt input.
-        // Guards against overflowing writeHead/totalChildren and the
-        // subsequent child-vector resize on malformed wire.
+        // Bound each cardinality, the per-row sum (every child slot takes
+        // >= 1 byte), and total batch child slots before narrowing/adding.
         const uint64_t card = e - 1;
-        BOLT_USER_CHECK_LE(
-            card,
-            static_cast<uint64_t>(c.end - c.cur),
-            "DenseRow: {} cardinality {} exceeds remaining bytes at row {}",
-            what,
-            card,
-            r);
+        const uint64_t remaining = static_cast<uint64_t>(c.end - c.cur);
+        const uint64_t limit = static_cast<uint64_t>(
+            std::numeric_limits<vector_size_t>::max() - writeHead);
+        if (FOLLY_UNLIKELY(
+                rowCardSum > remaining || card > remaining - rowCardSum ||
+                card > limit)) {
+          failCardinality(what, card, r);
+        }
+        rowCardSum += card;
         const auto sz = static_cast<vector_size_t>(card);
         assign(static_cast<vector_size_t>(p), /*isNull=*/false, writeHead, sz);
         if (sz > 0) {
