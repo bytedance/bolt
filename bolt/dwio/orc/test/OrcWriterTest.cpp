@@ -205,6 +205,38 @@ TEST_F(OrcWriterTest, stripeAndCompressionSizes) {
       asRowType(data->type()), *rows, data, *leafPool_);
 }
 
+TEST_F(OrcWriterTest, defaultStripeSize) {
+  constexpr int64_t kExpectedDefaultStripeSize = 64 * 1024 * 1024;
+  EXPECT_EQ(BoltOrcWriteOption{}.dataPageSize, kExpectedDefaultStripeSize);
+
+  // 262,144 pseudo-random int64 values (~2 MiB incompressible payload), which
+  // exceeds the previous 1 MiB default while fitting in one 64 MiB stripe.
+  auto mix64 = [](uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return static_cast<int64_t>(x ^ (x >> 31));
+  };
+  const auto data =
+      makeRowVector({makeFlatVector<int64_t>(262'144, [&](vector_size_t i) {
+        return mix64(static_cast<uint64_t>(i));
+      })});
+
+  // Default through OrcWriterFactory produces 1 stripe.
+  auto reader = writeWithOptions(data, {});
+  EXPECT_EQ(reader->getNumberOfStripes(), 1);
+
+  // Default through ArrowOrcWriter directly also produces 1 stripe.
+  const auto path =
+      tempPath_->path + "/" + std::to_string(fileNumber_++) + ".orc";
+  BoltOrcWriteOption writerOptions;
+  auto writer = createLocalWriter(path, asRowType(data->type()), writerOptions);
+  writer->write(data);
+  writer->close();
+  reader = createLocalReader(path);
+  EXPECT_EQ(reader->getNumberOfStripes(), 1);
+}
+
 TEST_F(OrcWriterTest, dictionaryAndBloomFilters) {
   // The nested field takes ID 2, so name has ORC ID 3.
   const auto code = makeFlatVector<int64_t>(10'001, [](auto i) { return i; });
