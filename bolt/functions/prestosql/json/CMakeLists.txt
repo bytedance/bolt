@@ -43,6 +43,7 @@ target_link_libraries(
   ryu::ryu
   sonic-cpp::sonic-cpp
   Folly::folly
+  xsimd::xsimd
 )
 
 if(${BOLT_BUILD_TESTING})

@@ -690,6 +690,24 @@ TEST_F(JsonFucntionTest, newlineInJsonString) {
   testGetJsonObjectAcrossParsers("{\"a\":\"b\nc\"}", "$.a", "b\nc");
 }
 
+TEST_F(JsonFucntionTest, simdjsonInputPadding) {
+  for (const char* useDomParser : {"false", "true"}) {
+    SCOPED_TRACE(useDomParser);
+    queryCtx_->testingOverrideConfigUnsafe(
+        {{core::QueryConfig::kUseSonicJson, "false"},
+         {core::QueryConfig::kUseDOMParserInGetJsonObject, useDomParser}});
+
+    const auto text = std::string(128, 'x') + "é";
+    EXPECT_EQ(testGetJsonObjectOnce("{\"a\":\"" + text + "\"}", "$.a"), text);
+    EXPECT_EQ(
+        testGetJsonObjectOnce("{\"a\":\"" + text + "\n\"}", "$.a"),
+        text + "\n");
+    EXPECT_EQ(testGetJsonObjectOnce("{\n\"a\":\"" + text + "\"}", "$.a"), text);
+    const auto tabs = std::string(300, '\t');
+    EXPECT_EQ(testGetJsonObjectOnce("{\"a\":\"" + tabs + "\"}", "$.a"), tabs);
+  }
+}
+
 TEST_F(JsonFucntionTest, duplicateKeyAfterNull) {
   testGetJsonObjectAcrossParsers(R"({"a":null,"a":"second"})", "$.a", "second");
 }
@@ -759,6 +777,91 @@ TEST_F(JsonFucntionTest, malformedJsonDoesNotReturnPartialResult) {
   EXPECT_EQ(testGetJsonObjectOnce(R"({"a":"he"llo"})", "$.a"), std::nullopt);
   EXPECT_EQ(
       testGetJsonObjectOnce(R"({"a":"ok","b":"he"llo"})", "$.a"), std::nullopt);
+}
+
+TEST_F(JsonFucntionTest, sonicConstantPath) {
+  queryCtx_->testingOverrideConfigUnsafe(
+      {{core::QueryConfig::kUseSonicJson, "true"},
+       {core::QueryConfig::kUseDOMParserInGetJsonObject, "false"},
+       {core::QueryConfig::kGetJsonObjectEscapeEmoji, "true"},
+       {core::QueryConfig::kThrowExceptionWhenEncounterBadJson, "false"}});
+
+  auto input = makeRowVector({makeFlatVector<std::string>(
+      {R"({"a.b":[5]})",
+       R"({"a.b":["x\u0021"]})",
+       R"({"a.b":[true],"tail":1)",
+       R"({"a":{"b":[99]}})",
+       R"({"a.b":[6]})"})});
+  auto expected = makeNullableFlatVector<std::string>(
+      {"5", "x!", std::nullopt, std::nullopt, "6"});
+  assertEqualVectors(
+      expected,
+      evaluate<SimpleVector<StringView>>(
+          "get_json_object(c0, '$[''a.b''][0]')", input));
+
+  EXPECT_EQ(
+      evaluateOnce<std::string>(
+          "get_json_object(c0, '$.a[*]')",
+          std::optional<std::string>{R"({"a":[1,2]})"}),
+      "[1,2]");
+}
+
+TEST_F(JsonFucntionTest, sharedPathCacheAcrossParsers) {
+  std::vector<std::string> json;
+  std::vector<std::string> paths;
+  std::vector<std::optional<std::string>> expected;
+  auto add = [&](std::string input,
+                 std::string path,
+                 std::optional<std::string> result) {
+    json.push_back(std::move(input));
+    paths.push_back(std::move(path));
+    expected.push_back(std::move(result));
+  };
+  add(R"({"a.b":[5]})", "$['a.b'][0]", "5");
+  add(R"({"x":6})", "$. x", "6");
+  add(R"({"a.b":[7]})", "$.missing", std::nullopt);
+  add(R"({"a":[1,2]})", "$.a[*]", "[1,2]");
+  add(R"({"x":1})", "invalid", std::nullopt);
+  const std::string largeValue(5000, 'v');
+  add("{\"x\":\"" + largeValue + "\"}", "$.x", largeValue);
+  add(R"({"x":"after"})", "$.x", "after");
+  for (int i = 0; i < 40; ++i) {
+    const auto key = "key" + std::to_string(i);
+    add("{\"" + key + "\":42}", "$." + key, "42");
+  }
+  add(R"({"a.b":[8]})", "$['a.b'][0]", "8");
+  add(R"({"x":9})", "$. x", "9");
+  add(R"({"a":[3]})", "$.a[*]", "3");
+  add(R"({"x":2})", "invalid", std::nullopt);
+
+  auto input = makeRowVector(
+      {makeFlatVector<std::string>(json), makeFlatVector<std::string>(paths)});
+  auto expectedVector = makeNullableFlatVector<std::string>(expected);
+  for (const auto& [sonic, dom] :
+       {std::pair{"true", "false"},
+        std::pair{"false", "false"},
+        std::pair{"false", "true"}}) {
+    SCOPED_TRACE(std::string("Sonic: ") + sonic + ", DOM: " + dom);
+    queryCtx_->testingOverrideConfigUnsafe(
+        {{core::QueryConfig::kUseSonicJson, sonic},
+         {core::QueryConfig::kUseDOMParserInGetJsonObject, dom},
+         {core::QueryConfig::kGetJsonObjectEscapeEmoji, "true"},
+         {core::QueryConfig::kThrowExceptionWhenEncounterBadJson, "false"}});
+    assertEqualVectors(
+        expectedVector,
+        evaluate<SimpleVector<StringView>>("get_json_object(c0, c1)", input));
+
+    EXPECT_EQ(
+        evaluateOnce<std::string>(
+            "get_json_object(c0, '$[''a.b''][0]')",
+            std::optional<std::string>{R"({"a.b":[5]})"}),
+        "5");
+    EXPECT_EQ(
+        evaluateOnce<std::string>(
+            "get_json_object(c0, 'invalid')",
+            std::optional<std::string>{R"({"x":1})"}),
+        std::nullopt);
+  }
 }
 
 TEST_F(JsonFucntionTest, malformedJsonAcrossParsers) {

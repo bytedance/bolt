@@ -30,6 +30,8 @@
 
 #pragma once
 
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -44,6 +46,22 @@ namespace detail {
 std::string normalizeJsonPath(StringView jsonPath);
 
 } // namespace detail
+
+class JsonScalarExtractor;
+
+// Prepares a constant path once, or caches paths by their original text.
+std::shared_ptr<JsonScalarExtractor> makeJsonScalarExtractor(
+    std::optional<folly::StringPiece> constantPath,
+    bool throwExceptionWhenEncounterBadJson,
+    bool useDOMParserInGetJsonObject,
+    bool getJsonObjectEscapeEmoji,
+    bool useSonicJson);
+
+// The returned view is valid until the next extraction with this state.
+folly::Optional<std::string_view> jsonExtractScalar(
+    folly::StringPiece json,
+    folly::StringPiece path,
+    JsonScalarExtractor& extractor);
 
 // The legacy flag mainly controls the behavior of the return results when
 // encountering illegal characters If true, the already parsed portion of the
