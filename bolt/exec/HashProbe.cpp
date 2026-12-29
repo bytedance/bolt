@@ -49,6 +49,16 @@ namespace {
 // Batch size used when iterating the row container.
 constexpr int kBatchSize = 1024;
 
+// A reusable hash table is shared across tasks; clearing it after probe would
+// corrupt subsequent users. The cache config flag alone does not imply that a
+// table is actually shared in Bolt.
+bool canSpillHashJoin(
+    const core::HashJoinNode& joinNode,
+    const core::QueryConfig& queryConfig) {
+  return joinNode.reusableHashTable() == nullptr &&
+      joinNode.canSpill(queryConfig);
+}
+
 // Returns the type for the hash table row. Build side keys first,
 // then dependent build side columns.
 RowTypePtr makeTableType(
@@ -225,7 +235,7 @@ HashProbe::HashProbe(
           operatorId,
           joinNode->id(),
           "HashProbe",
-          joinNode->canSpill(driverCtx->queryConfig())
+          canSpillHashJoin(*joinNode, driverCtx->queryConfig())
               ? driverCtx->makeSpillConfig(operatorId)
               : std::nullopt),
       outputBatchSize_{outputBatchRows()},

@@ -1768,11 +1768,6 @@ class HashJoinNode : public AbstractJoinNode {
   }
 
   bool canSpill(const QueryConfig& queryConfig) const override {
-    // Cached hash tables are shared across tasks; clearing one after probe
-    // would corrupt the cache for subsequent tasks.
-    if (useHashTableCache_ || reusableHashTable_ != nullptr) {
-      return false;
-    }
     // Null-aware anti and left semi project joins with a filter require
     // evaluating null-key probe rows against all build-side rows, which is not
     // supported under spilling.

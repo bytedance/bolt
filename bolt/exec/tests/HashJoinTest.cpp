@@ -8919,12 +8919,15 @@ TEST_F(HashJoinTest, reusedHashTableDisablesSpill) {
   std::unordered_map<std::string, std::string> spillConfigs{
       {core::QueryConfig::kSpillEnabled, "true"},
       {core::QueryConfig::kJoinSpillEnabled, "true"}};
-  EXPECT_FALSE(joinNode->canSpill(
+  // PlanNode::canSpill only reflects join type and query config; the
+  // operator-level guard in HashBuild/HashProbe disables spill when a reusable
+  // hash table is actually provided.
+  EXPECT_TRUE(joinNode->canSpill(
       core::QueryConfig{std::unordered_map<std::string, std::string>{
           {core::QueryConfig::kSpillEnabled, "true"},
           {core::QueryConfig::kJoinSpillEnabled, "true"}}}));
-  auto cacheOnlyJoinNode = std::make_shared<core::HashJoinNode>(
-      "cached_hash_table_spill_disabled_join",
+  auto cacheFlagOnlyJoinNode = std::make_shared<core::HashJoinNode>(
+      "cache_flag_only_join",
       core::JoinType::kInner,
       false /*nullAware*/,
       std::vector<core::FieldAccessTypedExprPtr>{
@@ -8938,7 +8941,9 @@ TEST_F(HashJoinTest, reusedHashTableDisablesSpill) {
       true /*useHashTableCache*/,
       false /*joinHasNullKeys*/,
       nullptr);
-  EXPECT_FALSE(cacheOnlyJoinNode->canSpill(
+  // The cache flag alone does not create a shared table in Bolt; spilling
+  // remains enabled unless a reusable table is actually provided.
+  EXPECT_TRUE(cacheFlagOnlyJoinNode->canSpill(
       core::QueryConfig{std::unordered_map<std::string, std::string>{
           {core::QueryConfig::kSpillEnabled, "true"},
           {core::QueryConfig::kJoinSpillEnabled, "true"}}}));
@@ -8991,6 +8996,34 @@ TEST_F(HashJoinTest, reusedHashTableDisablesSpill) {
   }
   cursor.reset();
   waitForAllTasksToBeDeleted();
+
+  {
+    CursorParameters cacheParams = params;
+    cacheParams.planNode = cacheFlagOnlyJoinNode;
+    auto cacheCursor = TaskCursor::create(cacheParams);
+    const auto& cacheTask = cacheCursor->task();
+    bool cacheFoundBuild = false;
+    bool cacheFoundProbe = false;
+    cacheTask->testingVisitDrivers([&](Driver* driver) {
+      auto* op = driver->findOperator(cacheFlagOnlyJoinNode->id());
+      if (op == nullptr) {
+        return;
+      }
+      if (op->operatorType() == "HashBuild") {
+        cacheFoundBuild = true;
+        EXPECT_TRUE(op->canReclaim());
+      } else if (op->operatorType() == "HashProbe") {
+        cacheFoundProbe = true;
+        EXPECT_TRUE(op->canReclaim());
+      }
+    });
+    EXPECT_TRUE(cacheFoundBuild);
+    EXPECT_TRUE(cacheFoundProbe);
+    while (cacheCursor->moveNext()) {
+    }
+    cacheCursor.reset();
+    waitForAllTasksToBeDeleted();
+  }
 }
 
 TEST_F(HashJoinTest, nullAwareLeftSemiProjectWithFilterDisablesSpill) {

@@ -49,6 +49,16 @@
 using bytedance::bolt::common::testutil::TestValue;
 namespace bytedance::bolt::exec {
 namespace {
+// A reusable hash table is shared across tasks; clearing it after probe would
+// corrupt subsequent users. The cache config flag alone does not imply that a
+// table is actually shared in Bolt.
+bool canSpillHashJoin(
+    const core::HashJoinNode& joinNode,
+    const core::QueryConfig& queryConfig) {
+  return joinNode.reusableHashTable() == nullptr &&
+      joinNode.canSpill(queryConfig);
+}
+
 // Map HashBuild 'state' to the corresponding driver blocking reason.
 BlockingReason fromStateToBlockingReason(HashBuild::State state) {
   switch (state) {
@@ -80,7 +90,7 @@ HashBuild::HashBuild(
           operatorId,
           joinNode->id(),
           "HashBuild",
-          joinNode->canSpill(driverCtx->queryConfig())
+          canSpillHashJoin(*joinNode, driverCtx->queryConfig())
               ? driverCtx->makeSpillConfig(operatorId)
               : std::nullopt),
       joinNode_(std::move(joinNode)),
@@ -1293,7 +1303,7 @@ bool HashBuild::finishHashBuild() {
   std::function<void(const common::SpillStats&)> recordBridgeSpill;
   if (spiller_ != nullptr && spillPartitions.empty() && !hybridJoin_ &&
       !restoringRangePartition_ && table_->numDistinct() > 0 &&
-      !joinNode_->useHashTableCache() &&
+      joinNode_->reusableHashTable() == nullptr &&
       (!isInputFromSpill() || spiller_->hashBits().numBits() > 0) &&
       !(nullAware_ &&
         (isAntiJoin(joinType_) || isLeftSemiProjectJoin(joinType_))) &&
