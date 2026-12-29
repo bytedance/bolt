@@ -118,6 +118,13 @@ class BmSegmentCollection {
       vector_size_t count,
       std::vector<char*>* rows);
   void sealChunkAtBatchBoundary(SegmentData& segment);
+  bool earlyHeapSealEnabled() const {
+    return chunkHeapTargetBytes_ != 0 && heapBlockSize_ >= (1U << 20);
+  }
+  uint32_t earlySealMinRows(const ChunkData& chunk) const;
+  // Seals the active chunk before a single-row resident copy when writing
+  // 'rowHeapBytes' would open a new heap block at high row-block utilization.
+  void maybeSealBeforeRowHeapWrite(SegmentData& segment, uint64_t rowHeapBytes);
   uint64_t heapTargetSealedChunks() const {
     return heapTargetSealedChunks_;
   }
@@ -191,6 +198,9 @@ class BmSegmentCollection {
     return chunk;
   }
   BlockRef& ensureHeapBlockSlow(ChunkData& chunk, uint32_t minBytes);
+  std::optional<vector_size_t> heapBoundaryFitRows(
+      const ChunkData& chunk,
+      vector_size_t maxRows) const;
 
   FOLLY_ALWAYS_INLINE const BmRowLayout& layout() const {
     BOLT_DCHECK_NOT_NULL(layout_);

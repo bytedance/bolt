@@ -2585,5 +2585,309 @@ TEST_F(BmRowContainerDiskIoTest, ResidentBatchCopySealsChunksAtHeapTarget) {
   }
 }
 
+TEST_F(
+    BmRowContainerTest,
+    AppendBatchSealsChunkAtHeapBoundaryToAvoidTrailingHeapBlock) {
+  constexpr uint32_t kBlockSize = 1U << 20;
+  constexpr uint64_t kChunkHeapTarget = 16ULL << 20;
+  constexpr vector_size_t kTotalRows = 50000;
+  constexpr vector_size_t kBatchRows = 512;
+  constexpr uint32_t kExpectedRowsPerChunk = kBlockSize / 24;
+  static_assert(kExpectedRowsPerChunk == 43690);
+
+  auto makeBatches = [&](size_t strLen) {
+    std::vector<RowVectorPtr> batches;
+    for (vector_size_t offset = 0; offset < kTotalRows; offset += kBatchRows) {
+      const auto n = std::min(kBatchRows, kTotalRows - offset);
+      auto ids = makeFlatVector<int64_t>(
+          n, [offset](auto row) { return static_cast<int64_t>(offset + row); });
+      auto vals = makeFlatVector<std::string>(n, [offset, strLen](auto row) {
+        return std::string(
+            strLen, static_cast<char>('a' + ((offset + row) % 26)));
+      });
+      batches.push_back(makeRowVector({ids, vals}));
+    }
+    return batches;
+  };
+
+  auto checkRoundTrip = [&](BmRowContainer& container,
+                            SegmentId seg,
+                            size_t strLen) {
+    auto bulk = container.beginBulkReadSegments({&seg, 1});
+    auto allRows = bulk.loadRows();
+    ASSERT_EQ(kTotalRows, allRows.size());
+    auto expectedIds = makeFlatVector<int64_t>(
+        kTotalRows, [](auto row) { return static_cast<int64_t>(row); });
+    auto expectedVals =
+        makeFlatVector<std::string>(kTotalRows, [strLen](auto row) {
+          return std::string(strLen, static_cast<char>('a' + (row % 26)));
+        });
+    auto actualIds = BaseVector::create(BIGINT(), kTotalRows, pool());
+    auto actualVals = BaseVector::create(VARCHAR(), kTotalRows, pool());
+    container.extractColumnResident(allRows.data(), kTotalRows, 0, actualIds);
+    container.extractColumnResident(allRows.data(), kTotalRows, 1, actualVals);
+    test::assertEqualVectors(expectedIds, actualIds);
+    test::assertEqualVectors(expectedVals, actualVals);
+
+    auto window = container.beginReadOnlyWindowReadSegments({&seg, 1});
+    auto rowIds = window.listRowIds();
+    ASSERT_EQ(kTotalRows, rowIds.size());
+    const auto infos = container.chunkInfos({&seg, 1});
+    ASSERT_EQ(2, infos.size());
+    const std::vector<RowId> probeIds = {
+        rowIds[0],
+        rowIds[infos[0].rows.count - 1],
+        rowIds[infos[0].rows.count],
+        rowIds[kTotalRows - 1]};
+    const std::vector<vector_size_t> probeIndices = {
+        0,
+        static_cast<vector_size_t>(infos[0].rows.count - 1),
+        static_cast<vector_size_t>(infos[0].rows.count),
+        kTotalRows - 1};
+    auto loaded = window.loadRowsScoped({probeIds.data(), probeIds.size()});
+    auto probedIds = BaseVector::create(BIGINT(), probeIds.size(), pool());
+    auto probedVals = BaseVector::create(VARCHAR(), probeIds.size(), pool());
+    container.extractColumnResident(
+        loaded.data(), probeIds.size(), 0, probedIds);
+    container.extractColumnResident(
+        loaded.data(), probeIds.size(), 1, probedVals);
+    auto* idVec = probedIds->as<FlatVector<int64_t>>();
+    auto* valVec = probedVals->as<FlatVector<StringView>>();
+    for (size_t i = 0; i < probeIndices.size(); ++i) {
+      EXPECT_EQ(probeIndices[i], idVec->valueAt(i));
+      EXPECT_EQ(
+          std::string(strLen, static_cast<char>('a' + (probeIndices[i] % 26))),
+          valVec->valueAt(i).str());
+    }
+  };
+
+  // Positive case: 52B strings -> full chunk heap ~2.17 MiB (crosses 2 MiB at
+  // u = 92.3% > 75%), so chunk 0 seals early before opening a 3rd heap block.
+  const auto batches52 = makeBatches(52);
+  {
+    BmRowContainer container(
+        {BIGINT(), VARCHAR()},
+        {false, false},
+        1,
+        bufferManager_,
+        MemoryTag::kTesting,
+        kBlockSize,
+        kBlockSize,
+        nullptr,
+        kChunkHeapTarget);
+    for (const auto& batch : batches52) {
+      container.appendBatch(batch, 0);
+    }
+    const auto seg = container.finalizeActiveSegmentResident(0);
+    const auto infos = container.chunkInfos({&seg, 1});
+    ASSERT_EQ(2, infos.size());
+    EXPECT_EQ(3ULL << 20, infos[0].capacityBytes);
+    EXPECT_LT(infos[0].rows.count, kExpectedRowsPerChunk);
+    EXPECT_GT(infos[0].rows.count, 38000u);
+    EXPECT_EQ(0u, container.heapTargetSealedChunks());
+    checkRoundTrip(container, seg, 52);
+  }
+
+  // Negative control: chunkHeapTargetBytes == 0 disables early heap sealing, so
+  // chunk 0 fills all 43,690 rows and allocates a 3rd 1 MiB heap block (4 MiB).
+  {
+    BmRowContainer container(
+        {BIGINT(), VARCHAR()},
+        {false, false},
+        1,
+        bufferManager_,
+        MemoryTag::kTesting,
+        kBlockSize,
+        kBlockSize,
+        nullptr,
+        0);
+    for (const auto& batch : batches52) {
+      container.appendBatch(batch, 0);
+    }
+    const auto seg = container.finalizeActiveSegmentResident(0);
+    const auto infos = container.chunkInfos({&seg, 1});
+    ASSERT_EQ(2, infos.size());
+    EXPECT_EQ(4ULL << 20, infos[0].capacityBytes);
+    EXPECT_EQ(kExpectedRowsPerChunk, infos[0].rows.count);
+  }
+
+  // Non-triggering workload: 40B strings -> full chunk heap ~1.67 MiB (at
+  // 1 MiB heap u = 60% < 66.7%), so 43,690 rows stay in one 3 MiB chunk.
+  {
+    BmRowContainer container(
+        {BIGINT(), VARCHAR()},
+        {false, false},
+        1,
+        bufferManager_,
+        MemoryTag::kTesting,
+        kBlockSize,
+        kBlockSize,
+        nullptr,
+        kChunkHeapTarget);
+    for (vector_size_t offset = 0; offset < kExpectedRowsPerChunk;
+         offset += kBatchRows) {
+      const auto n =
+          std::min<vector_size_t>(kBatchRows, kExpectedRowsPerChunk - offset);
+      auto ids = makeFlatVector<int64_t>(
+          n, [offset](auto row) { return static_cast<int64_t>(offset + row); });
+      auto vals = makeFlatVector<std::string>(n, [offset](auto row) {
+        return std::string(40, static_cast<char>('a' + ((offset + row) % 26)));
+      });
+      container.appendBatch(makeRowVector({ids, vals}), 0);
+    }
+    const auto seg = container.finalizeActiveSegmentResident(0);
+    const auto infos = container.chunkInfos({&seg, 1});
+    ASSERT_EQ(1, infos.size());
+    EXPECT_EQ(kExpectedRowsPerChunk, infos[0].rows.count);
+    EXPECT_EQ(3ULL << 20, infos[0].capacityBytes);
+  }
+}
+
+TEST_F(
+    BmRowContainerTest,
+    AppendResidentRowsSealsChunkAtHeapBoundaryToAvoidTrailingHeapBlock) {
+  constexpr uint32_t kBlockSize = 1U << 20;
+  constexpr uint64_t kChunkHeapTarget = 16ULL << 20;
+  constexpr vector_size_t kTotalRows = 50000;
+  constexpr vector_size_t kBatchRows = 512;
+  constexpr uint32_t kExpectedRowsPerChunk = kBlockSize / 24;
+
+  BmRowContainer sourceContainer(
+      {BIGINT(), VARCHAR()},
+      {false, false},
+      1,
+      bufferManager_,
+      MemoryTag::kTesting,
+      kBlockSize,
+      kBlockSize,
+      nullptr,
+      0);
+  BmRowContainer destContainer(
+      {BIGINT(), VARCHAR()},
+      {false, false},
+      1,
+      bufferManager_,
+      MemoryTag::kTesting,
+      kBlockSize,
+      kBlockSize,
+      nullptr,
+      kChunkHeapTarget);
+
+  std::vector<char*> sourceRows;
+  sourceRows.reserve(kTotalRows);
+  for (vector_size_t offset = 0; offset < kTotalRows; offset += kBatchRows) {
+    const auto n = std::min(kBatchRows, kTotalRows - offset);
+    auto ids = makeFlatVector<int64_t>(
+        n, [offset](auto row) { return static_cast<int64_t>(offset + row); });
+    auto vals = makeFlatVector<std::string>(n, [offset](auto row) {
+      return std::string(52, static_cast<char>('a' + ((offset + row) % 26)));
+    });
+    sourceContainer.appendBatch(makeRowVector({ids, vals}), 0, &sourceRows);
+  }
+  std::vector<const char*> pointers(sourceRows.begin(), sourceRows.end());
+  destContainer.appendResidentRows(pointers, 1);
+
+  const auto seg = destContainer.finalizeActiveSegmentResident(1);
+  const auto infos = destContainer.chunkInfos({&seg, 1});
+  ASSERT_EQ(2, infos.size());
+  EXPECT_EQ(3ULL << 20, infos[0].capacityBytes);
+  EXPECT_LT(infos[0].rows.count, kExpectedRowsPerChunk);
+  EXPECT_GT(infos[0].rows.count, 38000u);
+  EXPECT_EQ(0u, destContainer.heapTargetSealedChunks());
+
+  auto bulk = destContainer.beginBulkReadSegments({&seg, 1});
+  auto copiedRows = bulk.loadRows();
+  ASSERT_EQ(kTotalRows, copiedRows.size());
+  auto expectedIds = makeFlatVector<int64_t>(
+      kTotalRows, [](auto row) { return static_cast<int64_t>(row); });
+  auto expectedVals = makeFlatVector<std::string>(kTotalRows, [](auto row) {
+    return std::string(52, static_cast<char>('a' + (row % 26)));
+  });
+  auto actualIds = BaseVector::create(BIGINT(), kTotalRows, pool());
+  auto actualVals = BaseVector::create(VARCHAR(), kTotalRows, pool());
+  destContainer.extractColumnResident(
+      copiedRows.data(), kTotalRows, 0, actualIds);
+  destContainer.extractColumnResident(
+      copiedRows.data(), kTotalRows, 1, actualVals);
+  test::assertEqualVectors(expectedIds, actualIds);
+  test::assertEqualVectors(expectedVals, actualVals);
+}
+
+TEST_F(
+    BmRowContainerDiskIoTest,
+    AppendBatchEarlySealZeroFitRowsAndSpillReloadPopFront) {
+  constexpr uint32_t kBlockSize = 1U << 20;
+  constexpr uint64_t kChunkHeapTarget = 16ULL << 20;
+  constexpr vector_size_t kFirstRows = 40328;
+  constexpr vector_size_t kSecondRows = 512;
+  constexpr vector_size_t kTotalRows = kFirstRows + kSecondRows;
+
+  BmRowContainer container(
+      {BIGINT(), VARCHAR()},
+      {false, false},
+      1,
+      bufferManager_,
+      MemoryTag::kTesting,
+      kBlockSize,
+      kBlockSize,
+      nullptr,
+      kChunkHeapTarget);
+
+  auto makeBatch = [&](vector_size_t offset, vector_size_t count) {
+    return makeRowVector({
+        makeFlatVector<int64_t>(
+            count,
+            [offset](auto r) { return static_cast<int64_t>(offset + r); }),
+        makeFlatVector<std::string>(
+            count,
+            [offset](auto r) {
+              return std::string(
+                  52, static_cast<char>('a' + ((offset + r) % 26)));
+            }),
+    });
+  };
+
+  // Single batch fills 2 heap blocks to 20,164 * 2 = 40,328 rows (48 B left
+  // in block 1 < safeHeapPerRow 58 B).
+  container.appendBatch(makeBatch(0, kFirstRows), 0);
+  // Next batch sees fitRows == 0 and seals chunk 0 before writing chunk 1.
+  container.appendBatch(makeBatch(kFirstRows, kSecondRows), 0);
+
+  const auto seg = container.spillActiveSegment();
+  const auto infos = container.chunkInfos({&seg, 1});
+  ASSERT_EQ(2, infos.size());
+  EXPECT_EQ(static_cast<RowNumber>(kFirstRows), infos[0].rows.count);
+  EXPECT_EQ(3ULL << 20, infos[0].capacityBytes);
+  EXPECT_EQ(static_cast<RowNumber>(kSecondRows), infos[1].rows.count);
+  EXPECT_EQ(0u, container.heapTargetSealedChunks());
+
+  // Verify spill + reload + StringView rebasing through BulkReadSession.
+  auto bulk = container.beginBulkReadSegments({&seg, 1});
+  auto allRows = bulk.loadRows();
+  ASSERT_EQ(kTotalRows, allRows.size());
+  auto expected = makeBatch(0, kTotalRows);
+  auto actualIds = BaseVector::create(BIGINT(), kTotalRows, pool());
+  auto actualVals = BaseVector::create(VARCHAR(), kTotalRows, pool());
+  container.extractColumnResident(allRows.data(), kTotalRows, 0, actualIds);
+  container.extractColumnResident(allRows.data(), kTotalRows, 1, actualVals);
+  test::assertEqualVectors(expected->childAt(0), actualIds);
+  test::assertEqualVectors(expected->childAt(1), actualVals);
+  EXPECT_GT(bulk.releaseLoadedChunks(), 0);
+
+  // Pop early-sealed chunk 0 and verify chunk 1 via ChunkRowDirectory lookup.
+  container.popFrontRows(kFirstRows);
+  auto window = container.beginReadOnlyWindowReadSegments({&seg, 1});
+  const SegmentRowRange tailRange{seg, kFirstRows, kSecondRows};
+  auto tailRows = window.loadRowsScoped({&tailRange, 1});
+  ASSERT_EQ(kSecondRows, tailRows.size());
+  auto tailIds = BaseVector::create(BIGINT(), kSecondRows, pool());
+  auto tailVals = BaseVector::create(VARCHAR(), kSecondRows, pool());
+  container.extractColumnResident(tailRows.data(), kSecondRows, 0, tailIds);
+  container.extractColumnResident(tailRows.data(), kSecondRows, 1, tailVals);
+  auto expectedTail = makeBatch(kFirstRows, kSecondRows);
+  test::assertEqualVectors(expectedTail->childAt(0), tailIds);
+  test::assertEqualVectors(expectedTail->childAt(1), tailVals);
+}
+
 } // namespace
 } // namespace bytedance::bolt::exec::bm

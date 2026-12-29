@@ -21,6 +21,7 @@
 #include <folly/Likely.h>
 
 #include <cstring>
+#include <limits>
 
 namespace bytedance::bolt::exec::bm {
 namespace {
@@ -107,10 +108,47 @@ void BmRowContainer::appendResidentRows(
   const auto probedByte = hasProbed ? layout_.probedFlagByteOffset() : 0;
   const auto probedClearMask =
       hasProbed ? static_cast<char>(~layout_.probedFlagMask()) : char{0};
-  const bool checkHeapSeal =
+  const bool checkHeapTarget =
       chunkHeapTargetBytes_ != 0 && !layout_.variableColumns().empty();
+  const bool checkEarlyHeapSeal =
+      checkHeapTarget && segments_.earlyHeapSealEnabled();
+  const auto& variableColumns = layout_.variableColumns();
+  const ChunkData* cachedChunk = nullptr;
+  size_t cachedHeapBlocks = 0;
+  uint32_t cachedMinRows = std::numeric_limits<uint32_t>::max();
   for (const auto* source : rows) {
     BOLT_CHECK_NOT_NULL(source);
+    if (checkEarlyHeapSeal) {
+      const auto* chunk = segment.writeCursor.chunk;
+      if (chunk != nullptr && !chunk->heapBlocks.empty()) {
+        if (FOLLY_UNLIKELY(
+                chunk != cachedChunk ||
+                chunk->heapBlocks.size() != cachedHeapBlocks)) {
+          cachedChunk = chunk;
+          cachedHeapBlocks = chunk->heapBlocks.size();
+          cachedMinRows = segments_.earlySealMinRows(*chunk);
+        }
+        if (FOLLY_UNLIKELY(chunk->meta.rowCount > cachedMinRows)) {
+          uint64_t rowHeapBytes = 0;
+          for (const auto& column : variableColumns) {
+            if (layout_.isNull(source, column)) {
+              continue;
+            }
+            StringView value;
+            std::memcpy(&value, source + column.offset, sizeof(value));
+            if (!value.isInline()) {
+              rowHeapBytes += value.size();
+            }
+          }
+          const auto& lastHeap = chunk->heapBlocks.back();
+          const uint64_t heapRemaining =
+              lastHeap.size > lastHeap.used ? lastHeap.size - lastHeap.used : 0;
+          if (FOLLY_UNLIKELY(rowHeapBytes > heapRemaining)) {
+            segments_.maybeSealBeforeRowHeapWrite(segment, rowHeapBytes);
+          }
+        }
+      }
+    }
     auto* target = rowCopier_.copyRowToSegment(segment, source);
     if (hasNext) {
       char* next = nullptr;
@@ -120,7 +158,7 @@ void BmRowContainer::appendResidentRows(
       target[probedByte] &= probedClearMask;
     }
     if (FOLLY_UNLIKELY(
-            checkHeapSeal && segment.writeCursor.chunk->sealRequested)) {
+            checkHeapTarget && segment.writeCursor.chunk->sealRequested)) {
       segments_.sealChunkAtBatchBoundary(segment);
     }
   }
