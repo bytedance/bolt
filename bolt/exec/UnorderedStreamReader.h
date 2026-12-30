@@ -109,11 +109,12 @@ class UnorderedStreamReader {
   bool nextBatch(RowVectorPtr& batch, vector_size_t resultOffset) {
     MicrosecondTimer timer(&spillReadTimeUs_);
     while (FOLLY_LIKELY(currentStream < streams_.size())) {
-      if (FOLLY_LIKELY(
-              streams_[currentStream]->nextBatch(batch, resultOffset))) {
+      auto* stream = static_cast<::bytedance::bolt::BatchStream*>(
+          streams_[currentStream].get());
+      if (FOLLY_LIKELY(stream->nextBatch(batch, resultOffset))) {
         return true;
       }
-      spillReadIOTimeUs_ += streams_[currentStream]->getSpillReadIOTime();
+      spillReadIOTimeUs_ += stream->getSpillReadIOTime();
       ++currentStream;
     }
     return false;
