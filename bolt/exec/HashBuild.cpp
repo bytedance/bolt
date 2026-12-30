@@ -1319,9 +1319,9 @@ bool HashBuild::finishHashBuild() {
   }
   HashJoinTableSpillFunc spillPublishedTable;
   std::function<void(const common::SpillStats&)> recordBridgeSpill;
-  if (spiller_ != nullptr && spillPartitions.empty() && !hybridJoin_ &&
-      !restoringRangePartition_ && table_->numDistinct() > 0 &&
-      joinNode_->reusableHashTable() == nullptr &&
+  if (spiller_ != nullptr && !exceededMaxSpillLevelLimit_ &&
+      spillPartitions.empty() && !hybridJoin_ && !restoringRangePartition_ &&
+      table_->numDistinct() > 0 && joinNode_->reusableHashTable() == nullptr &&
       (!isInputFromSpill() || spiller_->hashBits().numBits() > 0) &&
       !operatorCtx_->task()->isGroupedExecution() &&
       !operatorCtx_->driverCtx()->queryConfig().morselDrivenEnabled()) {

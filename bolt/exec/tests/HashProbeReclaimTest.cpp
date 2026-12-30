@@ -46,7 +46,7 @@ namespace {
 uint64_t reclaimTaskMemory(Task& task) {
   memory::ScopedMemoryArbitrationContext arbitration;
   memory::MemoryReclaimer::Stats stats;
-  return task.pool()->reclaim(1, 0, stats);
+  return task.pool()->reclaim(0, 0, stats);
 }
 
 bool waitForFinishedDrivers(const Task& task, uint32_t count) {
@@ -80,7 +80,8 @@ class HashProbeReclaimTest : public OperatorTestBase {
       bool reclaimOnRestoredPartition,
       bool spillEnabled = true,
       bool hybridJoin = false,
-      bool zeroPartitionBits = false);
+      bool zeroPartitionBits = false,
+      const std::string& maxSpillLevel = "");
 
   void testRangePartitionProbeSpill(
       RangeSpillTrigger trigger,
@@ -250,7 +251,8 @@ void HashProbeReclaimTest::testReclaimAfterOutput(
     bool reclaimOnRestoredPartition,
     bool spillEnabled,
     bool hybridJoin,
-    bool zeroPartitionBits) {
+    bool zeroPartitionBits,
+    const std::string& maxSpillLevel) {
   constexpr int32_t kRows = 1024;
   constexpr int32_t kProbeBatches = 3;
   // The restored table must cross a reservation quantum on its own, even
@@ -303,6 +305,9 @@ void HashProbeReclaimTest::testReclaimAfterOutput(
   }
   configs.emplace(
       core::QueryConfig::kHybridJoinEnabled, hybridJoin ? "true" : "false");
+  if (!maxSpillLevel.empty()) {
+    configs.emplace(core::QueryConfig::kMaxSpillLevel, maxSpillLevel);
+  }
   params.queryCtx = newSpillQuery(nullptr, std::move(configs));
 
   auto cursor = TaskCursor::create(params);
@@ -329,8 +334,10 @@ void HashProbeReclaimTest::testReclaimAfterOutput(
     const auto beforeSecondReclaim = toPlanStats(task->taskStats());
     ASSERT_EQ(beforeSecondReclaim.at(probeId).outputVectors, kProbeBatches);
     // Each remaining probe batch contains the same keys, so each restored
-    // partition has more input after its first result.
-    EXPECT_EQ(reclaimTaskMemory(*task) > 0, !zeroPartitionBits);
+    // partition has more input after its first result. Reclaim is disabled if
+    // the restored partition reached the configured max spill level.
+    const bool expectSecondReclaim = !zeroPartitionBits && maxSpillLevel != "0";
+    EXPECT_EQ(reclaimTaskMemory(*task) > 0, expectSecondReclaim);
     results.push_back(cursor->current());
   }
   while (cursor->moveNext()) {
@@ -364,6 +371,81 @@ TEST_F(HashProbeReclaimTest, spillDisabledDoesNotReclaim) {
 
 TEST_F(HashProbeReclaimTest, hybridJoinDoesNotReclaim) {
   testReclaimAfterOutput(false, true, true);
+}
+
+TEST_F(HashProbeReclaimTest, maxSpillLevelDisablesProbeReclaim) {
+  testReclaimAfterOutput(true, true, false, false, "0");
+}
+
+TEST_F(HashProbeReclaimTest, smallTargetReclaimKeepsPublishedTable) {
+  constexpr int32_t kRows = 4096;
+  constexpr int32_t kOutputBatchRows = 262144;
+  const auto build = makeRowVector(
+      {"build_key", "build_id"},
+      {makeFlatVector<int64_t>(kRows, [](auto row) { return row; }),
+       makeFlatVector<int64_t>(kRows, [](auto row) { return row; })});
+  const auto probe = makeRowVector(
+      {"probe_key"},
+      {makeFlatVector<int64_t>(kRows, [](auto row) { return row; })});
+  createDuckDbTable("probe", {probe});
+  createDuckDbTable("build", {build});
+
+  auto idGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto spillDirectory = TempDirectoryPath::create();
+  CursorParameters params;
+  params.planNode = PlanBuilder(idGenerator)
+                        .values({probe})
+                        .hashJoin(
+                            {"probe_key"},
+                            {"build_key"},
+                            PlanBuilder(idGenerator).values({build}).planNode(),
+                            "",
+                            {"build_id"})
+                        .planNode();
+  params.serialExecution = true;
+  params.spillDirectory = spillDirectory->path;
+  std::unordered_map<std::string, std::string> configs{
+      {core::QueryConfig::kSpillWriteBufferSize, "0"},
+      {core::QueryConfig::kSpillNumPartitionBits, "3"},
+      {core::QueryConfig::kPreferredOutputBatchRows,
+       std::to_string(kOutputBatchRows)},
+      {core::QueryConfig::kMaxOutputBatchRows,
+       std::to_string(kOutputBatchRows)},
+      {core::QueryConfig::kHashJoinSkewedPartitionEnabled, "false"}};
+  params.queryCtx = newSpillQuery(nullptr, std::move(configs));
+
+  auto cursor = TaskCursor::create(params);
+  const auto& task = cursor->task();
+  auto cancelOnFailure = folly::makeGuard([&] {
+    if (task->isRunning()) {
+      task->requestCancel().wait();
+    }
+  });
+  ASSERT_TRUE(cursor->moveNext());
+  ASSERT_EQ(cursor->current()->size(), kRows);
+  const auto beforeReclaim = toPlanStats(task->taskStats());
+  ASSERT_EQ(beforeReclaim.at(params.planNode->id()).spilledRows, 0);
+
+  // The small target is satisfied by releasing probe buffers; the published
+  // hash table must stay in memory.
+  memory::ScopedMemoryArbitrationContext arbitration;
+  memory::MemoryReclaimer::Stats stats;
+  task->pool()->reclaim(1, 0, stats);
+  const auto afterReclaim = toPlanStats(task->taskStats());
+  EXPECT_EQ(afterReclaim.at(params.planNode->id()).spilledRows, 0);
+
+  std::vector<RowVectorPtr> results{cursor->current()};
+  while (cursor->moveNext()) {
+    results.push_back(cursor->current());
+  }
+  assertResults(
+      results,
+      params.planNode->outputType(),
+      "SELECT build_id FROM probe JOIN build ON probe_key = build_key",
+      duckDbQueryRunner_);
+  results.clear();
+  cursor.reset();
+  waitForAllTasksToBeDeleted();
 }
 
 TEST_F(HashProbeReclaimTest, probeTriggeredRangePartitionSpill) {

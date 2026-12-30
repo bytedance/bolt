@@ -38,6 +38,7 @@
 #include <unordered_map>
 #include "bolt/common/base/Counters.h"
 #include "bolt/common/base/StatsReporter.h"
+#include "bolt/common/base/SuccinctPrinter.h"
 #include "bolt/exec/OperatorUtils.h"
 #include "bolt/exec/Task.h"
 #include "bolt/expression/FieldReference.h"
@@ -505,6 +506,7 @@ void HashProbe::asyncWaitForHashTable() {
       hashBuildResult->restoredPartitionId,
       hashBuildResult->spillPartitionIds,
       hashBuildResult->offsetToJoinBits);
+  checkMaxSpillLevel(hashBuildResult->restoredPartitionId);
 
   if (table_->numDistinct() == 0) {
     if (skipProbeOnEmptyBuild()) {
@@ -1210,6 +1212,7 @@ void HashProbe::checkStateTransition(ProbeOperatorState state) {
 }
 
 RowVectorPtr HashProbe::getOutput() {
+  auto releaseReservation = folly::makeGuard([&] { pool()->release(); });
   if (isFinished()) {
     return nullptr;
   }
@@ -1219,15 +1222,9 @@ RowVectorPtr HashProbe::getOutput() {
 
 RowVectorPtr HashProbe::getOutputInternal(bool toSpillOutput) {
   // Arbitration can drain pending output and spill the published table.
-  bool reserved = false;
   if (!toSpillOutput) {
-    reserved = ensureOutputFits();
+    ensureOutputFits();
   }
-  auto releaseReservation = folly::makeGuard([&] {
-    if (reserved) {
-      pool()->release();
-    }
-  });
   if (auto output = readSpilledOutput()) {
     return output;
   }
@@ -2095,7 +2092,56 @@ void HashProbe::setRunning() {
 }
 
 bool HashProbe::canReclaim() const {
-  return registeredProber_.load(std::memory_order_relaxed) && spillEnabled();
+  return registeredProber_.load(std::memory_order_relaxed) && spillEnabled() &&
+      !exceededMaxSpillLevelLimit_.load(std::memory_order_relaxed);
+}
+
+void HashProbe::checkMaxSpillLevel(
+    const std::optional<SpillPartitionId>& restoredPartitionId) {
+  if (!spillEnabled() || !restoredPartitionId.has_value()) {
+    exceededMaxSpillLevelLimit_.store(false, std::memory_order_relaxed);
+    return;
+  }
+  const auto& spillConfig = spillConfig_.value();
+  bool exceeded = false;
+  if (spillConfig.maxSpillLevel >= 0) {
+    // Level 0 starts at startPartitionBit; deeper levels advance by
+    // joinRepartitionBits after the first joinPartitionBits.
+    const uint8_t startBit = spillConfig.startPartitionBit;
+    const uint8_t bitOffset = restoredPartitionId->partitionBitOffset();
+    if (bitOffset < startBit) {
+      exceededMaxSpillLevelLimit_.store(false, std::memory_order_relaxed);
+      return;
+    }
+    int32_t nextLevel{1};
+    uint8_t nextBits = spillConfig.joinRepartitionBits;
+    if (bitOffset > startBit) {
+      const int32_t delta = static_cast<int32_t>(bitOffset) - startBit -
+          spillConfig.joinPartitionBits;
+      if (spillConfig.joinRepartitionBits == 0 || delta < 0 ||
+          delta % spillConfig.joinRepartitionBits != 0) {
+        exceededMaxSpillLevelLimit_.store(false, std::memory_order_relaxed);
+        return;
+      }
+      nextLevel = 2 + delta / spillConfig.joinRepartitionBits;
+      nextBits = spillConfig.joinRepartitionBits;
+    }
+    const int32_t nextStartBit = static_cast<int32_t>(bitOffset) +
+        (bitOffset == startBit ? spillConfig.joinPartitionBits
+                               : spillConfig.joinRepartitionBits);
+    exceeded =
+        nextLevel > spillConfig.maxSpillLevel || nextStartBit + nextBits > 64;
+  }
+  if (!exceeded) {
+    exceededMaxSpillLevelLimit_.store(false, std::memory_order_relaxed);
+    return;
+  }
+  if (!exceededMaxSpillLevelLimit_.exchange(true, std::memory_order_relaxed)) {
+    RECORD_METRIC_VALUE(kMetricMaxSpillLevelExceededCount);
+    LOG(WARNING) << "Exceeded spill level limit: " << spillConfig.maxSpillLevel
+                 << ", and disable spilling for memory pool: "
+                 << pool()->name();
+  }
 }
 
 bool HashProbe::canSpillTable() const {
@@ -2104,9 +2150,9 @@ bool HashProbe::canSpillTable() const {
       !canReplaceWithDynamicFilter_ && !hasSpilledOutput();
 }
 
-bool HashProbe::ensureOutputFits() {
+void HashProbe::ensureOutputFits() {
   if (!canSpillCurrentTable_ || !canReclaim() || !canSpillTable()) {
-    return false;
+    return;
   }
   const bool hasOutput = input_
       ? (filter_ ||
@@ -2115,16 +2161,27 @@ bool HashProbe::ensureOutputFits() {
           (!results_.atEnd() || hasPendingInputRow())
       : !hasMoreInput() && lastProber_ && needLastProbe();
   if (!hasOutput) {
-    return false;
+    return;
   }
   const uint64_t bytesToReserve =
       operatorCtx_->driverCtx()->queryConfig().preferredOutputBatchBytes() *
       1.2;
   if (pool()->availableReservation() >= bytesToReserve) {
-    return false;
+    return;
   }
-  Operator::ReclaimableSectionGuard guard(this);
-  return pool()->maybeReserve(bytesToReserve);
+  {
+    Operator::ReclaimableSectionGuard guard(this);
+    if (pool()->maybeReserve(bytesToReserve)) {
+      return;
+    }
+  }
+  LOG(WARNING) << "Failed to reserve " << succinctBytes(bytesToReserve)
+               << " for memory pool " << pool()->name()
+               << ", root pool: " << pool()->root()->name()
+               << ", used: " << succinctBytes(pool()->usedBytes())
+               << ", reservation: " << succinctBytes(pool()->reservedBytes())
+               << ", root pool reservation: "
+               << succinctBytes(pool()->root()->reservedBytes());
 }
 
 void HashProbe::ensureLazyInputLoaded() {
@@ -2173,11 +2230,14 @@ void HashProbe::ensureLazyInputLoaded() {
 bool HashProbe::nonReclaimableState() const {
   return (state_ != ProbeOperatorState::kRunning &&
           state_ != ProbeOperatorState::kWaitForPeers) ||
-      nonReclaimableSection_ || !canSpillTable();
+      nonReclaimableSection_ ||
+      exceededMaxSpillLevelLimit_.load(std::memory_order_relaxed) ||
+      spiller_ != nullptr || table_ == nullptr || table_->numDistinct() == 0 ||
+      !canSpillTable();
 }
 
 void HashProbe::reclaim(
-    uint64_t /*targetBytes*/,
+    uint64_t targetBytes,
     memory::MemoryReclaimer::Stats& stats) {
   if (!canReclaim() || !joinBridge_->canSpillHashTable()) {
     return;
@@ -2202,16 +2262,32 @@ void HashProbe::reclaim(
     hasMoreProbeInput |= probe->hasMoreInput();
   }
 
+  uint64_t releasedBytes{0};
+  bool hasLoadingLazyInput{false};
   for (auto* op : operators) {
     auto* probe = static_cast<HashProbe*>(op);
+    const auto reservedBefore = probe->pool()->reservedBytes();
     if (!probe->loadingLazyInput_) {
       RuntimeStatWriterScopeGuard statsWriterGuard(probe);
       probe->spillOutput();
+    } else {
+      hasLoadingLazyInput = true;
     }
     // A loader keeps its input and selected rows for re-probe. Discard the
     // old iterator and output buffers on every peer before clearing the table.
     probe->clearBuffers();
     probe->pool()->release();
+    const auto reservedAfter = probe->pool()->reservedBytes();
+    if (reservedBefore > reservedAfter) {
+      releasedBytes += reservedBefore - reservedAfter;
+    }
+  }
+
+  // If spilling pending output and releasing buffers already met the target,
+  // keep the published table and continue probing instead of spilling the
+  // whole table and activating the probe input spiller.
+  if (!hasLoadingLazyInput && targetBytes > 0 && releasedBytes >= targetBytes) {
+    return;
   }
 
   // Probed flags must include matches from pending input before spilling the

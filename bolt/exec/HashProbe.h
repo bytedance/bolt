@@ -120,9 +120,10 @@ class HashProbe : public Operator {
 
   bool canSpillTable() const;
   bool nonReclaimableState() const;
-  // Returns true if this getOutput call acquired a reservation to release.
-  bool ensureOutputFits();
+  void ensureOutputFits();
   void ensureLazyInputLoaded();
+  void checkMaxSpillLevel(
+      const std::optional<SpillPartitionId>& restoredPartitionId);
 
   // Processes the current input or drains pending output when spilling.
   RowVectorPtr getOutputInternal(bool toSpillOutput);
@@ -330,6 +331,10 @@ class HashProbe : public Operator {
   std::shared_ptr<HashJoinBridge> joinBridge_;
   // Reservation estimates can read this before the task is paused.
   std::atomic_bool registeredProber_;
+
+  // Disable probe reclaim once the restored build partition reaches the
+  // configured maximum spill level. Mirrors Velox HashProbe behavior.
+  std::atomic_bool exceededMaxSpillLevelLimit_{false};
 
   ProbeOperatorState state_{ProbeOperatorState::kWaitForBuild};
 
