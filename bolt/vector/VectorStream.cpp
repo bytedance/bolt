@@ -241,7 +241,19 @@ void VectorStreamGroup::read(
     RowTypePtr type,
     RowVectorPtr* result,
     const VectorSerde::Options* options) {
-  getVectorSerde()->deserialize(source, pool, type, result, options);
+  read(source, pool, std::move(type), result, 0, options);
+}
+
+// static
+void VectorStreamGroup::read(
+    ByteInputStream* source,
+    bolt::memory::MemoryPool* pool,
+    RowTypePtr type,
+    RowVectorPtr* result,
+    vector_size_t resultOffset,
+    const VectorSerde::Options* options) {
+  getVectorSerde()->deserialize(
+      source, pool, std::move(type), result, resultOffset, options);
 }
 
 folly::IOBuf rowVectorToIOBuf(

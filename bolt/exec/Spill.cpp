@@ -386,13 +386,23 @@ std::unique_ptr<BatchStream> ConcatFilesSpillBatchStream::create(
 }
 
 bool ConcatFilesSpillBatchStream::nextBatch(RowVectorPtr& batch) {
+  return nextBatch(batch, 0);
+}
+
+bool ConcatFilesSpillBatchStream::nextBatch(
+    RowVectorPtr& batch,
+    vector_size_t resultOffset) {
   TestValue::adjust(
       "bytedance::bolt::exec::ConcatFilesSpillBatchStream::nextBatch", nullptr);
-  BOLT_CHECK_NULL(batch);
   BOLT_CHECK(!atEnd_);
+  if (resultOffset == 0) {
+    BOLT_CHECK_NULL(batch);
+  } else {
+    BOLT_CHECK_NOT_NULL(batch);
+  }
   for (; fileIndex_ < spillFiles_.size(); ++fileIndex_) {
     BOLT_CHECK_NOT_NULL(spillFiles_[fileIndex_]);
-    if (spillFiles_[fileIndex_]->nextBatch(batch)) {
+    if (spillFiles_[fileIndex_]->nextBatch(batch, resultOffset)) {
       BOLT_CHECK_NOT_NULL(batch);
       return true;
     }
@@ -401,6 +411,15 @@ bool ConcatFilesSpillBatchStream::nextBatch(RowVectorPtr& batch) {
   spillFiles_.clear();
   atEnd_ = true;
   return false;
+}
+
+bool ConcatFilesSpillBatchStream::supportsAppendInDeserialize() const {
+  for (const auto& spillFile : spillFiles_) {
+    if (spillFile != nullptr && !spillFile->supportsAppendInDeserialize()) {
+      return false;
+    }
+  }
+  return true;
 }
 
 void FileSpillMergeStream::nextBatch() {

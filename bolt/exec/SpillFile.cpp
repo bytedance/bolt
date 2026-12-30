@@ -959,16 +959,32 @@ SpillReadFileBase::SpillReadFileBase(
           serdeKind_.has_value() ? getNamedVectorSerde(*serdeKind_) : nullptr) {
 }
 
-bool SpillReadFile::nextBatch(RowVectorPtr& rowVector) {
+bool SpillReadFile::supportsAppendInDeserialize() const {
+  const auto* serde = serde_ != nullptr ? serde_ : getVectorSerde();
+  return serde->supportsAppendInDeserialize();
+}
+
+bool SpillReadFile::nextBatch(
+    RowVectorPtr& rowVector,
+    vector_size_t resultOffset) {
   if (input_->atEnd()) {
     spillReadIOTimeUs_ = inputSpillReadIOTimeUs();
     return false;
   }
+  if (resultOffset > 0) {
+    BOLT_CHECK_NOT_NULL(rowVector);
+    BOLT_CHECK(
+        supportsAppendInDeserialize(),
+        "VectorSerde {} does not support append in deserialize",
+        serde_ != nullptr ? VectorSerde::kindName(serde_->kind())
+                          : VectorSerde::kindName(getVectorSerde()->kind()));
+  }
   if (serde_ != nullptr) {
-    serde_->deserialize(input_.get(), pool_, type_, &rowVector, &readOptions_);
+    serde_->deserialize(
+        input_.get(), pool_, type_, &rowVector, resultOffset, &readOptions_);
   } else {
     VectorStreamGroup::read(
-        input_.get(), pool_, type_, &rowVector, &readOptions_);
+        input_.get(), pool_, type_, &rowVector, resultOffset, &readOptions_);
   }
   return true;
 }

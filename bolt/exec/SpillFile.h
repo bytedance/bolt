@@ -472,7 +472,8 @@ class SpillReadFile : public SpillReadFileBase {
   }
 
   void reuse();
-  bool nextBatch(RowVectorPtr& rowVector);
+  bool nextBatch(RowVectorPtr& rowVector, vector_size_t resultOffset = 0);
+  bool supportsAppendInDeserialize() const;
 };
 
 class RowBasedSpillReadFile : public SpillReadFileBase {

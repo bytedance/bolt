@@ -39,6 +39,8 @@
 #include "bolt/exec/HashBuild.h"
 #include "bolt/exec/HashJoinBridge.h"
 #include "bolt/exec/PlanNodeStats.h"
+#include "bolt/exec/Spill.h"
+#include "bolt/exec/SpillFile.h"
 #include "bolt/exec/TableScan.h"
 #include "bolt/exec/tests/utils/ArbitratorTestUtil.h"
 #include "bolt/exec/tests/utils/AssertQueryBuilder.h"
@@ -10529,6 +10531,274 @@ TEST_F(HashJoinTest, mixedGroupedExecutionMultipleSplitGroupsSingleDriver) {
       }
     }
   }
+}
+
+TEST_F(HashJoinTest, probeSpillInputReplayBatching) {
+  constexpr int32_t kProbeBatches = 20;
+  constexpr int32_t kProbeRowsPerBatch = 1000;
+  constexpr int32_t kOutputBatchRows = 4000;
+  constexpr int32_t kProbeRows = kProbeBatches * kProbeRowsPerBatch;
+  constexpr int32_t kBuildRows = 2;
+  constexpr int32_t kOutputRows = kProbeRows * kBuildRows;
+
+  std::vector<RowVectorPtr> probeVectors;
+  probeVectors.reserve(kProbeBatches);
+  for (int32_t batch = 0; batch < kProbeBatches; ++batch) {
+    const auto start = batch * kProbeRowsPerBatch;
+    probeVectors.push_back(makeRowVector(
+        {"t0", "t1"},
+        {makeFlatVector<int64_t>(
+             kProbeRowsPerBatch, [](auto /*row*/) { return 1; }),
+         makeFlatVector<int64_t>(
+             kProbeRowsPerBatch, [start](auto row) { return start + row; })}));
+  }
+
+  std::vector<RowVectorPtr> buildVectors;
+  buildVectors.reserve(kBuildRows);
+  for (int32_t row = 0; row < kBuildRows; ++row) {
+    buildVectors.push_back(makeRowVector(
+        {"u0", "u1"},
+        {makeFlatVector<int64_t>(1, [](auto /*row*/) { return 1; }),
+         makeFlatVector<int64_t>(1, [row](auto /*row*/) { return row; })}));
+  }
+
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", buildVectors);
+
+  uint64_t hashProbeOutputVectors{0};
+  uint64_t hashProbeOutputPositions{0};
+  HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
+      .numDrivers(1)
+      .probeKeys({"t0"})
+      .probeVectors(std::move(probeVectors))
+      .buildKeys({"u0"})
+      .buildVectors(std::move(buildVectors))
+      .joinOutputLayout({"t0", "t1"})
+      .referenceQuery("SELECT t0, t1 FROM t, u WHERE t0 = u0")
+      .config(
+          core::QueryConfig::kPreferredOutputBatchRows,
+          std::to_string(kOutputBatchRows))
+      .config(core::QueryConfig::kSpillWriteBufferSize, "0")
+      .config(core::QueryConfig::kHashJoinSkewedPartitionEnabled, "false")
+      .maxSpillLevel(0)
+      .verifier([&](const std::shared_ptr<Task>& task, bool hasSpill) {
+        if (!hasSpill) {
+          return;
+        }
+        const auto stats = task->taskStats();
+        uint64_t outputVectors = 0;
+        uint64_t outputPositions = 0;
+        for (const auto& pipeline : stats.pipelineStats) {
+          for (const auto& op : pipeline.operatorStats) {
+            if (op.operatorType == "HashProbe") {
+              outputVectors += op.outputVectors;
+              outputPositions += op.outputPositions;
+            }
+          }
+        }
+        hashProbeOutputVectors = outputVectors;
+        hashProbeOutputPositions = outputPositions;
+      })
+      .run();
+
+  ASSERT_EQ(hashProbeOutputPositions, kOutputRows);
+  ASSERT_EQ(hashProbeOutputVectors, kOutputRows / kOutputBatchRows);
+}
+
+TEST_F(HashJoinTest, probeSpillInputReplayBatchingRangePartition) {
+  constexpr int32_t kBuildBatches = 2;
+  constexpr int32_t kBuildRowsPerBatch = 1000;
+  constexpr int32_t kProbeBatches = 10;
+  constexpr int32_t kProbeRowsPerBatch = 100;
+  constexpr int64_t kBuildKeyOneRows = 1800;
+  constexpr int64_t kExpectedOutputRows =
+      2 * kBuildKeyOneRows + kProbeBatches * kProbeRowsPerBatch - 2;
+
+  std::vector<RowVectorPtr> buildVectors;
+  buildVectors.reserve(kBuildBatches);
+  for (int32_t batch = 0; batch < kBuildBatches; ++batch) {
+    const auto start = batch * kBuildRowsPerBatch;
+    buildVectors.push_back(makeRowVector(
+        {"u0", "u1"},
+        {makeFlatVector<int64_t>(
+             kBuildRowsPerBatch,
+             [start](auto row) {
+               const auto global = start + row;
+               return row % 10 == 0 ? 2 + (global % 997) : 1;
+             }),
+         makeFlatVector<int64_t>(
+             kBuildRowsPerBatch, [start](auto row) { return start + row; })}));
+  }
+
+  std::vector<RowVectorPtr> probeVectors;
+  probeVectors.reserve(kProbeBatches);
+  for (int32_t batch = 0; batch < kProbeBatches; ++batch) {
+    const auto start = batch * kProbeRowsPerBatch;
+    probeVectors.push_back(makeRowVector(
+        {"t0", "t1"},
+        {makeFlatVector<int64_t>(
+             kProbeRowsPerBatch,
+             [start](auto row) {
+               const auto global = start + row;
+               return global % 500 == 0 ? 1 : 10000 + global;
+             }),
+         makeFlatVector<int64_t>(
+             kProbeRowsPerBatch, [start](auto row) { return start + row; })}));
+  }
+
+  createDuckDbTable("t", probeVectors);
+  createDuckDbTable("u", buildVectors);
+
+  bool usedRangePartition{false};
+  uint64_t hashProbeOutputPositions{0};
+  HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
+      .numDrivers(1)
+      .probeKeys({"t0"})
+      .probeVectors(std::move(probeVectors))
+      .buildKeys({"u0"})
+      .buildVectors(std::move(buildVectors))
+      .joinType(core::JoinType::kLeft)
+      .joinOutputLayout({"t0", "t1"})
+      .referenceQuery("SELECT t0, t1 FROM t LEFT JOIN u ON t0 = u0")
+      .config(core::QueryConfig::kPreferredOutputBatchRows, "400")
+      .config(core::QueryConfig::kSpillWriteBufferSize, "0")
+      .config(core::QueryConfig::kMaxSpillFileSize, "1000")
+      .verifier([&](const std::shared_ptr<Task>& task, bool hasSpill) {
+        if (!hasSpill) {
+          return;
+        }
+        const auto stats = task->taskStats();
+        uint64_t outputPositions = 0;
+        for (const auto& pipeline : stats.pipelineStats) {
+          for (const auto& op : pipeline.operatorStats) {
+            if (op.operatorType == "HashBuild") {
+              const auto it =
+                  op.runtimeStats.find("skewedHashBuildUsingRangePartition");
+              if (it != op.runtimeStats.end() && it->second.count > 0) {
+                usedRangePartition = true;
+              }
+            } else if (op.operatorType == "HashProbe") {
+              outputPositions += op.outputPositions;
+            }
+          }
+        }
+        hashProbeOutputPositions = outputPositions;
+        ASSERT_EQ(outputPositions, kExpectedOutputRows);
+      })
+      .run();
+
+  ASSERT_TRUE(usedRangePartition);
+  ASSERT_EQ(hashProbeOutputPositions, kExpectedOutputRows);
+}
+
+TEST_F(HashJoinTest, spillReadFileAppendAtOffset) {
+  const auto type = ROW(
+      {{"c0", INTEGER()},
+       {"c1", VARCHAR()},
+       {"c2", ARRAY(INTEGER())},
+       {"c3", MAP(VARCHAR(), BIGINT())},
+       {"c4", ROW({"a", "b"}, {INTEGER(), VARCHAR()})}});
+
+  constexpr vector_size_t kPageRows = 7;
+  constexpr vector_size_t kNumPages = 4;
+  constexpr vector_size_t kTargetRows = 14;
+  VectorFuzzer fuzzer(
+      {.vectorSize = kPageRows,
+       .nullRatio = 0.25,
+       .stringVariableLength = true,
+       .containerVariableLength = true,
+       .allowLazyVector = false},
+      pool_.get());
+  std::vector<RowVectorPtr> pages;
+  pages.reserve(kNumPages);
+  for (int32_t i = 0; i < kNumPages; ++i) {
+    pages.push_back(fuzzer.fuzzInputFlatRow(type));
+  }
+
+  auto spillDir = TempDirectoryPath::create();
+  common::SpillConfig::SpillIOConfig ioConfig{
+      [&]() -> const std::string& { return spillDir->path; },
+      [](uint64_t) {},
+      "spillReadFileAppendAtOffset",
+      0,
+      false,
+      0,
+      common::CompressionKind_NONE,
+      "",
+      std::optional<VectorSerde::Kind>{}};
+  folly::Synchronized<common::SpillStats> spillStats;
+  SpillState spillState(ioConfig, 1, {}, 1UL << 30, pool_.get(), &spillStats);
+  spillState.setPartitionSpilled(0);
+  for (const auto& page : pages) {
+    spillState.appendToPartition(0, page);
+  }
+  auto files = spillState.finish(0);
+  ASSERT_EQ(files.size(), 1);
+
+  auto reader = SpillReadFile::create(files[0], pool_.get(), false);
+  ASSERT_TRUE(reader->supportsAppendInDeserialize());
+
+  std::vector<RowVectorPtr> readBatches;
+  for (;;) {
+    RowVectorPtr batch =
+        BaseVector::create<RowVector>(type, kTargetRows, pool_.get());
+    batch->resize(0);
+    vector_size_t offset = 0;
+    bool gotAny = false;
+    bool checkedCapacity = false;
+    const int32_t* flatValues{nullptr};
+    const StringView* stringValues{nullptr};
+    const vector_size_t* arrayOffsets{nullptr};
+    while (offset < kTargetRows) {
+      if (!reader->nextBatch(batch, offset)) {
+        break;
+      }
+      const auto newSize = batch->size();
+      if (newSize > offset) {
+        offset = newSize;
+        gotAny = true;
+      }
+      if (!checkedCapacity && offset > 0 && offset < kTargetRows) {
+        checkedCapacity = true;
+        flatValues = batch->childAt(0)->asFlatVector<int32_t>()->rawValues();
+        stringValues =
+            batch->childAt(1)->asFlatVector<StringView>()->rawValues();
+        arrayOffsets = batch->childAt(2)->as<ArrayVector>()->rawOffsets();
+      }
+    }
+    if (!gotAny) {
+      break;
+    }
+    ASSERT_EQ(batch->size(), kTargetRows);
+    if (flatValues != nullptr) {
+      ASSERT_EQ(
+          flatValues, batch->childAt(0)->asFlatVector<int32_t>()->rawValues());
+      ASSERT_EQ(
+          stringValues,
+          batch->childAt(1)->asFlatVector<StringView>()->rawValues());
+      ASSERT_EQ(
+          arrayOffsets, batch->childAt(2)->as<ArrayVector>()->rawOffsets());
+    }
+    readBatches.push_back(std::move(batch));
+  }
+
+  ASSERT_EQ(readBatches.size(), kNumPages * kPageRows / kTargetRows);
+  vector_size_t row = 0;
+  for (const auto& batch : readBatches) {
+    ASSERT_EQ(batch->size(), kTargetRows);
+    for (vector_size_t i = 0; i < batch->size(); ++i, ++row) {
+      const auto page = row / kPageRows;
+      const auto pageRow = row % kPageRows;
+      ASSERT_EQ(
+          batch->compare(pages[page].get(), i, pageRow, CompareFlags{}), 0)
+          << "row " << row;
+    }
+  }
+
+  RowVectorPtr sentinel = readBatches.back();
+  const auto sentinelSize = sentinel->size();
+  ASSERT_FALSE(reader->nextBatch(sentinel, sentinelSize));
+  ASSERT_EQ(sentinel->size(), sentinelSize);
 }
 
 } // namespace

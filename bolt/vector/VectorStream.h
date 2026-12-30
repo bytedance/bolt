@@ -371,6 +371,16 @@ class VectorStreamGroup : public StreamArena {
       RowVectorPtr* result,
       const VectorSerde::Options* options = nullptr);
 
+  // Reads data in wire format and appends it to 'result' starting at
+  // 'resultOffset'. The serde must support append in deserialize.
+  static void read(
+      ByteInputStream* source,
+      bolt::memory::MemoryPool* pool,
+      RowTypePtr type,
+      RowVectorPtr* result,
+      vector_size_t resultOffset,
+      const VectorSerde::Options* options = nullptr);
+
   void clear() override {
     StreamArena::clear();
     serializer_->clear();

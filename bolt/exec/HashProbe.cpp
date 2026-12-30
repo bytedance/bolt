@@ -211,6 +211,43 @@ SpillPartitionNumSet toPartitionNumSet(
   }
   return partitionNumSet;
 }
+
+RowVectorPtr createRowVectorWithCapacity(
+    const RowTypePtr& type,
+    vector_size_t capacity,
+    memory::MemoryPool* pool) {
+  auto vector = BaseVector::create<RowVector>(type, capacity, pool);
+  vector->resize(0);
+  return vector;
+}
+
+// Grows null buffers that are already allocated to 'targetRows' rows so that
+// appending subsequent spill pages at increasing offsets does not reallocate
+// and copy the null bitmap. Columns without nulls are left untouched.
+void preallocateNulls(BaseVector& vector, vector_size_t targetRows) {
+  if (vector.nulls() != nullptr) {
+    vector.mutableNulls(targetRows + 8);
+  }
+  if (vector.typeKind() == TypeKind::ROW) {
+    auto* row = vector.as<RowVector>();
+    for (auto& child : row->children()) {
+      if (child != nullptr) {
+        preallocateNulls(*child, targetRows);
+      }
+    }
+  }
+}
+
+bool matchFlagSpillerSupportsAppend(const Spiller* spiller) {
+  if (spiller == nullptr) {
+    return true;
+  }
+  const auto serdeKind = spiller->state().testingSpillSerdeKind();
+  if (!serdeKind.has_value()) {
+    return getVectorSerde()->supportsAppendInDeserialize();
+  }
+  return getNamedVectorSerde(*serdeKind)->supportsAppendInDeserialize();
+}
 } // namespace
 
 HashProbe::HashProbe(
@@ -564,7 +601,8 @@ void HashProbe::addSpillInput() {
   if (input_ != nullptr || noMoreSpillInput_) {
     return;
   }
-  if (FOLLY_UNLIKELY(!spillInputReader_->nextBatch(input_))) {
+
+  auto handleEndOfSpillInput = [this]() {
     recordSpillReadStats();
     if (probeRangePartition_ && needLastProbeSideOutput()) {
       spillMatchFlagReader_.reset();
@@ -579,14 +617,77 @@ void HashProbe::addSpillInput() {
       this->stats().wlock()->finishTiming.add(timing);
     }};
     noMoreInputInternal();
-    return;
+  };
+
+  bool canAppendInDeserialize =
+      spillInputReader_->supportsAppendInDeserialize();
+  if (probeRangePartition_ && needLastProbeSideOutput()) {
+    if (spillMatchFlagReader_) {
+      canAppendInDeserialize = canAppendInDeserialize &&
+          spillMatchFlagReader_->supportsAppendInDeserialize();
+    } else if (matchFlagSpiller_) {
+      canAppendInDeserialize = canAppendInDeserialize &&
+          matchFlagSpillerSupportsAppend(matchFlagSpiller_.get());
+    }
+  }
+
+  if (!canAppendInDeserialize) {
+    if (FOLLY_UNLIKELY(!spillInputReader_->nextBatch(input_))) {
+      handleEndOfSpillInput();
+      return;
+    }
+  } else {
+    const vector_size_t targetRows =
+        std::max<vector_size_t>(outputBatchSize_, 1);
+    RowVectorPtr batch =
+        createRowVectorWithCapacity(probeType_, targetRows, pool());
+    vector_size_t offset = 0;
+    bool gotAny = false;
+    while (offset < targetRows) {
+      if (!spillInputReader_->nextBatch(batch, offset)) {
+        break;
+      }
+      const auto newSize = batch->size();
+      if (newSize > offset) {
+        offset = newSize;
+        gotAny = true;
+        preallocateNulls(*batch, targetRows);
+      }
+    }
+    if (!gotAny) {
+      handleEndOfSpillInput();
+      return;
+    }
+    input_ = std::move(batch);
   }
 
   if (probeRangePartition_ && needLastProbeSideOutput()) {
     if (spillMatchFlagReader_) {
-      spillMatchFlagReader_->nextBatch(accumulatedMatchFlag_);
-      // probe flags's bits should equals input rows's size
-      BOLT_CHECK(accumulatedMatchFlag_->size() == input_->size());
+      if (canAppendInDeserialize) {
+        if (accumulatedMatchFlag_ == nullptr) {
+          accumulatedMatchFlag_ = createRowVectorWithCapacity(
+              matchFlagType_, input_->size(), pool());
+        } else {
+          // Ensure capacity for the accumulated flags and reset their bits.
+          prepareMatchFlag(input_->size(), accumulatedMatchFlag_);
+        }
+        vector_size_t matchFlagOffset = 0;
+        while (matchFlagOffset < input_->size()) {
+          if (!spillMatchFlagReader_->nextBatch(
+                  accumulatedMatchFlag_, matchFlagOffset)) {
+            break;
+          }
+          const auto newSize = accumulatedMatchFlag_->size();
+          if (newSize > matchFlagOffset) {
+            matchFlagOffset = newSize;
+          }
+        }
+        BOLT_CHECK_EQ(matchFlagOffset, input_->size());
+      } else {
+        spillMatchFlagReader_->nextBatch(accumulatedMatchFlag_);
+        // probe flags's bits should equals input rows's size
+        BOLT_CHECK(accumulatedMatchFlag_->size() == input_->size());
+      }
     } else {
       // probe first range partiion
       prepareMatchFlag(input_->size(), accumulatedMatchFlag_);
