@@ -206,9 +206,6 @@ class CastBaseTest : public FunctionBaseTest {
         ASSERT_TRUE(result->isNullAt(i));
       }
     } else {
-      auto msg = queryCtx_->queryConfig().enableOptimizedCast()
-          ? "Cannot cast"
-          : expectedErrorMessage;
       BOLT_ASSERT_THROW(
           evaluate(
               fmt::format("cast(c0 as {})", typeString),
@@ -223,9 +220,6 @@ class CastBaseTest : public FunctionBaseTest {
       const std::vector<std::optional<TFrom>>& input,
       const std::string& expectedErrorMessage,
       const TypePtr& fromType = CppToType<TFrom>::create()) {
-    auto msg = queryCtx_->queryConfig().enableOptimizedCast()
-        ? "Cannot cast"
-        : expectedErrorMessage;
     BOLT_ASSERT_THROW(
         evaluate(
             fmt::format("cast(c0 as {})", typeString),
@@ -240,10 +234,7 @@ class CastBaseTest : public FunctionBaseTest {
     if (::bytedance::bolt::kSparkCompatible) {
       testCast(input, expected);
     } else {
-      auto msg = queryCtx_->queryConfig().enableOptimizedCast()
-          ? "Cannot cast"
-          : expectedErrorMessage;
-      BOLT_ASSERT_THROW(testCast(input, expected), msg);
+      BOLT_ASSERT_THROW(testCast(input, expected), "Cannot cast");
     }
   }
 

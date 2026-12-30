@@ -105,9 +105,6 @@ struct Converter<TypeKind::BOOLEAN, void, TPolicy> {
 
   template <typename From>
   static T cast(const From& v, bool* nullOutput) {
-    // if constexpr (TPolicy::truncate) {
-    //   BOLT_UNSUPPORTED("Conversion to BOOLEAN is not supported");
-    // }
     return folly::to<T>(v);
   }
 
@@ -207,19 +204,9 @@ struct Converter<
       folly::StringPiece v,
       bool* nullOutput,
       bool* hasPoint = nullptr) {
-    // Handling boolean target case fist because it is in this scope
-    if constexpr (std::is_same_v<T, bool>) {
-      return folly::to<T>(v);
-    }
     // following spark & presto semantics
     // trim white spaces(' ', '\r', '\t' and '\n')
     v = folly::trimWhitespace(v);
-
-    // original presto semantics
-    // remove leading ' ', '\r' and '\t'
-    // v = folly::ltrim(v, [](char ch) -> bool {
-    //   return ch == ' ' || ch == '\r' || ch == '\t';
-    // });
 
     // Handling integer target cases
     T result = 0;
@@ -367,18 +354,6 @@ struct Converter<
       return FirstStageLimits::template isNegativeOverflow<FP>(value);
     }
 
-    static int64_t minLimit() {
-      if (kByteOrSmallInt) {
-        return std::numeric_limits<int32_t>::min();
-      }
-      return std::numeric_limits<T>::min();
-    }
-    static int64_t maxLimit() {
-      if (kByteOrSmallInt) {
-        return std::numeric_limits<int32_t>::max();
-      }
-      return std::numeric_limits<T>::max();
-    }
     static T min() {
       if (kByteOrSmallInt) {
         return 0;
@@ -635,46 +610,6 @@ struct Converter<TypeKind::VARCHAR, void, TPolicy> {
         str.find(".") == std::string::npos && isdigit(str[str.length() - 1])) {
       str += ".0";
     }
-  }
-
-  /// Normalize the given floating-point scientific notation string in place, by
-  /// removing the trailing 0s of the coefficient as well as the leading '+' and
-  /// 0s of the exponent. For example, for the given string '3.0000000E+005',
-  /// replace it with '3.0E5'. For '-1.2340000E-010', replace it with
-  /// '-1.234E-10'.
-  static void normalizeScientificNotation(std::string& str) {
-    size_t idxE = str.find('E');
-    BOLT_DCHECK_NE(
-        idxE,
-        std::string::npos,
-        "Expect a character 'E' in scientific notation.");
-
-    int endCoef = idxE - 1;
-    while (endCoef >= 0 && str[endCoef] == '0') {
-      --endCoef;
-    }
-    BOLT_DCHECK_GT(endCoef, 0, "Coefficient should not be all zeros.");
-
-    int pos = endCoef + 1;
-    if (str[endCoef] == '.') {
-      pos++;
-    }
-    str[pos++] = 'E';
-
-    int startExp = idxE + 1;
-    if (str[startExp] == '-') {
-      str[pos++] = '-';
-      startExp++;
-    }
-    while (startExp < str.length() &&
-           (str[startExp] == '0' || str[startExp] == '+')) {
-      startExp++;
-    }
-    BOLT_DCHECK_LT(startExp, str.length(), "Exponent should not be all zeros.");
-    str.replace(pos, str.length() - startExp, str, startExp);
-    pos += str.length() - startExp;
-
-    str.resize(pos);
   }
 };
 

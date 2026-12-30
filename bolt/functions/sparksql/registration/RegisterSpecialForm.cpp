@@ -38,7 +38,6 @@
 #include "bolt/functions/sparksql/specialforms/GetStructField.h"
 #include "bolt/functions/sparksql/specialforms/JsonSplit.h"
 #include "bolt/functions/sparksql/specialforms/MakeDecimal.h"
-#include "bolt/functions/sparksql/specialforms/SparkCastExpr.h"
 namespace bytedance::bolt::functions {
 void registerSparkSpecialFormFunctions() {
   BOLT_REGISTER_VECTOR_FUNCTION(
@@ -58,10 +57,6 @@ void registerSpecialFormGeneralFunctions(const std::string& prefix) {
   exec::registerFunctionCallToSpecialForm(
       AtLeastNNonNullsCallToSpecialForm::kAtLeastNNonNulls,
       std::make_unique<AtLeastNNonNullsCallToSpecialForm>());
-  registerFunctionCallToSpecialForm(
-      "cast", std::make_unique<SparkCastCallToSpecialForm>());
-  registerFunctionCallToSpecialForm(
-      "try_cast", std::make_unique<SparkTryCastCallToSpecialForm>());
 
   registerFunctionCallToSpecialForm(
       "get_struct_field", std::make_unique<GetStructFieldToSpecialForm>());

@@ -30,6 +30,7 @@
 
 #include "bolt/expression/SpecialFormRegistry.h"
 #include "bolt/functions/lib/RegistrationHelpers.h"
+#include "bolt/functions/lib/StringUtil.h"
 #include "bolt/functions/sparksql/In.h"
 #include "bolt/functions/sparksql/MonotonicallyIncreasingId.h"
 #include "bolt/functions/sparksql/RaiseError.h"

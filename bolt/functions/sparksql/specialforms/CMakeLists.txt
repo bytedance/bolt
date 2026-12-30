@@ -35,7 +35,6 @@ bolt_add_library(
   GetStructField.cpp
   JsonSplit.cpp
   MakeDecimal.cpp
-  SparkCastExpr.cpp
 )
 
 find_package(sonic-cpp CONFIG REQUIRED)

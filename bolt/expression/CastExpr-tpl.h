@@ -17,11 +17,9 @@
 #pragma once
 
 #include "bolt/expression/EvalCtx.h"
-#include "bolt/functions/InlineFlatten.h"
 #include "bolt/type/Type.h"
 #include "bolt/vector/BaseVector.h"
 #include "bolt/vector/SelectivityVector.h"
-#include "folly/Conv.h"
 namespace bytedance::bolt::exec {
 namespace CastUtils {
 

@@ -98,12 +98,6 @@ class CastExprTest : public functions::test::CastBaseTest {
     queryCtx_->testingOverrideConfigUnsafe(std::move(config));
   }
 
-  void setEnableOptimizedCast(bool value) {
-    auto config = queryCtx_->queryConfig().rawConfigsCopy();
-    config[core::QueryConfig::kEnableOptimizedCast] = std::to_string(value);
-    queryCtx_->testingOverrideConfigUnsafe(std::move(config));
-  }
-
   void setCastIntByTruncate(bool value) {
     queryCtx_->testingOverrideConfigUnsafe({
         {core::QueryConfig::kCastToIntByTruncate, std::to_string(value)},
@@ -953,10 +947,6 @@ TEST_F(CastExprTest, dateToTimestamp) {
 }
 
 TEST_F(CastExprTest, numericToTimestampSemantics) {
-  queryCtx_->testingOverrideConfigUnsafe({
-      {core::QueryConfig::kThrowExceptionWhenCastIntToTimestamp, "true"},
-  });
-
   auto input = makeRowVector({makeFlatVector<int32_t>({1})});
   if (::bytedance::bolt::kSparkCompatible) {
     auto result =
@@ -3396,10 +3386,6 @@ TEST_F(CastExprTest, mapCastStringFlinkCompatible) {
   };
 
   setFlinkCompatible(true);
-  setEnableOptimizedCast(true);
-  mapCastString();
-
-  setEnableOptimizedCast(false);
   mapCastString();
 }
 

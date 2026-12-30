@@ -35,7 +35,6 @@
 #include <fmt/format.h>
 #include <stdexcept>
 
-#include <date/tz.h>
 #include "bolt/common/base/Exceptions.h"
 #include "bolt/core/CoreTypeSystem.h"
 #include "bolt/expression/CastExpr-tpl.h"
@@ -44,7 +43,6 @@
 #include "bolt/functions/lib/RowsTranslationUtil.h"
 #include "bolt/type/Type.h"
 #include "bolt/vector/ComplexVector.h"
-#include "bolt/vector/FunctionVector.h"
 #include "bolt/vector/SelectivityVector.h"
 namespace bytedance::bolt::exec {
 
@@ -74,15 +72,6 @@ void propagateErrorsOrSetNulls(
   }
 }
 } // namespace
-
-#define BOLT_DYNAMIC_DECIMAL_TYPE_DISPATCH(TEMPLATE_FUNC, decimalTypePtr, ...) \
-  [&]() {                                                                      \
-    if (decimalTypePtr->isLongDecimal()) {                                     \
-      return TEMPLATE_FUNC<int128_t>(__VA_ARGS__);                             \
-    } else {                                                                   \
-      return TEMPLATE_FUNC<int64_t>(__VA_ARGS__);                              \
-    }                                                                          \
-  }()
 
 VectorPtr CastExpr::applyMap(
     const SelectivityVector& rows,
