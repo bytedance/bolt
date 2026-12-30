@@ -16,7 +16,10 @@
 
 #include <gtest/gtest.h>
 
+#include "bolt/buffer/Buffer.h"
+#include "bolt/common/base/Nulls.h"
 #include "bolt/row/dense/DenseRow.h"
+#include "bolt/vector/FlatVector.h"
 #include "bolt/vector/fuzzer/VectorFuzzer.h"
 #include "bolt/vector/tests/utils/VectorTestBase.h"
 
@@ -133,6 +136,33 @@ TEST_F(DenseRowTest, constantEncodedInput) {
       makeNullConstant(TypeKind::TINYINT, 16),
       makeFlatVector<int64_t>(16, [](auto r) { return r * 3 - 5; }),
   }));
+}
+
+TEST_F(DenseRowTest, allNullIntegerColumnsWithoutValuesBuffer) {
+  // A FlatVector may legally have a null values buffer when every row is null
+  // (see FlatVector's constructor). DenseRow's scalar size pass must handle
+  // that state without dereferencing the missing values buffer.
+  constexpr vector_size_t kRows = 16;
+  auto makeAllNull = [&](const TypePtr& type, auto tag) -> VectorPtr {
+    using T = decltype(tag);
+    auto nulls = AlignedBuffer::allocate<bool>(kRows, pool(), bits::kNull);
+    return std::make_shared<FlatVector<T>>(
+        pool(),
+        type,
+        std::move(nulls),
+        kRows,
+        nullptr,
+        std::vector<BufferPtr>{});
+  };
+
+  auto input = makeRowVector({
+      makeAllNull(BIGINT(), int64_t{}),
+      makeAllNull(INTEGER(), int32_t{}),
+      makeAllNull(SMALLINT(), int16_t{}),
+      makeAllNull(TINYINT(), int8_t{}),
+      makeFlatVector<int64_t>(kRows, [](auto r) { return r * 3 - 5; }),
+  });
+  roundTrip(input);
 }
 
 TEST_F(DenseRowTest, rowOfScalars) {

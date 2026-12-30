@@ -632,6 +632,15 @@ FOLLY_ALWAYS_INLINE void addNullableIntColumnSizes(
     const uint64_t* nulls,
     size_t* rowSizes,
     size_t count) {
+  // A FlatVector may legally have a null values buffer when every row is null
+  // (see FlatVector's constructor). In that case every row encodes as the
+  // one-byte null marker, so the SIMD kernels below must not touch `raw`.
+  if (raw == nullptr) {
+    for (size_t r = 0; r < count; ++r) {
+      rowSizes[r] += 1;
+    }
+    return;
+  }
   std::size_t j = 0;
   if constexpr (std::is_same_v<T, int64_t>) {
     using B = xsimd::batch<int64_t>;
