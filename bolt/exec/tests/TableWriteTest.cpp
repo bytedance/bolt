@@ -3678,9 +3678,11 @@ DEBUG_ONLY_TEST_F(TableWriterArbitrationTest, reclaimFromTableWriter) {
   }
 }
 
-DEBUG_ONLY_TEST_F(
-    TableWriterArbitrationTest,
-    DISABLED_reclaimFromSortTableWriter) {
+DEBUG_ONLY_TEST_F(TableWriterArbitrationTest, reclaimFromSortTableWriter) {
+#if defined(__riscv)
+  GTEST_SKIP()
+      << "The pressure allocation succeeds with sorted-writer spilling disabled on RISC-V.";
+#endif
   VectorFuzzer::Options options;
   const int batchSize = 1'000;
   options.vectorSize = batchSize;
@@ -3775,7 +3777,11 @@ DEBUG_ONLY_TEST_F(
   }
 }
 
-DEBUG_ONLY_TEST_F(TableWriterArbitrationTest, DISABLED_writerFlushThreshold) {
+DEBUG_ONLY_TEST_F(TableWriterArbitrationTest, writerFlushThreshold) {
+#if defined(__riscv)
+  GTEST_SKIP()
+      << "The high flush threshold records no non-reclaimable attempt on RISC-V.";
+#endif
   VectorFuzzer::Options options;
   const int batchSize = 1'000;
   options.vectorSize = batchSize;
@@ -4198,9 +4204,11 @@ DEBUG_ONLY_TEST_F(TableWriterArbitrationTest, tableFileWriteError) {
   waitForAllTasksToBeDeleted();
 }
 
-DEBUG_ONLY_TEST_F(
-    TableWriterArbitrationTest,
-    DISABLED_tableWriteSpillUseMoreMemory) {
+DEBUG_ONLY_TEST_F(TableWriterArbitrationTest, tableWriteSpillUseMoreMemory) {
+#if defined(__riscv)
+  GTEST_SKIP()
+      << "On RISC-V the reservation check fires before the writer growth check.";
+#endif
   const uint64_t memoryCapacity = 256 * MB;
   // Create a large number of vectors to trigger writer spill.
   fuzzerOpts_.vectorSize = 1000;

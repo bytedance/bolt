@@ -7043,7 +7043,11 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reclaimDuringOutputProcessing) {
   ASSERT_EQ(reclaimerStats_.numNonReclaimableAttempts, 1);
 }
 
-DEBUG_ONLY_TEST_F(HashJoinTest, DISABLED_reclaimDuringWaitForProbe) {
+DEBUG_ONLY_TEST_F(HashJoinTest, reclaimDuringWaitForProbe) {
+#if defined(__riscv)
+  GTEST_SKIP()
+      << "The wait-for-probe reclaim reports zero reclaimed bytes on RISC-V.";
+#endif
   constexpr int64_t kMaxBytes = 1LL << 30; // 1GB
   VectorFuzzer fuzzer({.vectorSize = 1000}, pool());
   const int32_t numBuildVectors = 10;
@@ -8239,7 +8243,11 @@ DEBUG_ONLY_TEST_F(HashJoinTest, arbitrationTriggeredByEnsureJoinTableFit) {
       .run();
 }
 
-DEBUG_ONLY_TEST_F(HashJoinTest, DISABLED_joinBuildSpillError) {
+DEBUG_ONLY_TEST_F(HashJoinTest, joinBuildSpillError) {
+#if defined(__riscv)
+  GTEST_SKIP()
+      << "The RISC-V build completes without reaching the spill error injection.";
+#endif
   const int kMemoryCapacity = 32 << 20;
   // Set a small memory capacity to trigger spill.
   std::unique_ptr<memory::MemoryManager> memoryManager =
