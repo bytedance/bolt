@@ -333,9 +333,11 @@ void SelectiveStringDictionaryColumnReader::getValues(
   BOLT_CHECK_GT(numRowsScanned_, 0);
   double selectivity = 1.0 * rows.size() / numRowsScanned_;
   auto& dwrfData = formatData_->as<DwrfData>();
+  const auto rowsPerRowGroup = dwrfData.rowsPerRowGroup();
   auto flatSize = selectivity *
-      (scanState_.dictionary2.numValues > 0 ? dwrfData.rowsPerRowGroup().value()
-                                            : dwrfData.stripeRows());
+      (scanState_.dictionary2.numValues > 0 && rowsPerRowGroup.value_or(0) > 0
+           ? *rowsPerRowGroup
+           : dwrfData.stripeRows());
   flatSize = std::max<double>(flatSize, rows.size());
   auto dictSize =
       scanState_.dictionary.numValues + scanState_.dictionary2.numValues;

@@ -51,7 +51,7 @@ class SelectiveStructColumnReaderBase
             params,
             scanSpec,
             isRoot),
-        rowsPerRowGroup_(formatData_->rowsPerRowGroup().value()) {
+        rowsPerRowGroup_(formatData_->rowsPerRowGroup().value_or(0)) {
     BOLT_CHECK_EQ(fileType_->id(), fileType->id(), "working on the same node");
   }
 
@@ -59,6 +59,9 @@ class SelectiveStructColumnReaderBase
 
   void seekToRowGroup(int64_t index) override {
     dwio::common::SelectiveStructColumnReaderBase::seekToRowGroup(index);
+    if (rowsPerRowGroup_ <= 0) {
+      return;
+    }
     if (isTopLevel_ && !formatData_->hasNulls()) {
       readOffset_ = index * rowsPerRowGroup_;
       return;
@@ -78,7 +81,7 @@ class SelectiveStructColumnReaderBase
   /// calling seekToRowGroup.
   void advanceFieldReader(SelectiveColumnReader* reader, int64_t offset)
       override {
-    if (!reader->isTopLevel()) {
+    if (!reader->isTopLevel() || rowsPerRowGroup_ <= 0) {
       return;
     }
     auto rowGroup = reader->readOffset() / rowsPerRowGroup_;
