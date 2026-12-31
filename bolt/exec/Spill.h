@@ -228,6 +228,10 @@ class ConcatFilesSpillBatchStream final : public BatchStream {
 
   bool nextBatch(RowVectorPtr& batch) override;
 
+  bool nextBatch(RowVectorPtr& batch, vector_size_t resultOffset) override;
+
+  bool supportsAppendInDeserialize() const override;
+
  private:
   explicit ConcatFilesSpillBatchStream(
       std::vector<std::unique_ptr<SpillReadFile>> spillFiles)
@@ -527,6 +531,14 @@ class FileSpillBatchStream : public BatchStream {
 
   bool nextBatch(RowVectorPtr& batch) override {
     return spillFile_->nextBatch(batch);
+  }
+
+  bool nextBatch(RowVectorPtr& batch, vector_size_t resultOffset) override {
+    return spillFile_->nextBatch(batch, resultOffset);
+  }
+
+  bool supportsAppendInDeserialize() const override {
+    return spillFile_->supportsAppendInDeserialize();
   }
 
   void reuse() override {

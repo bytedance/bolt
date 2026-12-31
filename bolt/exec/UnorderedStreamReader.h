@@ -50,6 +50,23 @@ class BatchStream {
   /// the stream.
   virtual bool nextBatch(RowVectorPtr& batch) = 0;
 
+  /// Returns the next batch and appends it to 'batch' starting at
+  /// 'resultOffset'. The default implementation only supports resultOffset ==
+  /// 0.
+  virtual bool nextBatch(RowVectorPtr& batch, vector_size_t resultOffset) {
+    BOLT_CHECK_EQ(
+        resultOffset,
+        0,
+        "Append in deserialize is not supported by this stream");
+    return nextBatch(batch);
+  }
+
+  /// Returns true if this stream supports appending deserialized rows at a
+  /// non-zero result offset.
+  virtual bool supportsAppendInDeserialize() const {
+    return false;
+  }
+
   virtual uint32_t nextBatch(std::vector<char*>&) {
     BOLT_UNREACHABLE("Only called for row based spill")
   }
@@ -86,15 +103,30 @@ class UnorderedStreamReader {
   /// function returns true with read data in 'batch', otherwise returns
   /// false if all the streams have been read out.
   bool nextBatch(RowVectorPtr& batch) {
+    return nextBatch(batch, 0);
+  }
+
+  bool nextBatch(RowVectorPtr& batch, vector_size_t resultOffset) {
     MicrosecondTimer timer(&spillReadTimeUs_);
     while (FOLLY_LIKELY(currentStream < streams_.size())) {
-      if (FOLLY_LIKELY(streams_[currentStream]->nextBatch(batch))) {
+      auto* stream = static_cast<::bytedance::bolt::BatchStream*>(
+          streams_[currentStream].get());
+      if (FOLLY_LIKELY(stream->nextBatch(batch, resultOffset))) {
         return true;
       }
-      spillReadIOTimeUs_ += streams_[currentStream]->getSpillReadIOTime();
+      spillReadIOTimeUs_ += stream->getSpillReadIOTime();
       ++currentStream;
     }
     return false;
+  }
+
+  bool supportsAppendInDeserialize() const {
+    for (const auto& stream : streams_) {
+      if (!stream->supportsAppendInDeserialize()) {
+        return false;
+      }
+    }
+    return true;
   }
 
   uint32_t nextBatch(std::vector<char*>& rows) {
