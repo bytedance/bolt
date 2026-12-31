@@ -30,9 +30,13 @@
 
 #include "bolt/functions/prestosql/json/JsonExtractor.h"
 
+#include <xsimd/xsimd.hpp>
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
+#include <optional>
 #include <string_view>
+#include <unordered_map>
 #include "folly/String.h"
 #include "type/StringView.h"
 
@@ -176,15 +180,102 @@ static void escapeControlCharInJsonStr(
     }
   }
 }
+
+bool hasJsonControlByte(std::string_view json) {
+  using Batch = xsimd::batch<uint8_t>;
+  constexpr uint8_t kFirstPrintableByte = 0x20;
+  const auto* bytes = reinterpret_cast<const uint8_t*>(json.data());
+  size_t i = 0;
+  for (; i + Batch::size <= json.size(); i += Batch::size) {
+    if (xsimd::any(
+            Batch::load_unaligned(bytes + i) < Batch(kFirstPrintableByte))) {
+      return true;
+    }
+  }
+  for (; i < json.size(); ++i) {
+    if (bytes[i] < kFirstPrintableByte) {
+      return true;
+    }
+  }
+  return false;
+}
+
 inline void simdJsonPaddingJson(std::string& buffer, folly::StringPiece json) {
   // We can not assume that json is padded with SIMDJSON_PADDING, so
   if (UNLIKELY(json.size() + simdjson::SIMDJSON_PADDING > buffer.capacity())) {
     buffer.reserve(EXPAND_FACTOR * json.size() + simdjson::SIMDJSON_PADDING);
   }
 
+  // Only raw control bytes can change during escaping. Leave their handling
+  // to the original scanner, which distinguishes strings from whitespace.
+  if (!hasJsonControlByte(std::string_view(json.data(), json.size()))) {
+    if (json.empty()) {
+      buffer.clear();
+    } else {
+      buffer.assign(json.data(), json.size());
+    }
+    return;
+  }
+
   buffer.clear();
   escapeControlCharInJsonStr(json.begin(), json.end(), buffer);
+  // Escaping can increase the logical size past the initial padding budget.
+  if (buffer.size() + simdjson::SIMDJSON_PADDING > buffer.capacity()) {
+    buffer.reserve(buffer.size() + simdjson::SIMDJSON_PADDING);
+  }
 }
+
+bool canUseSonicJson(
+    bool throwExceptionWhenEncounterBadJson,
+    bool useDOMParserInGetJsonObject,
+    bool getJsonObjectEscapeEmoji,
+    bool useSonicJson) {
+  return !throwExceptionWhenEncounterBadJson && !useDOMParserInGetJsonObject &&
+      getJsonObjectEscapeEmoji && useSonicJson;
+}
+
+// The packaged Sonic entry point accepts only path text. Use the same scanner
+// and generator with the already parsed path until Sonic exposes an overload.
+folly::Optional<std::string_view> extractWithCompiledSonicPath(
+    sonic_json::StringView json,
+    const sonic_json::internal::JsonPath& path,
+    std::optional<sonic_json::WriteBuffer>& scratch) {
+  using Scanner = sonic_json::internal::SkipScanner2;
+  using Generator = sonic_json::JsonGenerator<kSerializeJavaStyleFlag>;
+  // Keep ordinary results in reusable storage. Release oversized allocations
+  // on the next invocation, after the previous result view has been consumed.
+  constexpr size_t kMaxRetainedOutputCapacity = 4096;
+  if (!scratch || scratch->Capacity() > kMaxRetainedOutputCapacity) {
+    scratch.emplace();
+  } else {
+    scratch->Clear();
+  }
+  Scanner scanner;
+  scanner.data_ = reinterpret_cast<const uint8_t*>(json.data());
+  scanner.len_ = json.size();
+  sonic_json::Document document;
+  auto& output = *scratch;
+  Generator generator(document, output);
+  const Scanner::JsonGeneratorFactory<kSerializeJavaStyleFlag> factory =
+      [&](sonic_json::WriteBuffer& buffer) {
+        return std::make_shared<Generator>(document, buffer);
+      };
+  const bool matched =
+      scanner.getJsonPath<Scanner::RAW, kSerializeJavaStyleFlag>(
+          path, 1, &generator, factory);
+  if (!matched) {
+    return folly::none;
+  }
+  const auto view = output.ToStringView();
+  return std::string_view(view.data(), view.size());
+}
+struct SimdJsonScratch {
+  simdjson::ondemand::parser parser;
+  simdjson::dom::parser domParser;
+  std::string input;
+  std::string output;
+};
+
 } // namespace
 
 class JsonExtractor {
@@ -222,50 +313,58 @@ class JsonExtractor {
     return this->tokens_.size();
   }
 
-  [[nodiscard]] folly::Optional<std::string_view> simdExtract(
+  void compileSonicPath() {
+    // Parse owns the writable padded text referenced by the path nodes.
+    if (!hasAsterisk_ && isJsonPathValid_ &&
+        !sonicPath_.emplace().Parse(path_)) {
+      sonicPath_.reset();
+    }
+  }
+
+  bool hasAsterisk() const {
+    return hasAsterisk_;
+  }
+
+  folly::Optional<std::string_view> extractSonicScalar(
+      folly::StringPiece json,
+      std::optional<sonic_json::WriteBuffer>& scratch) {
+    if (!sonicPath_ || json.empty()) {
+      return folly::none;
+    }
+    return extractWithCompiledSonicPath(
+        sonic_json::StringView(json.data(), json.size()), *sonicPath_, scratch);
+  }
+
+  std::optional<std::string_view> validatedPath() const {
+    if (isJsonPathValid_) {
+      return std::string_view{path_};
+    }
+    return std::nullopt;
+  }
+
+  [[nodiscard]] folly::Optional<std::string_view> extractSimdjsonScalar(
       const folly::StringPiece json,
+      SimdJsonScratch& scratch,
       const bool throwExceptionWhenEncounterBadJson,
       const bool useDOMParserInGetJsonObject,
-      const bool getJsonObjectEscapeEmoji,
-      const bool useSonicJson) {
-    if (!isJsonPathValid_ || json.size() == 0) {
+      const bool getJsonObjectEscapeEmoji) {
+    if (!isJsonPathValid_ || json.empty()) {
       return folly::none;
     }
 
-    // Because Sonic always escape; sonic is not DOM based; sonic does not throw
-    // Actually use sonic iff below is true
-    const bool actuallyUseSonic = !throwExceptionWhenEncounterBadJson &&
-        !useDOMParserInGetJsonObject && getJsonObjectEscapeEmoji &&
-        useSonicJson && !hasAsterisk_;
-    if (actuallyUseSonic) {
-      std::tuple<std::string, sonic_json::SonicError> result{};
-      result = sonic_json::GetByJsonPathOnDemand<kSerializeJavaStyleFlag>(
-          json.toString(), this->path_);
-      const auto sonic_status = std::get<1>(result);
-      // Treat no-match and parse errors as no result. Sonic may return a
-      // partial result together with a parse error, but Spark's get_json_object
-      // returns NULL for malformed JSON.
-      if (sonic_json::kErrorNone != sonic_status) {
-        return folly::none;
-      }
-
-      const auto& answer = std::get<0>(result);
-      ans_.clear();
-      ans_.append(answer);
-      return std::string_view{ans_};
-    }
-
-    simdJsonPaddingJson(buffer_, json);
+    auto& input = scratch.input;
+    auto& output = scratch.output;
+    simdJsonPaddingJson(input, json);
 
     if (useDOMParserInGetJsonObject) {
       domElement root;
-      simdjson::error_code simdErr = simdDOMParser_
+      simdjson::error_code simdErr = scratch.domParser
                                          .parse(
-                                             buffer_.c_str(),
-                                             buffer_.size(),
+                                             input.c_str(),
+                                             input.size(),
                                              /*realloc_if_needed=*/false)
                                          .get(root);
-      ans_.clear();
+      output.clear();
 
       if (simdErr) {
         if (throwExceptionWhenEncounterBadJson) {
@@ -287,21 +386,21 @@ class JsonExtractor {
               root,
               tokens_,
               /*tokenIdx=*/0,
-              ans_,
+              output,
               boltToJsonString<true, domElement>,
               /*wildcardCount=*/0)) {
         return folly::none;
       }
 
-      return std::string_view{ans_};
+      return std::string_view{output};
 
     } else {
       simdjson::ondemand::document doc;
-      auto simdErr = simdParser_
+      auto simdErr = scratch.parser
                          .iterate(
-                             buffer_.c_str(),
-                             buffer_.size(),
-                             buffer_.size() + simdjson::SIMDJSON_PADDING)
+                             input.c_str(),
+                             input.size(),
+                             input.size() + simdjson::SIMDJSON_PADDING)
                          .get(doc);
 
       if (UNLIKELY(simdErr)) {
@@ -313,7 +412,7 @@ class JsonExtractor {
         return folly::none;
       }
 
-      ans_.clear();
+      output.clear();
       ondemandElement value;
       auto error = doc.get(value);
 
@@ -328,24 +427,33 @@ class JsonExtractor {
               value,
               tokens_,
               /*tokenIdx=*/0,
-              ans_,
+              output,
               getJsonObjectEscapeEmoji
                   ? boltToJsonString<true, ondemandElement>
                   : boltToJsonString<false, ondemandElement>,
               /*wildcardCount=*/0)) {
         return folly::none;
       }
-      return std::string_view{ans_};
+      return std::string_view{output};
     }
+  }
+
+  SimdJsonScratch& legacyScratch() {
+    if (!legacyScratch_) {
+      legacyScratch_ = std::make_unique<SimdJsonScratch>();
+      legacyScratch_->input.reserve(1024);
+    }
+    return *legacyScratch_;
   }
 
   template <bool isOnlyForArrayLen>
   [[nodiscard]] folly::Optional<size_t> simdJsonSize(
       const folly::StringPiece json) {
-    simdJsonPaddingJson(buffer_, json);
+    auto& scratch = legacyScratch();
+    simdJsonPaddingJson(scratch.input, json);
 
     simdjson::ondemand::document doc;
-    auto simdErr = simdParser_.iterate(buffer_).get(doc);
+    auto simdErr = scratch.parser.iterate(scratch.input).get(doc);
     if (UNLIKELY(simdErr)) {
       return folly::none;
     }
@@ -383,10 +491,9 @@ class JsonExtractor {
     return false; // TODO
   }
 
-  // Shouldn't instantiate directly - use getInstance().
+  // The path must already be normalized when parsePath is true.
   explicit JsonExtractor(folly::StringPiece path, bool parsePath = true) {
     path_ = path;
-    buffer_.reserve(INIT_CAPACITY);
     if (parsePath) {
       isJsonPathValid_ = tokenize(path);
     } else {
@@ -465,30 +572,127 @@ class JsonExtractor {
   // query path for simdjson
   std::string queryPointer_;
 
-  // pre allocated to avoid frequent allocation.
-  // simd parser can expand its capacity if needed.
-  static constexpr size_t INIT_CAPACITY{1024};
-
-  // Reuse parser to avoid internal buffer allocation.
-  simdjson::ondemand::parser simdParser_;
-
-  simdjson::dom::parser simdDOMParser_;
-
   bool isJsonPathValid_;
 
-  // Reuse paded buffer
-  std::string buffer_;
-
   std::string path_;
-
-  // store to_json_string result
-  std::string ans_;
+  std::optional<sonic_json::internal::JsonPath> sonicPath_;
+  std::unique_ptr<SimdJsonScratch> legacyScratch_;
 };
 
 thread_local std::unordered_map<std::string, std::shared_ptr<JsonExtractor>>
     JsonExtractor::kExtractorCache;
 thread_local JsonPathTokenizer JsonExtractor::kTokenizer(true);
 
+class JsonScalarExtractor {
+ public:
+  JsonScalarExtractor(
+      std::optional<folly::StringPiece> constantPath,
+      bool throwExceptionWhenEncounterBadJson,
+      bool useDOMParserInGetJsonObject,
+      bool getJsonObjectEscapeEmoji,
+      bool useSonicJson)
+      : throwExceptionWhenEncounterBadJson_(throwExceptionWhenEncounterBadJson),
+        useDOMParserInGetJsonObject_(useDOMParserInGetJsonObject),
+        getJsonObjectEscapeEmoji_(getJsonObjectEscapeEmoji),
+        useSonicJson_(canUseSonicJson(
+            throwExceptionWhenEncounterBadJson,
+            useDOMParserInGetJsonObject,
+            getJsonObjectEscapeEmoji,
+            useSonicJson)),
+        constantPath_(constantPath ? compile(*constantPath) : nullptr) {}
+
+  folly::Optional<std::string_view> extract(
+      folly::StringPiece json,
+      folly::StringPiece path) {
+    auto& extractor = constantPath_ ? *constantPath_ : findOrCompile(path);
+    if (useSonicJson_ && !extractor.hasAsterisk()) {
+      return extractor.extractSonicScalar(json, sonicOutput_);
+    }
+    try {
+      return extractor.extractSimdjsonScalar(
+          json,
+          simdScratch_,
+          throwExceptionWhenEncounterBadJson_,
+          useDOMParserInGetJsonObject_,
+          getJsonObjectEscapeEmoji_);
+    } catch (const simdjson::simdjson_error& e) {
+      VLOG(100) << "simdjson error: " << e.what();
+      return folly::none;
+    }
+  }
+
+ private:
+  std::unique_ptr<JsonExtractor> compile(folly::StringPiece path) const {
+    auto normalizedPath = detail::normalizeJsonPath(StringView(path));
+    auto extractor = std::make_unique<JsonExtractor>(normalizedPath);
+    if (useSonicJson_) {
+      extractor->compileSonicPath();
+    }
+    return extractor;
+  }
+
+  JsonExtractor& findOrCompile(folly::StringPiece path) {
+    const std::string_view key(path.data(), path.size());
+    if (auto it = paths_.find(key); it != paths_.end()) {
+      return *it->second;
+    }
+
+    auto extractor = compile(path);
+    if (paths_.size() == kMaxPaths) {
+      paths_.erase(paths_.begin());
+    }
+    return *paths_.emplace(std::string(key), std::move(extractor))
+                .first->second;
+  }
+
+  struct PathHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view path) const {
+      return std::hash<std::string_view>{}(path);
+    }
+  };
+
+  const bool throwExceptionWhenEncounterBadJson_;
+  const bool useDOMParserInGetJsonObject_;
+  const bool getJsonObjectEscapeEmoji_;
+  const bool useSonicJson_;
+  const std::unique_ptr<JsonExtractor> constantPath_;
+  static constexpr size_t kMaxPaths{32};
+  std::unordered_map<
+      std::string,
+      std::unique_ptr<JsonExtractor>,
+      PathHash,
+      std::equal_to<>>
+      paths_;
+  // Scratch space belongs to the expression, not to each cached path.
+  std::optional<sonic_json::WriteBuffer> sonicOutput_;
+  SimdJsonScratch simdScratch_;
+};
+
+std::shared_ptr<JsonScalarExtractor> makeJsonScalarExtractor(
+    std::optional<folly::StringPiece> constantPath,
+    bool throwExceptionWhenEncounterBadJson,
+    bool useDOMParserInGetJsonObject,
+    bool getJsonObjectEscapeEmoji,
+    bool useSonicJson) {
+  return std::make_shared<JsonScalarExtractor>(
+      constantPath,
+      throwExceptionWhenEncounterBadJson,
+      useDOMParserInGetJsonObject,
+      getJsonObjectEscapeEmoji,
+      useSonicJson);
+}
+
+// Spark and Presto get_json_object use this overload to reuse expression state.
+folly::Optional<std::string_view> jsonExtractScalar(
+    folly::StringPiece json,
+    folly::StringPiece path,
+    JsonScalarExtractor& extractor) {
+  return extractor.extract(json, path);
+}
+
+// Used by get_json_object_detect_bad_json after its JSON precheck. This
+// overload uses the thread-local extractor cache instead of expression state.
 folly::Optional<std::string_view> jsonExtractScalar(
     folly::StringPiece json,
     folly::StringPiece path,
@@ -497,25 +701,44 @@ folly::Optional<std::string_view> jsonExtractScalar(
     const bool getJsonObjectEscapeEmoji,
     const bool parsePath,
     const bool useSonicPath) {
-  // If extractor fails to parse the path, this will throw a BoltUserError,
-  // and we want to let this exception bubble up to the client. We only catch
-  // json parsing failures (in which cases we return folly::none instead of
-  // throw).
   auto& extractor = JsonExtractor::getInstance(path, parsePath);
+  auto& scratch = extractor.legacyScratch();
+  if (!extractor.hasAsterisk() &&
+      canUseSonicJson(
+          throwExceptionWhenEncounterBadJson,
+          useDOMParserInGetJsonObject,
+          getJsonObjectEscapeEmoji,
+          useSonicPath)) {
+    const auto path = extractor.validatedPath();
+    if (!path || json.empty()) {
+      return folly::none;
+    }
+    const auto [result, error] =
+        sonic_json::GetByJsonPathOnDemand<kSerializeJavaStyleFlag>(
+            sonic_json::StringView(json.data(), json.size()),
+            sonic_json::StringView(path->data(), path->size()));
+    // A parse error can accompany a partial result.
+    if (error != sonic_json::kErrorNone) {
+      return folly::none;
+    }
+    scratch.output.assign(result);
+    return std::string_view{scratch.output};
+  }
   try {
-    return extractor.simdExtract(
+    return extractor.extractSimdjsonScalar(
         json,
+        scratch,
         throwExceptionWhenEncounterBadJson,
         useDOMParserInGetJsonObject,
-        getJsonObjectEscapeEmoji,
-        useSonicPath);
-  } catch (simdjson::simdjson_error& e) {
+        getJsonObjectEscapeEmoji);
+  } catch (const simdjson::simdjson_error& e) {
     VLOG(100) << "simdjson error: " << e.what();
+    return folly::none;
   }
-
-  return folly::none;
 }
 
+// Convenience overload used by JsonExtractorTest. Forwards to the StringPiece
+// overload without copying the input strings.
 folly::Optional<std::string_view> jsonExtractScalar(
     const std::string& json,
     const std::string& path,

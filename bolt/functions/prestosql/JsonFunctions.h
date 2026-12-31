@@ -56,38 +56,26 @@ template <typename T>
 struct JsonExtractScalarFunction {
   BOLT_DEFINE_FUNCTION_TYPES(T);
 
-  bool throwExceptionWhenEncounterBadJson_;
-  bool useDOMParserInGetJsonObject_;
-  bool getJsonObjectEscapeEmoji_;
-  bool useSonicJson_;
+  std::shared_ptr<JsonScalarExtractor> extractor_;
 
   FOLLY_ALWAYS_INLINE void initialize(
       const std::vector<TypePtr>& /*inputTypes*/,
       const core::QueryConfig& config,
       const arg_type<Varchar>* /*json*/,
       const arg_type<Varchar>* jsonPath) {
-    throwExceptionWhenEncounterBadJson_ =
-        config.throwExceptionWhenEncounterBadJson();
-    useDOMParserInGetJsonObject_ = config.useDOMParserInGetJsonObject();
-    getJsonObjectEscapeEmoji_ = config.getJsonObjectEscapeEmoji();
-
-    useSonicJson_ = config.useSonicJson();
+    extractor_ = makeJsonScalarExtractor(
+        jsonPath ? std::optional<folly::StringPiece>{*jsonPath} : std::nullopt,
+        config.throwExceptionWhenEncounterBadJson(),
+        config.useDOMParserInGetJsonObject(),
+        config.getJsonObjectEscapeEmoji(),
+        config.useSonicJson());
   }
 
   FOLLY_ALWAYS_INLINE bool call(
       out_type<Varchar>& result,
       const arg_type<Varchar>& json,
       const arg_type<Varchar>& jsonPath) {
-    const folly::StringPiece& jsonStringPiece = json;
-    const folly::StringPiece& jsonPathStringPiece = jsonPath;
-    auto extractResult = jsonExtractScalar(
-        jsonStringPiece,
-        jsonPathStringPiece,
-        throwExceptionWhenEncounterBadJson_,
-        useDOMParserInGetJsonObject_,
-        getJsonObjectEscapeEmoji_,
-        true,
-        useSonicJson_);
+    auto extractResult = jsonExtractScalar(json, jsonPath, *extractor_);
     if (extractResult.hasValue()) {
       UDFOutputString::assign(result, extractResult.value());
       return true;
