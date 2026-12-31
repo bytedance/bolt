@@ -43,6 +43,7 @@ add_executable(
   ArraysZipTest.cpp
   AtLeastNNonNullsTest.cpp
   Base64Test.cpp
+  BitmapBitPositionTest.cpp
   BitmapCountTest.cpp
   BitwiseTest.cpp
   CharVarcharTest.cpp

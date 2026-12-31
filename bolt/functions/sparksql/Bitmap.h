@@ -35,4 +35,20 @@ struct BitmapCountFunction {
   }
 };
 
+/// Spark-compatible bitmap_bit_position(BIGINT) -> BIGINT.
+template <typename T>
+struct BitmapBitPositionFunction {
+  FOLLY_ALWAYS_INLINE void call(int64_t& result, int64_t value) {
+    if (value > 0) {
+      result = (value - 1) % kBitmapNumBits;
+      return;
+    }
+
+    // Calculate the magnitude as unsigned to avoid signed overflow for
+    // INT64_MIN while preserving Java's two's-complement behavior.
+    const auto magnitude = uint64_t{0} - static_cast<uint64_t>(value);
+    result = static_cast<int64_t>(magnitude % kBitmapNumBits);
+  }
+};
+
 } // namespace bytedance::bolt::functions::sparksql
