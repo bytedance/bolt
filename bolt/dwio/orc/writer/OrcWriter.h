@@ -128,8 +128,8 @@ struct BoltOrcWriteOption {
   bool enableFlushBasedOnBlockSize = false;
   int64_t parquet_block_size = -1;
   std::vector<int32_t> expectedRowsInEachBlock;
-  // ORC stripe size in bytes.
-  int64_t dataPageSize = 1'024 * 1'024;
+  // ORC stripe size in bytes. Matches Arrow's and Apache ORC's 64 MiB default.
+  int64_t dataPageSize = 64 * 1024 * 1024;
   int64_t dictionaryPageSizeLimit = 1'024 * 1'024;
   // Growth ratio passed to ArrowDataBufferSink. The default value is a
   // heuristic borrowed from
