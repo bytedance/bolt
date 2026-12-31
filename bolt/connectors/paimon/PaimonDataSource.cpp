@@ -25,9 +25,11 @@
 #include <paimon/table/source/table_read.h>
 #include <paimon/type_fwd.h>
 #include <algorithm>
+#include <new>
 #include <unordered_set>
 #include <utility>
 #include "bolt/common/base/Exceptions.h"
+#include "bolt/common/memory/Memory.h"
 #include "bolt/common/time/Timer.h"
 #include "bolt/connectors/hive/TableHandle.h"
 #include "bolt/connectors/paimon/BoltMemoryPool.h"
@@ -256,99 +258,111 @@ PaimonDataSource::PaimonDataSource(
       tableHandle_(std::dynamic_pointer_cast<PaimonTableHandle>(tableHandle)),
       expressionEvaluator_(queryCtx->expressionEvaluator()),
       pool_(queryCtx->memoryPool()) {
-  // Wrap the query-context pool for Paimon's native memory management.
-  paimonPool_ =
-      std::make_shared<BoltPaimonMemoryPool>(pool_, expressionEvaluator_);
+  const char* stage = "initialization";
+  try {
+    // Wrap the query-context pool for Paimon's native memory management.
+    paimonPool_ =
+        std::make_shared<BoltPaimonMemoryPool>(pool_, expressionEvaluator_);
 
-  ::paimon::ReadContextBuilder ctxBuilder(tableHandle_->tablePath());
-  std::vector<std::string> columns;
-  columns.reserve(outputType_->size());
-  std::vector<TypePtr> filterTypes;
-  filterTypes.reserve(outputType_->size());
-  std::unordered_set<std::string> readColumnNames;
-  for (const auto& outName : outputType_->names()) {
-    auto it = columnHandles.find(outName);
-    BOLT_CHECK(
-        it != columnHandles.end(),
-        "Could not find column handle with name: {}",
-        outName);
-    const auto& columnName = paimonColumnHandle(it->second, outName)->name();
-    columns.push_back(columnName);
-    readColumnNames.insert(columnName);
-  }
-  for (const auto& type : outputType_->children()) {
-    filterTypes.push_back(type);
-  }
+    ::paimon::ReadContextBuilder ctxBuilder(tableHandle_->tablePath());
+    std::vector<std::string> columns;
+    columns.reserve(outputType_->size());
+    std::vector<TypePtr> filterTypes;
+    filterTypes.reserve(outputType_->size());
+    std::unordered_set<std::string> readColumnNames;
+    for (const auto& outName : outputType_->names()) {
+      auto it = columnHandles.find(outName);
+      BOLT_CHECK(
+          it != columnHandles.end(),
+          "Could not find column handle with name: {}",
+          outName);
+      const auto& columnName = paimonColumnHandle(it->second, outName)->name();
+      columns.push_back(columnName);
+      readColumnNames.insert(columnName);
+    }
+    for (const auto& type : outputType_->children()) {
+      filterTypes.push_back(type);
+    }
 
-  if (tableHandle_->filter()) {
-    for (const auto& fieldName : collectFieldNames(tableHandle_->filter())) {
-      auto columnHandle = findPaimonColumnHandle(columnHandles, fieldName);
-      BOLT_CHECK_NOT_NULL(
-          columnHandle,
-          "Could not find column handle for filter field: {}",
-          fieldName);
-      if (readColumnNames.insert(columnHandle->name()).second) {
-        columns.push_back(columnHandle->name());
-        filterTypes.push_back(columnHandle->type());
+    if (tableHandle_->filter()) {
+      for (const auto& fieldName : collectFieldNames(tableHandle_->filter())) {
+        auto columnHandle = findPaimonColumnHandle(columnHandles, fieldName);
+        BOLT_CHECK_NOT_NULL(
+            columnHandle,
+            "Could not find column handle for filter field: {}",
+            fieldName);
+        if (readColumnNames.insert(columnHandle->name()).second) {
+          columns.push_back(columnHandle->name());
+          filterTypes.push_back(columnHandle->type());
+        }
       }
     }
-  }
-  auto filterNames = columns;
-  filterRowType_ = ROW(std::move(filterNames), std::move(filterTypes));
-  VLOG(1) << "PaimonDataSource::PaimonDataSource(): Read schema: "
-          << folly::join(", ", columns);
-  ctxBuilder.SetReadSchema(columns);
-  ctxBuilder.EnableMultiThreadRowToBatch(paimonConfig->multiThreadRowToBatch());
-  if (paimonConfig->multiThreadRowToBatch()) {
-    ctxBuilder.SetRowToBatchThreadNumber(
-        paimonConfig->rowToBatchThreadNumber());
-  }
-  ctxBuilder.WithMemoryPool(paimonPool_);
-  for (const auto& [key, value] : tableHandle_->tableProperties()) {
-    VLOG(1) << "Added table option <" << key << "=" << value << ">";
-  }
-  for (const auto& [key, value] : resolvePaimonDataSourceOptions(
-           tableHandle_->tableProperties(), queryConfig, *paimonConfig)) {
-    ctxBuilder.AddOption(key, value);
-  }
-
-  ctxBuilder.EnablePredicateFilter(paimonConfig->predicateFilterEnabled());
-
-  // Prefetch tuning — disabled by default; when enabled, overlaps I/O with
-  // computation for high-latency storage backends (S3, HDFS, OSS).
-  ctxBuilder.EnablePrefetch(paimonConfig->prefetchEnabled());
-  if (paimonConfig->prefetchEnabled()) {
-    ctxBuilder.SetPrefetchBatchCount(paimonConfig->prefetchBatchCount());
-    ctxBuilder.SetPrefetchMaxParallelNum(paimonConfig->prefetchMaxParallel());
-  }
-
-  if (tableHandle_->filter()) {
-    auto filterPlan = planFilter(
-        tableHandle_->filter(), filterRowType_, expressionEvaluator_);
-    if (filterPlan.first) {
-      VLOG(1) << "PaimonDataSource: Translated filter to paimon Predicate: "
-              << filterPlan.first->ToString();
+    auto filterNames = columns;
+    filterRowType_ = ROW(std::move(filterNames), std::move(filterTypes));
+    VLOG(1) << "PaimonDataSource::PaimonDataSource(): Read schema: "
+            << folly::join(", ", columns);
+    ctxBuilder.SetReadSchema(columns);
+    ctxBuilder.EnableMultiThreadRowToBatch(
+        paimonConfig->multiThreadRowToBatch());
+    if (paimonConfig->multiThreadRowToBatch()) {
+      ctxBuilder.SetRowToBatchThreadNumber(
+          paimonConfig->rowToBatchThreadNumber());
     }
-    ctxBuilder.SetPredicate(filterPlan.first);
-    if (filterPlan.second) {
-      remainingFilterExprSet_ =
-          expressionEvaluator_->compile(filterPlan.second);
+    ctxBuilder.WithMemoryPool(paimonPool_);
+    for (const auto& [key, value] : tableHandle_->tableProperties()) {
+      VLOG(1) << "Added table option <" << key << "=" << value << ">";
     }
-  } else {
-    ctxBuilder.SetPredicate(nullptr);
+    for (const auto& [key, value] : resolvePaimonDataSourceOptions(
+             tableHandle_->tableProperties(), queryConfig, *paimonConfig)) {
+      ctxBuilder.AddOption(key, value);
+    }
+
+    ctxBuilder.EnablePredicateFilter(paimonConfig->predicateFilterEnabled());
+
+    // Prefetch tuning — disabled by default; when enabled, overlaps I/O with
+    // computation for high-latency storage backends (S3, HDFS, OSS).
+    ctxBuilder.EnablePrefetch(paimonConfig->prefetchEnabled());
+    if (paimonConfig->prefetchEnabled()) {
+      ctxBuilder.SetPrefetchBatchCount(paimonConfig->prefetchBatchCount());
+      ctxBuilder.SetPrefetchMaxParallelNum(paimonConfig->prefetchMaxParallel());
+    }
+
+    if (tableHandle_->filter()) {
+      auto filterPlan = planFilter(
+          tableHandle_->filter(), filterRowType_, expressionEvaluator_);
+      if (filterPlan.first) {
+        VLOG(1) << "PaimonDataSource: Translated filter to paimon Predicate: "
+                << filterPlan.first->ToString();
+      }
+      ctxBuilder.SetPredicate(filterPlan.first);
+      if (filterPlan.second) {
+        remainingFilterExprSet_ =
+            expressionEvaluator_->compile(filterPlan.second);
+      }
+    } else {
+      ctxBuilder.SetPredicate(nullptr);
+    }
+    stage = "ReadContextBuilder::Finish";
+    auto ctxBuildResult = ctxBuilder.Finish();
+    BOLT_CHECK(
+        ctxBuildResult.ok(),
+        "ReadContextBuilder.Finish() failed: {}",
+        ctxBuildResult.status().ToString());
+    auto readCtx = std::move(ctxBuildResult).value();
+    stage = "TableRead::Create";
+    auto tableReadStatus = ::paimon::TableRead::Create(std::move(readCtx));
+    BOLT_CHECK(
+        tableReadStatus.ok(),
+        "TableRead::Create() failed: {}",
+        tableReadStatus.status().ToString());
+    tableRead_ = std::move(tableReadStatus).value();
+  } catch (const std::bad_alloc& e) {
+    BOLT_MEM_ALLOC_ERROR(fmt::format(
+        "Paimon initialization allocation failed: table={}, stage={}, error={}",
+        tableHandle_->tablePath(),
+        stage,
+        e.what()));
   }
-  auto ctxBuildResult = ctxBuilder.Finish();
-  BOLT_CHECK(
-      ctxBuildResult.ok(),
-      "ReadContextBuilder.Finish() failed: {}",
-      ctxBuildResult.status().ToString());
-  auto readCtx = std::move(ctxBuildResult).value();
-  auto tableReadStatus = ::paimon::TableRead::Create(std::move(readCtx));
-  BOLT_CHECK(
-      tableReadStatus.ok(),
-      "TableRead::Create() failed: {}",
-      tableReadStatus.status().ToString());
-  tableRead_ = std::move(tableReadStatus).value();
 }
 
 PaimonDataSource::~PaimonDataSource() = default;
@@ -425,145 +439,167 @@ void PaimonDataSource::addSplit(std::shared_ptr<ConnectorSplit> split) {
       std::dynamic_pointer_cast<PaimonConnectorSplit>(split);
   BOLT_CHECK_NOT_NULL(
       paimonConnectorSplit, "Split was not paimon connector split");
-
-  auto paimonSplit = ::paimon::Split::Deserialize(
-      paimonConnectorSplit->splitBytes_.data(),
-      paimonConnectorSplit->splitBytes_.size(),
-      paimonPool_);
-  BOLT_CHECK(
-      paimonSplit.ok(),
-      "Failed to deserialize Paimon split: {}",
-      paimonSplit.status().ToString());
-  inputSplits_.push_back(std::move(paimonSplit).value());
+  try {
+    auto paimonSplit = ::paimon::Split::Deserialize(
+        paimonConnectorSplit->splitBytes_.data(),
+        paimonConnectorSplit->splitBytes_.size(),
+        paimonPool_);
+    BOLT_CHECK(
+        paimonSplit.ok(),
+        "Failed to deserialize Paimon split: {}",
+        paimonSplit.status().ToString());
+    inputSplits_.push_back(std::move(paimonSplit).value());
+  } catch (const std::bad_alloc& e) {
+    BOLT_MEM_ALLOC_ERROR(fmt::format(
+        "Paimon split allocation failed: table={}, splitBytes={}, error={}",
+        tableHandle_->tablePath(),
+        paimonConnectorSplit->splitBytes_.size(),
+        e.what()));
+  }
 }
 
 std::optional<RowVectorPtr> PaimonDataSource::next(
     uint64_t /*size*/,
     ContinueFuture& /* future */) {
-  // If we've already encountered EOF (inputSplits_ are cleared and no reader),
-  // don't try to do anything else
-  if (inputSplits_.empty() && !currentReader_) {
-    return nullptr;
-  }
-
-  // Lazily create the BatchReader using accumulated splits.
-  if (!currentReader_ && !inputSplits_.empty()) {
-    VLOG(1) << "PaimonDataSource::next(): Creating reader with "
-            << inputSplits_.size() << " split(s)";
-    auto&& readerCreateStatus = tableRead_->CreateReader(inputSplits_);
-    if (!readerCreateStatus.ok()) {
-      VLOG(1) << "PaimonDataSource::next(): CreateReader error: "
-              << readerCreateStatus.status().ToString();
-      BOLT_FAIL(
-          "create reader error: {}", readerCreateStatus.status().ToString());
-    }
-    currentReader_ = std::move(readerCreateStatus).value();
-  }
-
-  if (!currentReader_) {
-    VLOG(1)
-        << "PaimonDataSource::next(): No reader available, returning nullopt";
-    return nullptr;
-  }
-
-  VLOG(1) << "PaimonDataSource::next(): Calling reader->NextBatch() at "
-          << currentReader_.get();
-  auto batchRes = currentReader_->NextBatch();
-  if (!batchRes.ok()) {
-    VLOG(1) << "PaimonDataSource::next(): NextBatch NOT ok: "
-            << batchRes.status().ToString();
-    currentReader_->Close();
-    holdReader_.push_back(std::move(currentReader_));
-    inputSplits_.clear();
-    BOLT_FAIL("failed to get next batch: {}", batchRes.status().ToString());
-  }
-
-  VLOG(1) << "PaimonDataSource::next(): NextBatch successful, getting value";
-  auto pair = std::move(batchRes).value();
-
-  if (::paimon::BatchReader::IsEofBatch(pair)) {
-    VLOG(1) << "PaimonDataSource::next(): IsEofBatch: true";
-    if (pair.first && pair.first->release) {
-      pair.first->release(pair.first.get());
-    }
-    if (pair.second && pair.second->release) {
-      pair.second->release(pair.second.get());
-    }
-    currentReader_->Close();
-    holdReader_.push_back(std::move(currentReader_));
-    inputSplits_.clear();
-    return nullptr;
-  }
-  VLOG(1) << "PaimonDataSource::next(): Not an EOF batch, attempting import";
-  ArrowArray& arr = *pair.first;
-  ArrowSchema& sch = *pair.second;
-
-  VLOG(1) << "PaimonDataSource::next(): Schema has " << sch.n_children
-          << " children";
-  if (sch.n_children > 0) {
-    for (int i = 0; i < sch.n_children; ++i) {
-      VLOG(1) << "PaimonDataSource::next(): child " << i
-              << ": name=" << (sch.children[i] ? sch.children[i]->name : "null")
-              << ", type="
-              << (sch.children[i] ? sch.children[i]->format : "null");
-    }
-  }
-
-  ArrowOptions opts;
-  auto row = std::dynamic_pointer_cast<RowVector>(
-      bytedance::bolt::importFromArrowAsOwner(sch, arr, opts, pool_));
-  BOLT_CHECK(row != nullptr, "Imported vector is not a RowVector");
-  const auto& rowType = row->type()->asRow();
-
-  VLOG(1) << "Imported RowVector size: " << row->size()
-          << ", number of fields: " << rowType.size();
-
-  if (rowType.nameOf(0) == "_VALUE_KIND" && rowType.size() > 1) {
-    VLOG(1) << "Dropping _VALUE_KIND field";
-
-    std::vector<VectorPtr> newChildren;
-    for (int i = 1; i < rowType.size(); ++i) {
-      newChildren.push_back(row->childAt(i));
+  const char* stage = "initialization";
+  try {
+    // If we've already encountered EOF (inputSplits_ are cleared and no
+    // reader), don't try to do anything else
+    if (inputSplits_.empty() && !currentReader_) {
+      return nullptr;
     }
 
-    std::vector<std::string> newNames;
-    std::vector<TypePtr> newTypes;
-    for (int i = 1; i < rowType.size(); ++i) {
-      newNames.push_back(rowType.nameOf(i));
-      newTypes.push_back(rowType.childAt(i));
+    // Lazily create the BatchReader using accumulated splits.
+    if (!currentReader_ && !inputSplits_.empty()) {
+      VLOG(1) << "PaimonDataSource::next(): Creating reader with "
+              << inputSplits_.size() << " split(s)";
+      stage = "TableRead::CreateReader";
+      auto&& readerCreateStatus = tableRead_->CreateReader(inputSplits_);
+      if (!readerCreateStatus.ok()) {
+        VLOG(1) << "PaimonDataSource::next(): CreateReader error: "
+                << readerCreateStatus.status().ToString();
+        BOLT_FAIL(
+            "create reader error: {}", readerCreateStatus.status().ToString());
+      }
+      currentReader_ = std::move(readerCreateStatus).value();
     }
 
-    row = std::make_shared<RowVector>(
-        pool_,
-        ROW(std::move(newNames), std::move(newTypes)),
-        row->nulls(),
-        row->size(),
-        std::move(newChildren));
-  }
-
-  completedRows_ += row->size();
-  auto rowsRemaining = row->size();
-  BufferPtr remainingIndices;
-  if (remainingFilterExprSet_) {
-    auto filterInput = std::make_shared<RowVector>(
-        pool_, filterRowType_, row->nulls(), row->size(), row->children());
-    rowsRemaining = evaluateRemainingFilter(filterInput);
-    if (rowsRemaining == 0) {
-      return RowVector::createEmpty(outputType_, pool_);
+    if (!currentReader_) {
+      VLOG(1)
+          << "PaimonDataSource::next(): No reader available, returning nullopt";
+      return nullptr;
     }
-    if (rowsRemaining < row->size()) {
-      remainingIndices = filterEvalCtx_.selectedIndices;
-    }
-  }
 
-  std::vector<VectorPtr> outputColumns;
-  outputColumns.reserve(outputType_->size());
-  for (size_t i = 0; i < outputType_->size(); ++i) {
-    outputColumns.push_back(
-        exec::wrapChild(rowsRemaining, remainingIndices, row->childAt(i)));
+    VLOG(1) << "PaimonDataSource::next(): Calling reader->NextBatch() at "
+            << currentReader_.get();
+    stage = "BatchReader::NextBatch (including merge)";
+    auto batchRes = currentReader_->NextBatch();
+    if (!batchRes.ok()) {
+      VLOG(1) << "PaimonDataSource::next(): NextBatch NOT ok: "
+              << batchRes.status().ToString();
+      currentReader_->Close();
+      holdReader_.push_back(std::move(currentReader_));
+      inputSplits_.clear();
+      BOLT_FAIL("failed to get next batch: {}", batchRes.status().ToString());
+    }
+
+    VLOG(1) << "PaimonDataSource::next(): NextBatch successful, getting value";
+    auto pair = std::move(batchRes).value();
+
+    if (::paimon::BatchReader::IsEofBatch(pair)) {
+      VLOG(1) << "PaimonDataSource::next(): IsEofBatch: true";
+      if (pair.first && pair.first->release) {
+        pair.first->release(pair.first.get());
+      }
+      if (pair.second && pair.second->release) {
+        pair.second->release(pair.second.get());
+      }
+      currentReader_->Close();
+      holdReader_.push_back(std::move(currentReader_));
+      inputSplits_.clear();
+      return nullptr;
+    }
+    VLOG(1) << "PaimonDataSource::next(): Not an EOF batch, attempting import";
+    ArrowArray& arr = *pair.first;
+    ArrowSchema& sch = *pair.second;
+
+    VLOG(1) << "PaimonDataSource::next(): Schema has " << sch.n_children
+            << " children";
+    if (sch.n_children > 0) {
+      for (int i = 0; i < sch.n_children; ++i) {
+        VLOG(1) << "PaimonDataSource::next(): child " << i << ": name="
+                << (sch.children[i] ? sch.children[i]->name : "null")
+                << ", type="
+                << (sch.children[i] ? sch.children[i]->format : "null");
+      }
+    }
+
+    ArrowOptions opts;
+    stage = "importFromArrowAsOwner";
+    auto row = std::dynamic_pointer_cast<RowVector>(
+        bytedance::bolt::importFromArrowAsOwner(sch, arr, opts, pool_));
+    BOLT_CHECK(row != nullptr, "Imported vector is not a RowVector");
+    stage = "project/filter output";
+    const auto& rowType = row->type()->asRow();
+
+    VLOG(1) << "Imported RowVector size: " << row->size()
+            << ", number of fields: " << rowType.size();
+
+    if (rowType.nameOf(0) == "_VALUE_KIND" && rowType.size() > 1) {
+      VLOG(1) << "Dropping _VALUE_KIND field";
+
+      std::vector<VectorPtr> newChildren;
+      for (int i = 1; i < rowType.size(); ++i) {
+        newChildren.push_back(row->childAt(i));
+      }
+
+      std::vector<std::string> newNames;
+      std::vector<TypePtr> newTypes;
+      for (int i = 1; i < rowType.size(); ++i) {
+        newNames.push_back(rowType.nameOf(i));
+        newTypes.push_back(rowType.childAt(i));
+      }
+
+      row = std::make_shared<RowVector>(
+          pool_,
+          ROW(std::move(newNames), std::move(newTypes)),
+          row->nulls(),
+          row->size(),
+          std::move(newChildren));
+    }
+
+    completedRows_ += row->size();
+    auto rowsRemaining = row->size();
+    BufferPtr remainingIndices;
+    if (remainingFilterExprSet_) {
+      auto filterInput = std::make_shared<RowVector>(
+          pool_, filterRowType_, row->nulls(), row->size(), row->children());
+      rowsRemaining = evaluateRemainingFilter(filterInput);
+      if (rowsRemaining == 0) {
+        return RowVector::createEmpty(outputType_, pool_);
+      }
+      if (rowsRemaining < row->size()) {
+        remainingIndices = filterEvalCtx_.selectedIndices;
+      }
+    }
+
+    std::vector<VectorPtr> outputColumns;
+    outputColumns.reserve(outputType_->size());
+    for (size_t i = 0; i < outputType_->size(); ++i) {
+      outputColumns.push_back(
+          exec::wrapChild(rowsRemaining, remainingIndices, row->childAt(i)));
+    }
+    return std::make_shared<RowVector>(
+        pool_, outputType_, nullptr, rowsRemaining, std::move(outputColumns));
+  } catch (const std::bad_alloc& e) {
+    BOLT_MEM_ALLOC_ERROR(fmt::format(
+        "Paimon next allocation failed: table={}, stage={}, splits={}, completedRows={}, error={}",
+        tableHandle_->tablePath(),
+        stage,
+        inputSplits_.size(),
+        completedRows_,
+        e.what()));
   }
-  return std::make_shared<RowVector>(
-      pool_, outputType_, nullptr, rowsRemaining, std::move(outputColumns));
 }
 
 vector_size_t PaimonDataSource::evaluateRemainingFilter(
