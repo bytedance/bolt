@@ -1128,6 +1128,11 @@ class ColumnWriterImpl {
         level_info_(ComputeLevelInfo(metadata->descr())),
         pager_(std::move(pager)),
         has_dictionary_(use_dictionary),
+        adaptive_dictionary_fallback_(
+            use_dictionary &&
+            properties->adaptive_dictionary_fallback_enabled() &&
+            (descr_->physical_type() == Type::INT32 ||
+             descr_->physical_type() == Type::INT64)),
         encoding_(encoding),
         properties_(properties),
         page_buffer_arena_(
@@ -1186,7 +1191,7 @@ class ColumnWriterImpl {
   int64_t Close();
 
  protected:
-  virtual std::shared_ptr<Buffer> GetValuesBuffer() = 0;
+  virtual std::shared_ptr<Buffer> GetValuesBuffer(int64_t levels_size) = 0;
 
   // Serializes Dictionary Page if enabled
   virtual void WriteDictionaryPage() = 0;
@@ -1267,6 +1272,7 @@ class ColumnWriterImpl {
   std::unique_ptr<PageWriter> pager_;
 
   bool has_dictionary_;
+  const bool adaptive_dictionary_fallback_;
   Encoding::type encoding_;
   const WriterProperties* properties_;
   std::shared_ptr<PageBufferArena> page_buffer_arena_;
@@ -1453,7 +1459,6 @@ void ColumnWriterImpl::AddDataPage() {
   int64_t definition_levels_rle_size = 0;
   int64_t repetition_levels_rle_size = 0;
 
-  std::shared_ptr<Buffer> values = GetValuesBuffer();
   bool is_v1_data_page =
       properties_->data_page_version() == ParquetDataPageVersion::V1;
 
@@ -1465,8 +1470,10 @@ void ColumnWriterImpl::AddDataPage() {
     repetition_levels_rle_size = repetition_levels_encoder_.Flush();
   }
 
-  int64_t uncompressed_size =
-      definition_levels_rle_size + repetition_levels_rle_size + values->size();
+  const int64_t levels_size =
+      definition_levels_rle_size + repetition_levels_rle_size;
+  auto values = GetValuesBuffer(levels_size);
+  const int64_t uncompressed_size = levels_size + values->size();
 
   if (is_v1_data_page) {
     BuildDataPageV1(
@@ -1647,6 +1654,10 @@ int64_t ColumnWriterImpl::Close() {
     WriterEncodeMetricTimer timer(
         writerMetrics ? &writerMetrics->writeEncodeWallNanos : nullptr);
     closed_ = true;
+    if (adaptive_dictionary_fallback_ && has_dictionary_ && !fallback_ &&
+        data_pages_.empty() && num_buffered_values_ > 0) {
+      AddDataPage();
+    }
     if (has_dictionary_ && !fallback_) {
       WriteDictionaryPage();
     }
@@ -1914,9 +1925,9 @@ class TypedColumnWriterImpl : public ColumnWriterImpl,
           batch_size, values_to_write, num_nulls, check_page);
       value_offset += values_to_write;
 
-      // Dictionary size checked separately from data page size since we
-      // circumvent this check when writing ::arrow::DictionaryArray directly
-      CheckDictionarySizeLimit();
+      if (!adaptive_dictionary_fallback_) {
+        CheckDictionarySizeLimit();
+      }
     };
     DoInBatches(
         def_levels,
@@ -1977,9 +1988,9 @@ class TypedColumnWriterImpl : public ColumnWriterImpl,
           batch_size, batch_num_spaced_values, null_count, check_page);
       value_offset += batch_num_spaced_values;
 
-      // Dictionary size checked separately from data page size since we
-      // circumvent this check when writing ::arrow::DictionaryArray directly
-      CheckDictionarySizeLimit();
+      if (!adaptive_dictionary_fallback_) {
+        CheckDictionarySizeLimit();
+      }
     };
     DoInBatches(
         def_levels,
@@ -2042,7 +2053,33 @@ class TypedColumnWriterImpl : public ColumnWriterImpl,
   }
 
  protected:
-  std::shared_ptr<Buffer> GetValuesBuffer() override {
+  std::shared_ptr<Buffer> GetValuesBuffer(int64_t levels_size) override {
+    if (!adaptive_dictionary_fallback_ || !current_dict_encoder_ ||
+        !data_pages_.empty()) {
+      return current_encoder_->FlushValues();
+    }
+
+    constexpr int64_t kValueWidth = sizeof(T);
+    const int64_t plain_size =
+        current_dict_encoder_->num_buffered_indices() * kValueWidth;
+    // Like normal page buffering, allow up to one regular batch beyond the
+    // target. A repeated record can contain more values than that batch.
+    const int64_t batch_bytes =
+        std::min(
+            properties_->write_batch_size(), kMaxPageHeaderSize / kValueWidth) *
+        kValueWidth;
+    if (plain_size > kMaxPageHeaderSize - levels_size ||
+        plain_size >
+            std::min(data_pagesize_, kMaxPageHeaderSize) + batch_bytes) {
+      return current_encoder_->FlushValues();
+    }
+
+    if (auto values = current_dict_encoder_->FlushIndicesIfSmaller(
+            plain_size - current_dict_encoder_->dict_encoded_size())) {
+      return values;
+    }
+    SwitchToPlainEncoding(/*replay_current_page=*/true);
+    has_dictionary_ = false;
     return current_encoder_->FlushValues();
   }
 
@@ -2371,11 +2408,37 @@ class TypedColumnWriterImpl : public ColumnWriterImpl,
     num_buffered_encoded_values_ += num_values;
     num_buffered_nulls_ += num_nulls;
 
-    if (num_buffered_values_ > 0 && check_page_limit &&
-        (current_encoder_->EstimatedDataEncodedSize() >= data_pagesize_ ||
-         num_buffered_rows_ >= properties_->max_rows_per_page() ||
-         num_buffered_values_ >= kDataPageValueCountFlushThreshold)) {
+    if (num_buffered_values_ == 0 || !check_page_limit) {
+      return;
+    }
+    const int64_t encoded_size = current_encoder_->EstimatedDataEncodedSize();
+    const bool adaptive_dictionary =
+        adaptive_dictionary_fallback_ && current_dict_encoder_;
+    bool dictionary_limit_reached = false;
+    bool check_first_page = false;
+    if (adaptive_dictionary) {
+      const int64_t dictionary_size =
+          current_dict_encoder_->dict_encoded_size();
+      dictionary_limit_reached =
+          dictionary_size >=
+          std::clamp<int64_t>(
+              dictionary_pagesize_limit_, 0, kMaxPageHeaderSize);
+      if (data_pages_.empty()) {
+        const int64_t plain_size =
+            current_dict_encoder_->num_buffered_indices() *
+            static_cast<int64_t>(sizeof(T));
+        check_first_page = plain_size >= data_pagesize_ &&
+            dictionary_size + encoded_size >= plain_size;
+      }
+    }
+    if (dictionary_limit_reached || check_first_page ||
+        encoded_size >= data_pagesize_ ||
+        num_buffered_rows_ >= properties_->max_rows_per_page() ||
+        num_buffered_values_ >= kDataPageValueCountFlushThreshold) {
       AddDataPage();
+    }
+    if (dictionary_limit_reached) {
+      FallbackToPlainEncoding();
     }
   }
 
@@ -2396,15 +2459,22 @@ class TypedColumnWriterImpl : public ColumnWriterImpl,
       WriteDictionaryPage();
       // Serialize the buffered Dictionary Indices
       FlushBufferedDataPages();
-      fallback_ = true;
-      // Only PLAIN encoding is supported for fallback in V1
-      current_encoder_ = MakeEncoder(
-          DType::type_num, Encoding::PLAIN, false, descr_, encoder_pool_.get());
-      current_value_encoder_ =
-          dynamic_cast<ValueEncoderType*>(current_encoder_.get());
-      current_dict_encoder_ = nullptr; // not using dict
-      encoding_ = Encoding::PLAIN;
+      SwitchToPlainEncoding(/*replay_current_page=*/false);
     }
+  }
+
+  void SwitchToPlainEncoding(bool replay_current_page) {
+    auto encoder = MakeEncoder(
+        DType::type_num, Encoding::PLAIN, false, descr_, encoder_pool_.get());
+    auto* value_encoder = dynamic_cast<ValueEncoderType*>(encoder.get());
+    if (replay_current_page) {
+      current_dict_encoder_->ReplayValues(*value_encoder);
+    }
+    current_encoder_ = std::move(encoder);
+    current_value_encoder_ = value_encoder;
+    current_dict_encoder_ = nullptr;
+    encoding_ = Encoding::PLAIN;
+    fallback_ = true;
   }
 
   // Checks if the Dictionary Page size limit is reached
