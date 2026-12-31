@@ -29,6 +29,7 @@
  */
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <numeric>
 
@@ -55,13 +56,7 @@ namespace detail {
 template <typename T, typename A>
 int genericToBitMask(xsimd::batch_bool<T, A> mask) {
   static_assert(mask.size <= 32);
-  alignas(A::alignment()) bool tmp[mask.size];
-  mask.store_aligned(tmp);
-  int ans = 0;
-  for (int i = 0; i < mask.size; ++i) {
-    ans |= tmp[i] << i;
-  }
-  return ans;
+  return static_cast<int>(mask.mask());
 }
 
 template <typename T, typename A>
@@ -117,7 +112,7 @@ struct BitMask<T, A, 1> {
   }
 #endif
 
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::generic&) {
+  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::common&) {
     return genericToBitMask(mask);
   }
 };
@@ -170,7 +165,7 @@ struct BitMask<T, A, 2> {
   }
 #endif
 
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::generic&) {
+  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::common&) {
     return genericToBitMask(mask);
   }
 };
@@ -192,7 +187,6 @@ struct BitMask<T, A, 4> {
 #endif
 
 #if XSIMD_WITH_NEON64
-  // genericToBitMask does not work on ARM
   inline static int toBitMask(
       xsimd::batch_bool<T, A> mask,
       const xsimd::neon&) noexcept {
@@ -219,7 +213,7 @@ struct BitMask<T, A, 4> {
   }
 #endif
 
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::generic&) {
+  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::common&) {
     return genericToBitMask(mask);
   }
 
@@ -268,7 +262,7 @@ struct BitMask<T, A, 8> {
   }
 #endif
 
-  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::generic&) {
+  static int toBitMask(xsimd::batch_bool<T, A> mask, const xsimd::common&) {
     return genericToBitMask(mask);
   }
 
@@ -396,21 +390,7 @@ template <>
 inline xsimd::batch_bool<float, xsimd::default_arch> leadingMask(
     int i,
     const xsimd::default_arch&) {
-  /*
-  With GCC builds, compiler throws an error "invalid cast" on reintepreting to
-  the same data type, in SVE 256's case, svbool_t
-  __attribute__((arm_sve_vector_bits(256))).
-  So this is a workaround for now. Can be updated once the bug in GCC is
-  resolved in future GCC versions.
-  */
-
-#if XSIMD_WITH_SVE && defined(__GNUC__) && !defined(__clang__)
-  return xsimd::batch_bool<float, xsimd::default_arch>(leadingMask32[i].data);
-#else
-  return reinterpret_cast<
-      xsimd::batch_bool<float, xsimd::default_arch>::register_type>(
-      leadingMask32[i].data);
-#endif
+  return xsimd::batch_bool_cast<float>(leadingMask32[i]);
 }
 
 template <>
@@ -424,21 +404,7 @@ template <>
 inline xsimd::batch_bool<double, xsimd::default_arch> leadingMask(
     int i,
     const xsimd::default_arch&) {
-  /*
-  With GCC builds, compiler throws an error "invalid cast" on reintepreting to
-  the same data type, in SVE 256's case, svbool_t
-  __attribute__((arm_sve_vector_bits(256))).
-  So this is a workaround for now. Can be updated once the bug in GCC is
-  resolved in future GCC versions.
-  */
-
-#if XSIMD_WITH_SVE && defined(__GNUC__) && !defined(__clang__)
-  return xsimd::batch_bool<double, xsimd::default_arch>(leadingMask64[i].data);
-#else
-  return reinterpret_cast<
-      xsimd::batch_bool<double, xsimd::default_arch>::register_type>(
-      leadingMask64[i].data);
-#endif
+  return xsimd::batch_bool_cast<double>(leadingMask64[i]);
 }
 
 } // namespace detail
@@ -454,7 +420,7 @@ namespace detail {
 template <typename T, typename A>
 struct CopyWord {
   static void apply(void* to, const void* from) {
-    *reinterpret_cast<T*>(to) = *reinterpret_cast<const T*>(from);
+    std::memcpy(to, from, sizeof(T));
   }
 };
 
@@ -511,7 +477,7 @@ namespace detail {
 template <typename T, typename A>
 struct SetWord {
   static void apply(void* to, T data) {
-    *reinterpret_cast<T*>(to) = data;
+    std::memcpy(to, &data, sizeof(T));
   }
 };
 
@@ -546,7 +512,8 @@ void memset(void* to, char data, size_t bytes, const A& arch) {
       return;
     }
   }
-  int64_t data64 = *reinterpret_cast<int64_t*>(&v);
+  int64_t data64;
+  std::memcpy(&data64, &v, sizeof(data64));
   while (bytes >= static_cast<int64_t>(sizeof(int64_t))) {
     if (!detail::setNextWord<int64_t>(to, data64, bytes, arch)) {
       return;
@@ -571,7 +538,7 @@ xsimd::batch<T, A> genericGather(const T* base, const IndexType* indices) {
   for (int i = 0; i < N; ++i) {
     std::memcpy(&dst[i], bytes + indices[i] * kScale, sizeof(T));
   }
-  return xsimd::load_aligned(dst);
+  return xsimd::batch<T, A>::load_aligned(dst);
 }
 
 template <typename T, typename A, int kScale, typename IndexType>
@@ -594,7 +561,7 @@ xsimd::batch<T, A> genericMaskGather(
       dst[i] = sr[i];
     }
   }
-  return xsimd::load_aligned(dst);
+  return xsimd::batch<T, A>::load_aligned(dst);
 }
 
 template <typename T, typename A>
@@ -611,7 +578,7 @@ template <typename T, typename A>
 struct Gather<T, int32_t, A, 4> {
   using VIndexType = xsimd::batch<int32_t, A>;
 
-  static VIndexType loadIndices(const int32_t* indices, const xsimd::generic&) {
+  static VIndexType loadIndices(const int32_t* indices, const xsimd::common&) {
     return xsimd::load_unaligned<A>(indices);
   }
 
@@ -637,7 +604,7 @@ struct Gather<T, int32_t, A, 4> {
 
   template <int kScale>
   static xsimd::batch<T, A>
-  apply(const T* base, const int32_t* indices, const xsimd::generic&) {
+  apply(const T* base, const int32_t* indices, const xsimd::common&) {
     return genericGather<T, A, kScale>(base, indices);
   }
 
@@ -664,7 +631,7 @@ struct Gather<T, int32_t, A, 4> {
 
   template <int kScale>
   static xsimd::batch<T, A>
-  apply(const T* base, VIndexType vindex, const xsimd::generic&) {
+  apply(const T* base, VIndexType vindex, const xsimd::common&) {
     alignas(A::alignment()) int32_t indices[vindex.size];
     vindex.store_aligned(indices);
     return genericGather<T, A, kScale>(base, indices);
@@ -704,7 +671,7 @@ struct Gather<T, int32_t, A, 4> {
       xsimd::batch_bool<T, A> mask,
       const T* base,
       const int32_t* indices,
-      const xsimd::generic&) {
+      const xsimd::common&) {
     return genericMaskGather<T, A, kScale>(src, mask, base, indices);
   }
 
@@ -732,7 +699,7 @@ struct Gather<T, int32_t, A, 4> {
       xsimd::batch_bool<T, A> mask,
       const T* base,
       VIndexType vindex,
-      const xsimd::generic&) {
+      const xsimd::common&) {
     alignas(A::alignment()) int32_t indices[vindex.size];
     vindex.store_aligned(indices);
     return genericMaskGather<T, A, kScale>(src, mask, base, indices);
@@ -751,24 +718,10 @@ struct Gather<T, int32_t, A, 8> {
 
   static Batch64<int32_t> loadIndices(
       const int32_t* indices,
-      const xsimd::sse2&) {
+      const xsimd::common&) {
+    static_assert(xsimd::batch<T, A>::size == Batch64<int32_t>::size);
     return Batch64<int32_t>::load_unaligned(indices);
   }
-
-  static Batch64<int32_t> loadIndices(
-      const int32_t* indices,
-      const xsimd::neon&) {
-    return Batch64<int32_t>::load_unaligned(indices);
-  }
-
-#if (XSIMD_WITH_SVE && SVE_BITS == 128)
-
-  static Batch64<int32_t> loadIndices(
-      const int32_t* indices,
-      const xsimd::sve&) {
-    return Batch64<int32_t>::load_unaligned(indices);
-  }
-#endif
 
 #if (XSIMD_WITH_SVE && SVE_BITS == 256)
   static Batch128<int32_t> loadIndices(
@@ -788,7 +741,7 @@ struct Gather<T, int32_t, A, 8> {
 
   template <int kScale>
   static xsimd::batch<T, A>
-  apply(const T* base, const int32_t* indices, const xsimd::generic&) {
+  apply(const T* base, const int32_t* indices, const xsimd::common&) {
     return genericGather<T, A, kScale>(base, indices);
   }
 
@@ -856,7 +809,7 @@ struct Gather<T, int32_t, A, 8> {
       xsimd::batch_bool<T, A> mask,
       const T* base,
       const int32_t* indices,
-      const xsimd::generic&) {
+      const xsimd::common&) {
     return genericMaskGather<T, A, kScale>(src, mask, base, indices);
   }
 
@@ -933,7 +886,7 @@ template <typename T, typename A>
 struct Gather<T, int64_t, A, 8> {
   using VIndexType = xsimd::batch<int64_t, A>;
 
-  static VIndexType loadIndices(const int64_t* indices, const xsimd::generic&) {
+  static VIndexType loadIndices(const int64_t* indices, const xsimd::common&) {
     return xsimd::load_unaligned<A>(indices);
   }
 
@@ -971,7 +924,7 @@ struct Gather<T, int64_t, A, 8> {
 
   template <int kScale>
   static xsimd::batch<T, A>
-  apply(const T* base, const int64_t* indices, const xsimd::generic&) {
+  apply(const T* base, const int64_t* indices, const xsimd::common&) {
     return genericGather<T, A, kScale>(base, indices);
   }
 
@@ -1047,7 +1000,7 @@ struct Gather<T, int64_t, A, 8> {
       xsimd::batch_bool<T, A> mask,
       const T* base,
       VIndexType vindex,
-      const xsimd::generic&) {
+      const xsimd::common&) {
     alignas(A::alignment()) int64_t indices[vindex.size];
     vindex.store_aligned(indices);
     return genericMaskGather<T, A, kScale>(src, mask, base, indices);
@@ -1060,7 +1013,7 @@ template <typename A>
 xsimd::batch<int16_t, A> pack32(
     xsimd::batch<int32_t, A> x,
     xsimd::batch<int32_t, A> y,
-    const xsimd::generic&);
+    const xsimd::common&);
 
 #if XSIMD_WITH_SSE4_1
 template <typename A>
@@ -1096,11 +1049,11 @@ template <typename A>
 xsimd::batch<int16_t, A> pack32(
     xsimd::batch<int32_t, A> x,
     xsimd::batch<int32_t, A> y,
-    const xsimd::generic&) {
+    const xsimd::common&) {
   constexpr std::size_t size = xsimd::batch<int32_t, A>::size;
-  alignas(A) int32_t xArr[size];
-  alignas(A) int32_t yArr[size];
-  alignas(A) int16_t resultArr[2 * size];
+  int32_t xArr[size];
+  int32_t yArr[size];
+  int16_t resultArr[2 * size];
 
   x.store_unaligned(xArr);
   y.store_unaligned(yArr);
@@ -1175,14 +1128,12 @@ struct Permute<T, A, 4> {
   static xsimd::batch<T, A> apply(
       xsimd::batch<T, A> data,
       xsimd::batch<int32_t, A> idx,
-      const xsimd::generic&) {
+      const xsimd::common&) {
     return genericPermute(data, idx);
   }
 
-  static HalfBatch<T, A> apply(
-      HalfBatch<T, A> data,
-      HalfBatch<int32_t, A> idx,
-      const xsimd::generic&) {
+  static HalfBatch<T, A>
+  apply(HalfBatch<T, A> data, HalfBatch<int32_t, A> idx, const xsimd::common&) {
     return genericPermute(data, idx);
   }
 
@@ -1258,7 +1209,7 @@ uint8_t gather8BitsImpl(
     const void* bits,
     xsimd::batch<int32_t, A> vindex,
     int32_t numIndices,
-    const xsimd::generic&) {
+    const xsimd::common&) {
   alignas(A::alignment()) int32_t indices[vindex.size];
   vindex.store_aligned(indices);
   auto base = reinterpret_cast<const char*>(bits);
@@ -1312,14 +1263,21 @@ template <typename T, typename A>
 xsimd::batch<T, A> genericMaskLoad(
     const T* addr,
     xsimd::batch_bool<T, A> mask) {
-  return xsimd::select<T, A>(
-      mask, xsimd::load_unaligned<A, T>(addr), xsimd::broadcast<T, A>(0));
+  // A masked-off lane may be past the end of the input.
+  T values[xsimd::batch<T, A>::size]{};
+  static_assert(mask.size <= 16);
+  uint16_t selected = toBitMask(mask);
+  while (selected) {
+    const auto i = bits::getAndClearLastSetBit(selected);
+    values[i] = addr[i];
+  }
+  return xsimd::batch<T, A>::load_unaligned(values);
 }
 
 template <typename T, typename A>
 struct MaskLoad<T, A, 4> {
   static xsimd::batch<T, A>
-  apply(const T* addr, xsimd::batch_bool<T, A> mask, const xsimd::generic&) {
+  apply(const T* addr, xsimd::batch_bool<T, A> mask, const xsimd::common&) {
     return genericMaskLoad(addr, mask);
   }
 
@@ -1334,7 +1292,7 @@ struct MaskLoad<T, A, 4> {
 template <typename T, typename A>
 struct MaskLoad<T, A, 8> {
   static xsimd::batch<T, A>
-  apply(const T* addr, xsimd::batch_bool<T, A> mask, const xsimd::generic&) {
+  apply(const T* addr, xsimd::batch_bool<T, A> mask, const xsimd::common&) {
     return genericMaskLoad(addr, mask);
   }
 
@@ -1374,7 +1332,7 @@ struct GetHalf<int64_t, int32_t, A> {
   template <bool kSecond>
   static xsimd::batch<int64_t, A> apply(
       xsimd::batch<int32_t, A> data,
-      const xsimd::generic&) {
+      const xsimd::common&) {
     constexpr std::size_t input_size = xsimd::batch<int32_t, A>::size;
     constexpr std::size_t half_size = input_size / 2;
 
@@ -1445,7 +1403,7 @@ struct GetHalf<uint64_t, int32_t, A> {
   template <bool kSecond>
   static xsimd::batch<uint64_t, A> apply(
       xsimd::batch<int32_t, A> data,
-      const xsimd::generic&) {
+      const xsimd::common&) {
     constexpr std::size_t input_size = xsimd::batch<int32_t, A>::size;
     constexpr std::size_t half_size = input_size / 2;
     alignas(A::alignment()) std::array<int32_t, input_size> input_buffer;
@@ -1484,7 +1442,7 @@ filterHalf(xsimd::batch<int16_t, A> data, int mask, const xsimd::avx2&) {
 template <typename T, typename A>
 struct Filter<T, A, 2> {
   static xsimd::batch<T, A>
-  apply(xsimd::batch<T, A> data, int mask, const xsimd::generic&) {
+  apply(xsimd::batch<T, A> data, int mask, const xsimd::common&) {
     return genericPermute(data, byteSetBits[mask]);
   }
 
@@ -1535,7 +1493,7 @@ struct Filter<T, A, 4> {
 template <typename T, typename A>
 struct Filter<T, A, 8> {
   static xsimd::batch<T, A>
-  apply(xsimd::batch<T, A> data, int mask, const xsimd::generic&) {
+  apply(xsimd::batch<T, A> data, int mask, const xsimd::common&) {
     return genericPermute(data, byteSetBits[mask]);
   }
 
@@ -1569,6 +1527,43 @@ struct Filter<T, A, 8> {
 
 template <typename A>
 struct Crc32<uint64_t, A> {
+  static uint32_t
+  apply(uint32_t checksum, uint64_t value, const xsimd::common&) {
+#if defined(__riscv) && (__riscv_xlen == 64) && (defined(__riscv_zbc) || defined(__riscv_zbkc))
+    // Bit-exact reflected CRC-32C (poly 0x82f63b78 => P_ref = 0x105ec76f1)
+    // via 2-instruction GF(2) Barrett reduction using RISC-V Zbc/Zbkc clmul/clmulh.
+    // P_ref * kInv == 1 (mod u^64) => q = clmul(x, kInv), r = clmulh(q, P_ref).
+    constexpr uint64_t kPolyRef = 0x105ec76f1ULL;
+    constexpr uint64_t kPolyInv = 0x4869ec38dea713f1ULL;
+    uint64_t x = value ^ static_cast<uint64_t>(checksum);
+    uint64_t q;
+    uint64_t r;
+    __asm__("clmul %0, %1, %2" : "=r"(q) : "r"(x), "r"(kPolyInv));
+    __asm__("clmulh %0, %1, %2" : "=r"(r) : "r"(q), "r"(kPolyRef));
+    return static_cast<uint32_t>(r);
+#else
+    // Match the running CRC-32C of the hardware instructions (no final XOR).
+    static constexpr auto kTable = [] {
+      std::array<uint32_t, 256> table{};
+      constexpr uint32_t kPolynomial = 0x82f63b78;
+      for (uint32_t i = 0; i < table.size(); ++i) {
+        uint32_t crc = i;
+        for (int bit = 0; bit < 8; ++bit) {
+          crc = (crc >> 1) ^ ((crc & 1) ? kPolynomial : 0);
+        }
+        table[i] = crc;
+      }
+      return table;
+    }();
+    for (size_t i = 0; i < sizeof(value); ++i) {
+      checksum =
+          (checksum >> 8) ^ kTable[static_cast<uint8_t>(checksum ^ value)];
+      value >>= 8;
+    }
+    return checksum;
+#endif
+  }
+
 #if XSIMD_WITH_SSE4_2
   static uint32_t
   apply(uint32_t checksum, uint64_t value, const xsimd::sse4_2&) {
@@ -1623,30 +1618,25 @@ struct HalfBatchImpl<T, A, std::enable_if_t<std::is_base_of_v<xsimd::sve, A>>> {
 };
 #endif
 
-#if (XSIMD_WITH_SVE && SVE_BITS == 128)
-template <typename T, typename A>
-struct HalfBatchImpl<T, A, std::enable_if_t<std::is_base_of_v<xsimd::sve, A>>> {
-  using Type = Batch64<T>;
-};
-#endif
-
 template <typename T, typename A>
 struct HalfBatchImpl<T, A, std::enable_if_t<std::is_base_of_v<xsimd::avx, A>>> {
   using Type = xsimd::batch<T, xsimd::sse2>;
 };
 
-template <typename T, typename A>
-struct HalfBatchImpl<
-    T,
-    A,
-    std::enable_if_t<
-        std::is_base_of_v<xsimd::sse2, A> ||
-        std::is_base_of_v<xsimd::neon, A>>> {
+template <typename T, typename A, typename>
+struct HalfBatchImpl {
+  static_assert(batchByteSize(A{}) == 16);
   using Type = Batch64<T>;
 };
 
 template <typename T, typename U, typename A>
 struct ReinterpretBatch {
+  static xsimd::batch<T, A> apply(
+      xsimd::batch<U, A> data,
+      const xsimd::common&) {
+    return xsimd::bitwise_cast<T>(data);
+  }
+
 #if XSIMD_WITH_SSE2
   static xsimd::batch<T, A> apply(xsimd::batch<U, A> data, const xsimd::sse2&) {
     return xsimd::batch<T, A>(data);

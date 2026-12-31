@@ -535,11 +535,7 @@ void HashAggregation::maybeIncreasePartialAggregationMemoryUsage(
 }
 
 void triggerSegfault() {
-  int* x = nullptr;
-  while (*x) {
-    (*x)++;
-    x++;
-  }
+  raise(SIGSEGV);
 }
 
 RowVectorPtr HashAggregation::getOutput() {

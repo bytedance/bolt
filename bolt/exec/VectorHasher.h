@@ -31,6 +31,9 @@
 #pragma once
 
 #include <folly/container/F14Set.h>
+#if !FOLLY_F14_VECTOR_INTRINSICS_AVAILABLE
+#include <boost/unordered/unordered_flat_set.hpp>
+#endif
 
 #include <bolt/type/Filter.h>
 #include "bolt/common/memory/RawVector.h"
@@ -616,8 +619,14 @@ class VectorHasher {
   int64_t min_ = 1;
   int64_t max_ = 0;
   // Table for mapping distinct values to small ints.
+#if FOLLY_F14_VECTOR_INTRINSICS_AVAILABLE
   folly::F14FastSet<UniqueValue, UniqueValueHasher, UniqueValueComparer>
       uniqueValues_;
+#else
+  // Avoid Folly's std::unordered_set fallback on architectures without F14 SIMD.
+  boost::unordered_flat_set<UniqueValue, UniqueValueHasher, UniqueValueComparer>
+      uniqueValues_;
+#endif
 
   // Memory for unique string values.
   std::vector<std::string> uniqueValuesStorage_;

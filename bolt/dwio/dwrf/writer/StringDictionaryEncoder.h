@@ -30,6 +30,8 @@
 
 #pragma once
 
+#include <unordered_set>
+
 #include <folly/container/F14Set.h>
 #include <folly/hash/Checksum.h>
 #include "bolt/common/memory/MemoryResource.h"
@@ -42,14 +44,8 @@ class StringDictionaryEncoder;
 
 namespace detail {
 
-// Each new string inserted into dictionary is assigned an incrementing id.
-// A set is maintained with all of the DictStringId created. Using
-// Heterogeneous lookup techniques, incoming StringPiece is first looked for
-// a match in the set. If no match exists a new id is generated and inserted
-// into the set. What is Heterogeneous lookup ?
-// http://www.open-std.org/jtc1/sc22/wg21/docs/papers/2018/p0919r1.html
-// Heterogeneous lookup is not available in standard CPP and proposed for CPP20.
-// Follys:F14* variant supports it, so leveraging folly for now.
+// Probe with the incoming value before allocating space for a new dictionary
+// entry. The set stores only IDs, which refer to the encoder's key buffers.
 struct StringLookupKey {
   StringLookupKey(folly::StringPiece sp, uint32_t index)
       : sp{sp},
@@ -104,6 +100,10 @@ struct DictStringIdEquality {
   // Overload to support Heterogeneous lookup.
   bool operator()(detail::StringLookupKey key, detail::DictStringId lhs) const;
 
+  bool operator()(detail::DictStringId lhs, detail::StringLookupKey key) const {
+    return (*this)(key, lhs);
+  }
+
  private:
   const StringDictionaryEncoder& encoder_;
 };
@@ -135,9 +135,16 @@ class StringDictionaryEncoder {
   addKey(folly::StringPiece sp, uint32_t strideIndex, uint32_t count = 1) {
     auto newIndex = size();
     detail::StringLookupKey key{sp, newIndex};
-    auto result = keyIndex_.insert(key);
-    if (!result.second) {
-      auto index = result.first->getIndex();
+#if defined(__riscv)
+    // std::unordered_set supports heterogeneous lookup but must hash an
+    // inserted ID through the key buffers, so insert it after appending.
+    const auto it = keyIndex_.find(key);
+    if (it != keyIndex_.end()) {
+#else
+    const auto [it, inserted] = keyIndex_.insert(key);
+    if (!inserted) {
+#endif
+      const auto index = it->getIndex();
       counts_[index] += count;
       return index;
     }
@@ -155,6 +162,9 @@ class StringDictionaryEncoder {
     hash_.append(key.hash);
     counts_.append(count);
     firstSeenStrideIndex_.append(strideIndex);
+#if defined(__riscv)
+    keyIndex_.emplace(newIndex);
+#endif
     return newIndex;
   }
 
@@ -205,11 +215,14 @@ class StringDictionaryEncoder {
   // All keys are written in this single array.
   dwio::common::DataBuffer<char> keyBytes_;
 
-  // Set to lookup if the String is already assigned an id.
-  // An Id can only be created after appending the string, so this set
-  // leverages the heterogeneous lookup to check if the String already exists
-  // as Creating an id is expensive.
+  // Set to look up whether a string is already assigned an id. Folly's F14
+  // fallback relies on a non-portable local_iterator conversion that fails on
+  // RISC-V, so use the standard container there.
+#if defined(__riscv)
+  std::unordered_set<
+#else
   folly::F14FastSet<
+#endif
       detail::DictStringId,
       folly::transparent<DictStringIdHash>,
       folly::transparent<DictStringIdEquality>,
