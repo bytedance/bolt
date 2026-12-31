@@ -124,6 +124,11 @@ class RleDecoderV2 : public dwio::common::IntDecoder<isSigned> {
     while (curGap == 255 && curPatch == 0) {
       actualGap += 255;
       ++patchIdx;
+      DWIO_ENSURE_LT(
+          patchIdx,
+          unpackedPatch.size(),
+          "Corrupt PATCHED_BASE encoded data (patch gap chain exceeds patch list)! ",
+          dwio::common::IntDecoder<isSigned>::inputStream->getName());
       curGap = static_cast<uint64_t>(unpackedPatch[patchIdx]) >> patchBitSize;
       curPatch = unpackedPatch[patchIdx] & patchMask;
     }

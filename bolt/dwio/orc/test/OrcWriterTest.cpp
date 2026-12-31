@@ -19,6 +19,7 @@
 #include <cstdio>
 
 #include "bolt/common/base/tests/GTestUtils.h"
+#include "bolt/dwio/common/ScanSpec.h"
 #include "bolt/dwio/common/tests/utils/BatchMaker.h"
 #include "bolt/dwio/dwrf/reader/DwrfReader.h"
 #include "bolt/dwio/orc/test/OrcTestUtils.h"
@@ -203,6 +204,44 @@ TEST_F(OrcWriterTest, stripeAndCompressionSizes) {
   auto rows = reader->createRowReader(RowReaderOptions{});
   assertReadWithReaderAndExpected(
       asRowType(data->type()), *rows, data, *leafPool_);
+}
+
+TEST_F(OrcWriterTest, zeroRowIndexStride) {
+  const auto data = makeRowVector(
+      {"id", "info", "name"},
+      {makeFlatVector<int64_t>(2048, [](auto i) { return i; }),
+       makeRowVector(
+           {"code"},
+           {makeFlatVector<int64_t>(2048, [](auto i) { return i * 3; })}),
+       makeFlatVector<std::string>(
+           2048, [](auto i) { return i % 2 ? "cat" : "dog"; })});
+  auto reader = writeWithOptions(
+      data,
+      {{"orc.row.index.stride", "0"}, {"orc.dictionary.key.threshold", "0.8"}});
+  EXPECT_EQ(reader->strideSize(), 0);
+  const auto schema = asRowType(data->type());
+  auto rows = reader->createRowReader(RowReaderOptions{});
+  assertReadWithReaderAndExpected(schema, *rows, data, *leafPool_);
+
+  {
+    auto spec = std::make_shared<ScanSpec>("<root>");
+    spec->addAllChildFields(*schema);
+    RowReaderOptions selectiveOptions;
+    selectiveOptions.setScanSpec(spec);
+    auto selectiveReader = reader->createRowReader(selectiveOptions);
+    assertReadWithReaderAndExpected(schema, *selectiveReader, data, *leafPool_);
+  }
+  {
+    // A filter forces eager child reads through advanceFieldReader().
+    auto spec = std::make_shared<ScanSpec>("<root>");
+    spec->addAllChildFields(*schema);
+    spec->childByName("id")->setFilter(
+        std::make_unique<BigintRange>(0, 2047, false));
+    RowReaderOptions selectiveOptions;
+    selectiveOptions.setScanSpec(spec);
+    auto selectiveReader = reader->createRowReader(selectiveOptions);
+    assertReadWithReaderAndExpected(schema, *selectiveReader, data, *leafPool_);
+  }
 }
 
 TEST_F(OrcWriterTest, dictionaryAndBloomFilters) {

@@ -469,6 +469,15 @@ TEST_F(RLEv2Test, basicPatched0) {
       values.size());
 };
 
+TEST_F(RLEv2Test, patchedBaseGapChainExceedsPatchList) {
+  // PATCHED_BASE run with a single patch entry carrying the gap-continuation
+  // marker (gap=255, patch=0). The decoder must reject the corrupt chain
+  // instead of reading past unpackedPatch.
+  const unsigned char bytes[] = {
+      0x80, 0x01, 0x00, 0xE1, 0x00, 0x00, 0xFF, 0x00};
+  EXPECT_THROW(decodeRLEv2(bytes, sizeof(bytes), 1, 1), BoltException);
+}
+
 TEST_F(RLEv2Test, basicPatched1) {
   long v[] = {20, 2,   3,    2,   1,  3, 17,  71,  35, 2,   1,    139,   2,
               2,  3,   1783, 475, 2,  1, 1,   3,   1,  3,   2,    32,    1,
