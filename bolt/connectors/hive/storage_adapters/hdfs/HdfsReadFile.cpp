@@ -29,8 +29,16 @@
  */
 
 #include "HdfsReadFile.h"
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <memory>
 #include "bolt/external/hdfs/ArrowHdfsInternal.h"
 namespace bytedance::bolt {
+
+namespace {
+constexpr uint64_t kMaxHdfsReadSize = std::numeric_limits<tSize>::max();
+} // namespace
 
 struct HdfsFile {
   filesystems::arrow::io::internal::LibHdfsShim* driver_;
@@ -67,7 +75,7 @@ struct HdfsFile {
         driver_->GetLastExceptionRootCause());
   }
 
-  int32_t read(char* pos, uint64_t length) const {
+  tSize read(char* pos, tSize length) const {
     auto bytesRead = driver_->Read(client_, handle_, pos, length);
     BOLT_CHECK(bytesRead >= 0, "Read failure in HDFSReadFile::preadInternal.");
     return bytesRead;
@@ -117,7 +125,13 @@ class HdfsReadFile::Impl {
     file_->seek(offset);
     uint64_t totalBytesRead = 0;
     while (totalBytesRead < length) {
-      auto bytesRead = file_->read(pos, length - totalBytesRead);
+      const auto readSize = std::min(length - totalBytesRead, kMaxHdfsReadSize);
+      const auto bytesRead = file_->read(pos, static_cast<tSize>(readSize));
+      BOLT_CHECK_GT(
+          bytesRead,
+          0,
+          "Unexpected end of HDFS file at offset {}",
+          offset + totalBytesRead);
       totalBytesRead += bytesRead;
       pos += bytesRead;
     }
@@ -133,6 +147,68 @@ class HdfsReadFile::Impl {
     char* pos = result.data();
     preadInternal(offset, length, pos);
     return result;
+  }
+
+  uint64_t preadv(
+      uint64_t offset,
+      const std::vector<folly::Range<char*>>& buffers) const {
+    if (offset >= size()) {
+      return 0;
+    }
+    // Count gaps toward the span, but only up to the known end of the file.
+    const auto available = size() - offset;
+    uint64_t totalLength = 0;
+    size_t numDataRanges = 0;
+    char* singleRangeData = nullptr;
+    uint64_t singleRangeOffset = 0;
+    uint64_t singleRangeLength = 0;
+    for (const auto& range : buffers) {
+      const auto length =
+          std::min<uint64_t>(range.size(), available - totalLength);
+      if (range.data() != nullptr && length > 0) {
+        ++numDataRanges;
+        singleRangeData = range.data();
+        singleRangeOffset = offset + totalLength;
+        singleRangeLength = length;
+      }
+      totalLength += length;
+      if (totalLength == available) {
+        break;
+      }
+    }
+    if (numDataRanges == 0) {
+      return totalLength;
+    }
+    if (numDataRanges == 1) {
+      preadInternal(singleRangeOffset, singleRangeLength, singleRangeData);
+      return totalLength;
+    }
+
+    // HDFS has no scatter/gather read. For spans that fit in one HDFS request,
+    // coalesce the reads; for larger spans, skip gaps and read directly
+    // instead.
+    std::unique_ptr<char[]> result;
+    if (totalLength <= kMaxHdfsReadSize) {
+      result.reset(new char[totalLength]);
+      preadInternal(offset, totalLength, result.get());
+    }
+    uint64_t resultOffset = 0;
+    for (const auto& range : buffers) {
+      const auto length =
+          std::min<uint64_t>(range.size(), totalLength - resultOffset);
+      if (range.data() != nullptr && length > 0) {
+        if (result) {
+          memcpy(range.data(), result.get() + resultOffset, length);
+        } else {
+          preadInternal(offset + resultOffset, length, range.data());
+        }
+      }
+      resultOffset += length;
+      if (resultOffset == totalLength) {
+        break;
+      }
+    }
+    return totalLength;
   }
 
   uint64_t size() const {
@@ -190,6 +266,12 @@ HdfsReadFile::pread(uint64_t offset, uint64_t length, void* buf) const {
 
 std::string HdfsReadFile::pread(uint64_t offset, uint64_t length) const {
   return pImpl->pread(offset, length);
+}
+
+uint64_t HdfsReadFile::preadv(
+    uint64_t offset,
+    const std::vector<folly::Range<char*>>& buffers) const {
+  return pImpl->preadv(offset, buffers);
 }
 
 uint64_t HdfsReadFile::size() const {
