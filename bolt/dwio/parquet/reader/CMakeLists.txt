@@ -27,6 +27,7 @@
 
 bolt_add_library(
   bolt_dwio_native_parquet_reader
+  BooleanDecoder.cpp
   Decompression.cpp
   DictionaryFilter.cpp
   DictionaryFilterDecider.cpp
