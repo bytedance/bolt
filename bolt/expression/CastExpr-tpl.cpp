@@ -27,6 +27,7 @@
 #define bswap_64(x) __builtin_bswap64(x)
 #endif
 
+#include <folly/Conv.h>
 #include <algorithm>
 #include "bolt/functions/InlineFlatten.h"
 #include "bolt/functions/lib/DateTimeFormatter.h"
@@ -199,7 +200,6 @@ class OutType<CK, std::enable_if_t<isBooleanKind<CK>>> {
  private:
   size_t index;
   uint64_t* rawValues_;
-  FlatVector<bool>* result;
 };
 
 template <typename From, typename To>
@@ -463,7 +463,6 @@ class Converter {
       // INTEGER
       return tryIntegerToInteger<FromType, ToType>(from, to);
     }
-    return ConvertStatus::SUCCESS;
   }
 
   TO_IF(isFloat) convert(const FromType& from, ToType& to) {
@@ -985,24 +984,7 @@ class VectorConverter : public ConverterBase {
     } else {
       const auto& queryConfig = context.execCtx()->queryCtx()->queryConfig();
 
-      if constexpr (kLegacySensitive && kTruncateSensitive) {
-        bool legacy = queryConfig.isLegacyCast();
-        bool truncate = queryConfig.isCastToIntByTruncate();
-        if (legacy && truncate) {
-          convertWithPolicy<true, true>(
-              rows, input, context, result, errorPolicy);
-        } else if (legacy && !truncate) {
-          convertWithPolicy<true, false>(
-              rows, input, context, result, errorPolicy);
-        } else if (!legacy && truncate) {
-          convertWithPolicy<false, true>(
-              rows, input, context, result, errorPolicy);
-        } else {
-          // !legacy && !truncate
-          convertWithPolicy<false, false>(
-              rows, input, context, result, errorPolicy);
-        }
-      } else if constexpr (kLegacySensitive) {
+      if constexpr (kLegacySensitive) {
         bool legacy = queryConfig.isLegacyCast();
         if (legacy) {
           convertWithPolicy<true, false>(

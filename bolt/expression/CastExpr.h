@@ -32,7 +32,6 @@
 
 #include "bolt/expression/FunctionCallToSpecialForm.h"
 #include "bolt/expression/SpecialForm.h"
-#include "bolt/functions/lib/StringUtil.h"
 namespace bytedance::bolt::exec {
 
 constexpr folly::StringPiece kCast = "cast";
@@ -105,8 +104,6 @@ class CastExpr : public SpecialForm {
   std::string toSql(std::vector<VectorPtr>*) const override;
 
  private:
-  enum class ComplexTypeToStringMode { SPARK, SPARK_LEGACY, FLINK };
-
   /// Apply the cast after generating the input vectors
   /// @param rows The list of rows being processed
   /// @param input The input vector to be casted
@@ -159,13 +156,6 @@ class CastExpr : public SpecialForm {
       const TypePtr& fromType,
       const TypePtr& toType,
       VectorPtr& result);
-
-  template <typename Func>
-  void applyToSelectedNoThrowLocal(
-      EvalCtx& context,
-      const SelectivityVector& rows,
-      VectorPtr& result,
-      Func&& func);
 
   bool nullOnFailure() const {
     return nullOnFailure_;

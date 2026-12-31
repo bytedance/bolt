@@ -34,11 +34,6 @@
 
 #include "bolt/benchmarks/ExpressionBenchmarkBuilder.h"
 
-DEFINE_bool(
-    bolt_benchmark_enable_cast_optimize,
-    true,
-    "Enable cast optimization in the benchmark");
-
 DEFINE_bool(bolt_benchmark_primitive, true, "benchmark all primitive case");
 using namespace bytedance;
 using namespace bytedance::bolt;
@@ -79,9 +74,6 @@ T shrinkTo(T v, const std::pair<std::string, std::string>& type) {
 void benchmarkAll(
     const std::vector<std::pair<std::string, std::string>>& convList) {
   ExpressionBenchmarkBuilder benchmarkBuilder;
-  benchmarkBuilder.setConfig(
-      {{core::QueryConfig::kEnableOptimizedCast,
-        FLAGS_bolt_benchmark_enable_cast_optimize ? "true" : "false"}});
   const vector_size_t vectorSize = 1024 * 32;
   auto vectorMaker = benchmarkBuilder.vectorMaker();
   std::map<std::string, VectorPtr> cols;
@@ -251,9 +243,6 @@ int main(int argc, char** argv) {
 
   } else {
     ExpressionBenchmarkBuilder benchmarkBuilder;
-    benchmarkBuilder.setConfig(
-        {{core::QueryConfig::kEnableOptimizedCast,
-          FLAGS_bolt_benchmark_enable_cast_optimize ? "true" : "false"}});
     const vector_size_t vectorSize = 1024 * 32;
     auto vectorMaker = benchmarkBuilder.vectorMaker();
     auto invalidInput =

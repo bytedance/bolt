@@ -120,21 +120,6 @@ class QueryConfig {
 
   static constexpr const char* kSpecTimezone = "spec_timezone";
 
-  /// If set, cast from string to date allows only ISO 8601 formatted strings:
-  /// [+-](YYYY-MM-DD). Otherwise, allows all patterns supported by Spark:
-  /// `[+-]yyyy*`
-  /// `[+-]yyyy*-[m]m`
-  /// `[+-]yyyy*-[m]m-[d]d`
-  /// `[+-]yyyy*-[m]m-[d]d *`
-  /// `[+-]yyyy*-[m]m-[d]dT*`
-  /// The asterisk `*` in `yyyy*` stands for any numbers.
-  /// For the last two patterns, the trailing `*` can represent none or any
-  /// sequence of characters, e.g:
-  ///   "1970-01-01 123"
-  ///   "1970-01-01 (BC)"
-  static constexpr const char* kCastStringToDateIsIso8601 =
-      "cast_string_to_date_is_iso_8601";
-
   /// Used for backpressure to block local exchange producers when the local
   /// exchange buffer reaches or exceeds this size.
   static constexpr const char* kMaxLocalExchangeBufferSize =
@@ -668,10 +653,6 @@ class QueryConfig {
 
   static constexpr const char* kMaxHashTableSize = "max_hashtable_size";
 
-  // for presto true, default false
-  static constexpr const char* kThrowExceptionWhenCastIntToTimestamp =
-      "throw_exception_when_cast_int_to_timestamp";
-
   static constexpr const char* kUnnestWithOrdinalityFromZero =
       "unnest_with_ordinality_from_zero";
 
@@ -833,8 +814,6 @@ class QueryConfig {
   static constexpr const char* kColocateRpcTimeout = "colocate_rpc_timeout";
 
   static constexpr const char* kAbtestMetrics = "abtest_metrics";
-
-  static constexpr const char* kEnableOptimizedCast = "optimized.cast.enable";
 
   static constexpr const char* kEnableFlinkCompatible =
       "compatible.flink.enable";
@@ -1138,10 +1117,6 @@ class QueryConfig {
 
   std::string specTimeZone() const {
     return get<std::string>(kSpecTimezone, "America/Los_Angeles");
-  }
-
-  bool isIso8601() const {
-    return get<bool>(kCastStringToDateIsIso8601, true);
   }
 
   bool codegenEnabled() const {
@@ -1721,10 +1696,6 @@ class QueryConfig {
     return get<bool>(KEnableAeolusFunction, false);
   }
 
-  bool throwExceptionWhenCastIntToTimestamp() const {
-    return get<bool>(kThrowExceptionWhenCastIntToTimestamp, false);
-  }
-
   bool isDataRetentionUpdateEnabled() const {
     return get<bool>(kDataRetentionUpdate, false);
   }
@@ -1819,10 +1790,6 @@ class QueryConfig {
   // metrics used for abtesting split by comma, e.g., "metric1,metric2"
   std::unordered_set<std::string> getAbtestMetrics() const {
     return config::splitToStrSet(get<std::string>(kAbtestMetrics, ""));
-  }
-
-  bool enableOptimizedCast() const {
-    return get<bool>(kEnableOptimizedCast, true);
   }
 
   bool enableFlinkCompatible() const {
