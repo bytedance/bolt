@@ -2435,6 +2435,26 @@ TEST_F(ExprTest, clearNewlyInitializedMemo) {
   EXPECT_EQ(bytesBefore, pool_->currentBytes());
 }
 
+TEST_F(ExprTest, reuseAfterClearingDictionaryCache) {
+  auto exprSet = compileExpression("c0 + 1", ROW({"c0"}, {BIGINT()}));
+  auto indices = makeIndices({1, 0, 1});
+  for (int64_t offset : {0, 10}) {
+    auto base = makeFlatVector<int64_t>({offset, offset + 1});
+    auto input = makeRowVector({wrapInDictionary(indices, 3, base)});
+    auto expected =
+        makeFlatVector<int64_t>({offset + 2, offset + 1, offset + 2});
+
+    assertEqualVectors(expected, evaluate(exprSet.get(), input));
+    EXPECT_EQ(0, exprSet->dictionaryCacheTotalSize());
+    assertEqualVectors(expected, evaluate(exprSet.get(), input));
+    ASSERT_GT(exprSet->dictionaryCacheTotalSize(), 0);
+
+    exprSet->clearCache();
+    EXPECT_EQ(0, exprSet->dictionaryCacheTotalSize());
+    EXPECT_EQ(1, exprSet->distinctFields().size());
+  }
+}
+
 // This test triggers the situation when peelEncodings() produces an empty
 // selectivity vector, which if passed to evalWithMemo() causes the latter to
 // produce null Expr::dictionaryCache_, which leads to a crash in evaluation

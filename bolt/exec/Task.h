@@ -876,11 +876,11 @@ class Task : public std::enable_shared_from_this<Task> {
       uint32_t splitGroupId);
 
   // Creates a memory reclaimer instance for a plan node if the task memory
-  // pool has set memory reclaimer. If 'isHashJoinNode' is true, it creates a
+  // pool has set memory reclaimer. If 'joinBridge' is set, it creates a
   // customized instance for hash join plan node, otherwise creates a default
   // memory reclaimer.
   std::unique_ptr<memory::MemoryReclaimer> createNodeReclaimer(
-      bool isHashJoinNode) const;
+      const std::shared_ptr<HashJoinBridge>& joinBridge = nullptr) const;
 
   // Creates a memory reclaimer instance for an exchange client if the task
   // memory pool has set memory reclaimer. We don't support to reclaim memory

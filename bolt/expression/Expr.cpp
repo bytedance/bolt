@@ -190,6 +190,14 @@ bool Expr::allSupportFlatNoNullsFastPath(
   return true;
 }
 
+void Expr::clearCache() {
+  sharedSubexprResults_.clear();
+  clearMemo();
+  for (const auto& input : inputs_) {
+    input->clearCache();
+  }
+}
+
 void Expr::clearMetaData() {
   metaDataComputed_ = false;
   for (auto& child : inputs_) {
@@ -2019,6 +2027,13 @@ void ExprSet::clear() {
   }
   distinctFields_.clear();
   multiplyReferencedFields_.clear();
+  dictionaryCacheTotalSize_ = 0;
+}
+
+void ExprSet::clearCache() {
+  for (const auto& expr : exprs_) {
+    expr->clearCache();
+  }
   dictionaryCacheTotalSize_ = 0;
 }
 

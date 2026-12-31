@@ -136,6 +136,7 @@ add_executable(
   HashBitRangeTest.cpp
   HashJoinBridgeTest.cpp
   HashJoinTest.cpp
+  HashProbeReclaimTest.cpp
   HashTableSimdJoinTest.cpp
   HashPartitionFunctionTest.cpp
   HashTableTest.cpp

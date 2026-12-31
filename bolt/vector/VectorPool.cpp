@@ -98,6 +98,13 @@ size_t VectorPool::release(std::vector<VectorPtr>& vectors) {
   return numReleased;
 }
 
+void VectorPool::clear() {
+  for (auto& typePool : vectors_) {
+    typePool.vectors.fill(nullptr);
+    typePool.size = 0;
+  }
+}
+
 bool VectorPool::TypePool::maybePushBack(VectorPtr& vector) {
   // Check that this is a Flat Vector with an initialized, unique, and mutable
   // values Buffer and an uninitialized or unique and mutable nulls Buffer.

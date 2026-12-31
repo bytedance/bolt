@@ -49,6 +49,34 @@
 using bytedance::bolt::common::testutil::TestValue;
 namespace bytedance::bolt::exec {
 namespace {
+// A reusable hash table is shared across tasks; clearing it after probe would
+// corrupt subsequent users. The cache config flag alone does not imply that a
+// table is actually shared in Bolt.
+bool canSpillHashJoin(
+    const core::HashJoinNode& joinNode,
+    const core::QueryConfig& queryConfig) {
+  return joinNode.reusableHashTable() == nullptr &&
+      joinNode.canSpill(queryConfig);
+}
+
+// Minimal spill configuration for a published hash table. Callbacks and the
+// executor are rebound from the live task inside the spill callback instead of
+// capturing the builder DriverCtx or a full SpillConfig.
+struct PublishedTableSpillConfig {
+  std::string fileNamePrefix;
+  uint64_t maxFileSize;
+  bool spillUringEnabled;
+  uint64_t writeBufferSize;
+  common::CompressionKind compressionKind;
+  std::string fileCreateConfig;
+  std::string singlePartitionSerdeKind;
+  uint64_t maxSpillRunRows;
+  common::RowBasedSpillMode rowBasedSpillMode;
+  bool jitEnabled;
+  bool needSetNextEqual;
+  size_t aggBypassHTEqualNum;
+};
+
 // Map HashBuild 'state' to the corresponding driver blocking reason.
 BlockingReason fromStateToBlockingReason(HashBuild::State state) {
   switch (state) {
@@ -80,7 +108,7 @@ HashBuild::HashBuild(
           operatorId,
           joinNode->id(),
           "HashBuild",
-          joinNode->canSpill(driverCtx->queryConfig())
+          canSpillHashJoin(*joinNode, driverCtx->queryConfig())
               ? driverCtx->makeSpillConfig(operatorId)
               : std::nullopt),
       joinNode_(std::move(joinNode)),
@@ -349,6 +377,9 @@ void HashBuild::setupSpiller(
     return;
   }
 
+  const bool preserveProbedFlags = spillPartition != nullptr &&
+      !spillPartition->files().empty() &&
+      spillPartition->files().front().type->size() == tableType_->size() + 1;
   const auto& spillConfig = spillConfig_.value();
   bool canUseRowBasedSpill = joinBridge_->numBuilders() == 1 &&
       operatorCtx_->task()->numDrivers(operatorCtx_->driverCtx()) == 1 &&
@@ -432,7 +463,8 @@ void HashBuild::setupSpiller(
       spillConfig.maxFileSize,
       (firstLevelSpill && supportSkewPartition() &&
        joinBridge_->numBuilders() == 1 &&
-       operatorCtx_->task()->numDrivers(operatorCtx_->driverCtx()) == 1));
+       operatorCtx_->task()->numDrivers(operatorCtx_->driverCtx()) == 1),
+      preserveProbedFlags);
   spiller_->setSpillConfig(&spillConfig);
   spiller_->setSkewThreshold(
       skewFileSizeRatioThreshold_, skewRowCountRatioThreshold_);
@@ -666,6 +698,12 @@ void HashBuild::addInput(RowVectorPtr input) {
       analyzeKeys_ = hasher->mayUseValueIds();
     }
   }
+  const bool hasSpilledProbedFlags =
+      isInputFromSpill() && input->childrenSize() == tableType_->size() + 1;
+  DecodedVector spilledProbedFlags;
+  if (hasSpilledProbedFlags) {
+    spilledProbedFlags.decode(*input->childAt(tableType_->size()), activeRows_);
+  }
   auto rows = table_->rows();
   auto nextOffset = rows->nextOffset();
 
@@ -708,6 +746,9 @@ void HashBuild::addInput(RowVectorPtr input) {
   } else {
     activeRows_.applyToSelected([&](auto rowIndex) {
       char* newRow = rows->newRow();
+      if (hasSpilledProbedFlags && spilledProbedFlags.valueAt<bool>(rowIndex)) {
+        rows->setProbedFlag(&newRow, 1);
+      }
       if (nextOffset) {
         *reinterpret_cast<char**>(newRow + nextOffset) = nullptr;
       }
@@ -1276,11 +1317,124 @@ bool HashBuild::finishHashBuild() {
       }
     }
   }
+  HashJoinTableSpillFunc spillPublishedTable;
+  std::function<void(const common::SpillStats&)> recordBridgeSpill;
+  if (spiller_ != nullptr && !exceededMaxSpillLevelLimit_ &&
+      spillPartitions.empty() && !hybridJoin_ && !restoringRangePartition_ &&
+      table_->numDistinct() > 0 && joinNode_->reusableHashTable() == nullptr &&
+      (!isInputFromSpill() || spiller_->hashBits().numBits() > 0) &&
+      !operatorCtx_->task()->isGroupedExecution() &&
+      !operatorCtx_->driverCtx()->queryConfig().morselDrivenEnabled()) {
+    // The driver's shared ownership also keeps its build operator alive.
+    std::weak_ptr<HashBuild> build(std::shared_ptr<HashBuild>(
+        operatorCtx_->driver()->shared_from_this(), this));
+    recordBridgeSpill = [build](const common::SpillStats& stats) {
+      if (auto owner = build.lock()) {
+        owner->Operator::recordSpillStats(stats);
+      }
+    };
+    // Range partitioning is only safe for the first-level spill of a
+    // single-builder/single-driver table with one row container, matching
+    // HashBuild::setupSpiller()'s skew-partition conditions.
+    const bool supportRangePartition = supportSkewPartition() &&
+        joinBridge_->numBuilders() == 1 &&
+        operatorCtx_->task()->numDrivers(operatorCtx_->driverCtx()) == 1 &&
+        spiller_->hashBits().begin() == spillConfig_->startPartitionBit &&
+        table_->allRows().size() == 1;
+    // Own only the minimal spill configuration needed by the published table
+    // spill and the partition layout. Do not capture spillConfig_ (which
+    // contains DriverCtx-bound callbacks) or the builder DriverCtx. Rebind the
+    // callbacks from the live task and keep the task alive for the spill so
+    // the spill executor and query context remain valid.
+    const std::weak_ptr<Task> task(operatorCtx_->task());
+    const PublishedTableSpillConfig publishedConfig{
+        spillConfig_->fileNamePrefix,
+        spillConfig_->maxFileSize,
+        spillConfig_->spillUringEnabled,
+        spillConfig_->writeBufferSize,
+        spillConfig_->compressionKind,
+        spillConfig_->fileCreateConfig,
+        spillConfig_->singlePartitionSerdeKind,
+        spillConfig_->maxSpillRunRows,
+        spillConfig_->rowBasedSpillMode,
+        spillConfig_->getJITenabledForSpill(),
+        spillConfig_->needSetNextEqual,
+        spillConfig_->aggBypassHTEqualNum};
+    spillPublishedTable =
+        [config = std::move(publishedConfig),
+         tableType = tableType_,
+         hashBits = spiller_->hashBits(),
+         task,
+         supportRangePartition,
+         skewFileSizeRatioThreshold = skewFileSizeRatioThreshold_,
+         skewRowCountRatioThreshold = skewRowCountRatioThreshold_](
+            const std::shared_ptr<BaseHashTable>& table)
+        -> HashJoinTableSpillResult {
+      auto owner = task.lock();
+      BOLT_CHECK(owner, "Hash join task expired during spill");
+      common::SpillConfig spillConfig;
+      spillConfig.getSpillDirPathCb = [owner]() -> const std::string& {
+        return owner->getOrCreateSpillDirectory();
+      };
+      spillConfig.updateAndCheckSpillLimitCb = [owner](uint64_t bytes) {
+        owner->queryCtx()->updateSpilledBytesAndCheckLimit(bytes);
+      };
+      spillConfig.fileNamePrefix = config.fileNamePrefix;
+      spillConfig.maxFileSize = config.maxFileSize;
+      spillConfig.spillUringEnabled = config.spillUringEnabled;
+      spillConfig.writeBufferSize = config.writeBufferSize;
+      spillConfig.compressionKind = config.compressionKind;
+      spillConfig.fileCreateConfig = config.fileCreateConfig;
+      spillConfig.singlePartitionSerdeKind = config.singlePartitionSerdeKind;
+      spillConfig.maxSpillRunRows = config.maxSpillRunRows;
+      spillConfig.rowBasedSpillMode = config.rowBasedSpillMode;
+      spillConfig.executor = owner->queryCtx()->spillExecutor();
+      spillConfig.jitEnabled = config.jitEnabled;
+      spillConfig.needSetNextEqual = config.needSetNextEqual;
+      spillConfig.aggBypassHTEqualNum = config.aggBypassHTEqualNum;
+
+      SpillPartitionSet partitions;
+      common::SpillStats stats;
+      uint32_t containerIndex = 0;
+      for (auto* rows : table->allRows()) {
+        if (rows->numRows() == 0) {
+          continue;
+        }
+        spillConfig.fileNamePrefix = fmt::format(
+            "{}-published-{}-{}",
+            config.fileNamePrefix,
+            hashBits.begin(),
+            containerIndex++);
+        Spiller spiller(
+            Spiller::Type::kHashJoinBuild,
+            rows,
+            tableType,
+            hashBits,
+            &spillConfig,
+            spillConfig.maxFileSize,
+            supportRangePartition,
+            /*spillProbedFlags=*/rows->probedFlagOffset() > 0);
+        if (supportRangePartition) {
+          spiller.setSkewThreshold(
+              skewFileSizeRatioThreshold, skewRowCountRatioThreshold);
+        }
+        spiller.spill();
+        spiller.finishSpill(partitions);
+        stats += spiller.stats();
+      }
+      std::erase_if(partitions, [](const auto& entry) {
+        return entry.second->numFiles() == 0;
+      });
+      return {std::move(partitions), hashBits, stats};
+    };
+  }
   if (joinBridge_->setHashTable(
           std::move(table_),
           std::move(spillPartitions),
           joinHasNullKeys_,
-          &offsetTojoinBits_)) {
+          &offsetTojoinBits_,
+          std::move(spillPublishedTable),
+          std::move(recordBridgeSpill))) {
     intermediateStateCleared_ = true;
     spillGroup_->restart();
   }
@@ -1468,6 +1622,9 @@ void HashBuild::setupSpillInput(HashJoinBridge::SpillInput spillInput) {
   setupTable();
   setupSpiller(spillInput.spillPartition.get(), maxPartitionRowCount);
   intermediateStateCleared_ = false;
+  // A published table can spill before this builder has spilled any input.
+  // Restored input already has a recursive partition layout.
+  isFirstSpill_ = false;
   numInputRows_ = 0;
   // Start to process spill input.
   processSpillInput();
@@ -1694,10 +1851,9 @@ void HashBuild::reclaim(
     ++stats.numNonReclaimableAttempts;
     LOG(WARNING) << name() << " can't reclaim from hash build operator, state_["
                  << stateName(state_) << "], nonReclaimableSection_["
-                 << nonReclaimableSection_ << "], spiller_["
-                 << (intermediateStateCleared_ || spiller_->finalized()
-                         ? "finalized"
-                         : "non-finalized")
+                 << nonReclaimableSection_ << "], activeSpiller_["
+                 << (!intermediateStateCleared_ && spiller_ &&
+                     !spiller_->finalized())
                  << "] " << pool()->name()
                  << ", usage: " << succinctBytes(pool()->currentBytes());
     return;
@@ -1805,7 +1961,7 @@ bool HashBuild::nonReclaimableState() const {
   //    two states.
   return ((state_ != State::kRunning) && (state_ != State::kWaitForBuild) &&
           (state_ != State::kYield)) ||
-      nonReclaimableSection_ || intermediateStateCleared_ ||
+      nonReclaimableSection_ || intermediateStateCleared_ || !spiller_ ||
       spiller_->finalized();
 }
 

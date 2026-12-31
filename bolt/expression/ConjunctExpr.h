@@ -81,6 +81,12 @@ class ConjunctExpr : public SpecialForm {
   std::string toSql(
       std::vector<VectorPtr>* complexConstants = nullptr) const override;
 
+  void clearCache() override {
+    Expr::clearCache();
+    tempValues_.reset();
+    tempNulls_.reset();
+  }
+
  private:
   static TypePtr resolveType(const std::vector<TypePtr>& argTypes);
 
