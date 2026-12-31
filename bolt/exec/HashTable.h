@@ -475,6 +475,13 @@ class BaseHashTable {
     return offThreadBuildTiming_;
   }
 
+  static constexpr uint64_t kUnlimited = std::numeric_limits<uint64_t>::max();
+
+  /// Returns true if this table supports being cached and reused across tasks.
+  bool supportsReusableHashTable() const {
+    return rows_ != nullptr;
+  }
+
   /// Copies the values at 'columnIndex' into 'result' for the 'rows.size' rows
   /// pointed to by 'rows'. 'hasNullRows' lets callers report synthetic null row
   /// pointers independently of null values stored in the table.
@@ -483,6 +490,22 @@ class BaseHashTable {
       int32_t columnIndex,
       const VectorPtr& result,
       bool hasNullRows = false) = 0;
+
+  /// Marks the given build-side rows as probed.
+  virtual void setProbedFlag(char** rows, int32_t numRows) {
+    rows_->setProbedFlag(rows, numRows);
+  }
+
+  /// Extracts probed flags for the given build-side rows into 'result'.
+  virtual void extractProbedFlags(
+      const char* const* rows,
+      int32_t numRows,
+      bool setNullForNullKeysRow,
+      bool setNullForNonProbedRow,
+      const VectorPtr& result) const {
+    rows_->extractProbedFlags(
+        rows, numRows, setNullForNullKeysRow, setNullForNonProbedRow, result);
+  }
 
  protected:
   static FOLLY_ALWAYS_INLINE size_t tableSlotSize() {

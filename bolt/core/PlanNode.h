@@ -1768,11 +1768,12 @@ class HashJoinNode : public AbstractJoinNode {
   }
 
   bool canSpill(const QueryConfig& queryConfig) const override {
-    // NOTE: as for now, we don't allow spilling for null-aware anti-join with
-    // filter set. It requires to cross join the null-key probe rows with all
-    // the build-side rows for filter evaluation which is not supported under
-    // spilling.
-    return !(isAntiJoin() && nullAware_ && filter() != nullptr) &&
+    // NOTE: as for now, we don't allow spilling for null-aware anti-join or
+    // left-semi-project join with filter set. Both require cross joining
+    // null-key probe rows with all build-side rows for filter evaluation, which
+    // is not supported under spilling.
+    return !((isAntiJoin() || isLeftSemiProjectJoin()) && nullAware_ &&
+             filter() != nullptr) &&
         queryConfig.joinSpillEnabled();
   }
 
