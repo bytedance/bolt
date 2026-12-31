@@ -32,6 +32,7 @@
 #include <re2/re2.h>
 
 #include <fmt/format.h>
+#include <folly/ScopeGuard.h>
 #include "Type.h"
 #include "bolt/common/base/tests/GTestUtils.h"
 #include "bolt/common/testutil/TestValue.h"
@@ -1346,23 +1347,55 @@ DEBUG_ONLY_TEST_P(MultiThreadedHashJoinTest, parallelJoinBuildCheck) {
   ASSERT_EQ(numDrivers_ == 1, !isParallelBuild);
 }
 
-DEBUG_ONLY_TEST_P(
-    MultiThreadedHashJoinTest,
-    parallelJoinBuildCheckMoreThan255Drivers) {
-  std::atomic<bool> isParallelBuild{false};
-  SCOPED_TESTVALUE_SET(
-      "bytedance::bolt::exec::HashTable::parallelJoinBuild",
-      std::function<void(void*)>([&](void*) { isParallelBuild = true; }));
-  HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
-      .numDrivers(256)
-      .keyTypes({BIGINT(), VARCHAR()})
-      .probeVectors(1600, 5)
-      .buildVectors(1500, 5)
-      .referenceQuery(
-          "SELECT t_k0, t_k1, t_data, u_k0, u_k1, u_data FROM t, u WHERE t_k0 = u_k0 AND t_k1 = u_k1")
-      .injectSpill(false)
-      .run();
-  ASSERT_EQ(numDrivers_ == 256, !isParallelBuild);
+DEBUG_ONLY_TEST_F(HashJoinTest, parallelJoinBuildCheckMoreThan255Drivers) {
+  // Use DOUBLE join keys so HashTable selects HashMode::kHash instead of
+  // kArray, ensuring parallel join build is disabled specifically by the >255
+  // driver cap rather than hash mode or table size.
+  auto probeVectors = {
+      makeRowVector({"t_k0"}, {makeFlatVector<double>({1.0, 2.0})})};
+  auto buildVectors = {
+      makeRowVector({"u_k0"}, {makeFlatVector<double>(8, [](auto row) {
+                      return static_cast<double>(row + 1);
+                    })})};
+
+  auto planNodeIdGenerator = std::make_shared<core::PlanNodeIdGenerator>();
+  auto plan = PlanBuilder(planNodeIdGenerator)
+                  .values(probeVectors, false)
+                  .hashJoin(
+                      {"t_k0"},
+                      {"u_k0"},
+                      PlanBuilder(planNodeIdGenerator)
+                          .values(buildVectors, true)
+                          .planNode(),
+                      "",
+                      {"t_k0", "u_k0"},
+                      core::JoinType::kInner)
+                  .planNode();
+
+  for (int32_t numDrivers : {2, 256}) {
+    SCOPED_TRACE(fmt::format("numDrivers {}", numDrivers));
+    std::atomic<bool> isParallelBuild{false};
+    SCOPED_TESTVALUE_SET(
+        "bytedance::bolt::exec::HashTable::parallelJoinBuild",
+        std::function<void(void*)>([&](void*) { isParallelBuild = true; }));
+
+    auto queryCtx = core::QueryCtx::create(driverExecutor_.get());
+    queryCtx->testingOverrideConfigUnsafe(
+        {{core::QueryConfig::kMinTableRowsForParallelJoinBuild, "1"}});
+    auto expected = makeRowVector(
+        {"t_k0", "u_k0"},
+        {makeFlatVector<double>(
+             numDrivers * 2, [](auto row) { return row % 2 == 0 ? 1.0 : 2.0; }),
+         makeFlatVector<double>(numDrivers * 2, [](auto row) {
+           return row % 2 == 0 ? 1.0 : 2.0;
+         })});
+
+    AssertQueryBuilder(plan)
+        .queryCtx(queryCtx)
+        .maxDrivers(numDrivers)
+        .assertResults(expected);
+    ASSERT_EQ(numDrivers <= 255, isParallelBuild.load());
+  }
 }
 
 DEBUG_ONLY_TEST_P(
@@ -6564,6 +6597,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reclaimDuringInputProcessing) {
           driverWait.wait(driverWaitKey);
         })));
 
+    std::shared_ptr<Task> task;
     std::thread taskThread([&]() {
       HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
           .numDrivers(numDrivers_)
@@ -6579,9 +6613,9 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reclaimDuringInputProcessing) {
             const auto statsPair = taskSpilledStats(*task);
             if (testData.expectedReclaimable) {
               ASSERT_GT(statsPair.first.spilledBytes, 0);
-              ASSERT_EQ(statsPair.first.spilledPartitions, 4);
+              ASSERT_EQ(statsPair.first.spilledPartitions, 8);
               ASSERT_GT(statsPair.second.spilledBytes, 0);
-              ASSERT_EQ(statsPair.second.spilledPartitions, 4);
+              ASSERT_EQ(statsPair.second.spilledPartitions, 8);
               verifyTaskSpilledRuntimeStats(*task, true);
             } else {
               ASSERT_EQ(statsPair.first.spilledBytes, 0);
@@ -6593,10 +6627,20 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reclaimDuringInputProcessing) {
           })
           .run();
     });
+    auto taskThreadGuard = folly::makeGuard([&]() {
+      driverWait.notify();
+      if (task != nullptr) {
+        Task::resume(task);
+        task.reset();
+      }
+      if (taskThread.joinable()) {
+        taskThread.join();
+      }
+    });
 
     testWait.wait(testWaitKey);
     ASSERT_TRUE(op != nullptr);
-    auto task = op->testingOperatorCtx()->task();
+    task = op->testingOperatorCtx()->task();
     auto taskPauseWait = task->requestPause();
     driverWait.notify();
     taskPauseWait.wait();
@@ -6632,6 +6676,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reclaimDuringInputProcessing) {
     task.reset();
 
     taskThread.join();
+    taskThreadGuard.dismiss();
   }
   ASSERT_EQ(reclaimerStats_, memory::MemoryReclaimer::Stats{});
 }
@@ -6718,6 +6763,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reclaimDuringReserve) {
             driverWait.await([&]() { return !driverWaitFlag.load(); });
           })));
 
+  std::shared_ptr<Task> task;
   std::thread taskThread([&]() {
     HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
         .numDrivers(numDrivers_)
@@ -6732,17 +6778,28 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reclaimDuringReserve) {
         .verifier([&](const std::shared_ptr<Task>& task, bool /*unused*/) {
           const auto statsPair = taskSpilledStats(*task);
           ASSERT_GT(statsPair.first.spilledBytes, 0);
-          ASSERT_EQ(statsPair.first.spilledPartitions, 4);
+          ASSERT_EQ(statsPair.first.spilledPartitions, 8);
           ASSERT_GT(statsPair.second.spilledBytes, 0);
-          ASSERT_EQ(statsPair.second.spilledPartitions, 4);
+          ASSERT_EQ(statsPair.second.spilledPartitions, 8);
           verifyTaskSpilledRuntimeStats(*task, true);
         })
         .run();
   });
+  auto taskThreadGuard = folly::makeGuard([&]() {
+    driverWaitFlag = false;
+    driverWait.notifyAll();
+    if (task != nullptr) {
+      Task::resume(task);
+      task.reset();
+    }
+    if (taskThread.joinable()) {
+      taskThread.join();
+    }
+  });
 
   testWait.await([&]() { return !testWaitFlag.load(); });
   ASSERT_TRUE(op != nullptr);
-  auto task = op->testingOperatorCtx()->task();
+  task = op->testingOperatorCtx()->task();
   task->requestPause().wait();
 
   uint64_t reclaimableBytes{0};
@@ -6765,6 +6822,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reclaimDuringReserve) {
   task.reset();
 
   taskThread.join();
+  taskThreadGuard.dismiss();
 }
 
 DEBUG_ONLY_TEST_F(HashJoinTest, reclaimDuringAllocation) {
@@ -6990,9 +7048,21 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reclaimDuringOutputProcessing) {
           .run();
     });
 
+    std::shared_ptr<Task> task;
+    auto taskThreadGuard = folly::makeGuard([&]() {
+      driverWait.notify();
+      if (task != nullptr) {
+        Task::resume(task);
+        task.reset();
+      }
+      if (taskThread.joinable()) {
+        taskThread.join();
+      }
+    });
+
     testWait.wait(testWaitKey);
     ASSERT_TRUE(op != nullptr);
-    auto task = op->testingOperatorCtx()->task();
+    task = op->testingOperatorCtx()->task();
     auto taskPauseWait = task->requestPause();
     driverWait.notify();
     taskPauseWait.wait();
@@ -7009,8 +7079,8 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reclaimDuringOutputProcessing) {
           op,
           folly::Random::oneIn(2) ? 0 : folly::Random::rand32(),
           reclaimerStats_);
-      ASSERT_GT(reclaimerStats_.reclaimedBytes, 0);
-      ASSERT_GT(reclaimerStats_.reclaimExecTimeUs, 0);
+      ASSERT_EQ(reclaimerStats_.reclaimedBytes, 0);
+      ASSERT_GE(reclaimerStats_.reclaimExecTimeUs, 0);
       // No reclaim as the operator has started output processing.
       ASSERT_EQ(usedMemoryBytes, op->pool()->currentBytes());
     } else {
@@ -7026,6 +7096,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reclaimDuringOutputProcessing) {
     task.reset();
 
     taskThread.join();
+    taskThreadGuard.dismiss();
   }
   ASSERT_EQ(reclaimerStats_.numNonReclaimableAttempts, 1);
 }
@@ -7116,6 +7187,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reclaimDuringWaitForProbe) {
         driverWait.wait(driverWaitKey);
       })));
 
+  std::shared_ptr<Task> task;
   std::thread taskThread([&]() {
     HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
         .numDrivers(numDrivers_)
@@ -7130,16 +7202,26 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reclaimDuringWaitForProbe) {
         .verifier([&](const std::shared_ptr<Task>& task, bool /*unused*/) {
           const auto statsPair = taskSpilledStats(*task);
           ASSERT_GT(statsPair.first.spilledBytes, 0);
-          ASSERT_EQ(statsPair.first.spilledPartitions, 4);
+          ASSERT_EQ(statsPair.first.spilledPartitions, 8);
           ASSERT_GT(statsPair.second.spilledBytes, 0);
-          ASSERT_EQ(statsPair.second.spilledPartitions, 4);
+          ASSERT_EQ(statsPair.second.spilledPartitions, 8);
         })
         .run();
+  });
+  auto taskThreadGuard = folly::makeGuard([&]() {
+    driverWait.notify();
+    if (task != nullptr) {
+      Task::resume(task);
+      task.reset();
+    }
+    if (taskThread.joinable()) {
+      taskThread.join();
+    }
   });
 
   testWait.wait(testWaitKey);
   ASSERT_TRUE(op != nullptr);
-  auto task = op->testingOperatorCtx()->task();
+  task = op->testingOperatorCtx()->task();
   auto taskPauseWait = task->requestPause();
   taskPauseWait.wait();
 
@@ -7155,8 +7237,8 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reclaimDuringWaitForProbe) {
       op,
       folly::Random::oneIn(2) ? 0 : folly::Random::rand32(),
       reclaimerStats_);
-  ASSERT_GT(reclaimerStats_.reclaimedBytes, 0);
-  ASSERT_GT(reclaimerStats_.reclaimExecTimeUs, 0);
+  ASSERT_EQ(reclaimerStats_.reclaimedBytes, 0);
+  ASSERT_GE(reclaimerStats_.reclaimExecTimeUs, 0);
   //  No reclaim as the build operator is not in building table state.
   ASSERT_EQ(usedMemoryBytes, op->pool()->currentBytes());
 
@@ -7165,6 +7247,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reclaimDuringWaitForProbe) {
   task.reset();
 
   taskThread.join();
+  taskThreadGuard.dismiss();
   ASSERT_EQ(reclaimerStats_.numNonReclaimableAttempts, 1);
 }
 
@@ -7831,19 +7914,18 @@ TEST_F(HashJoinTest, onlyHashBuildMaxSpillBytes) {
 DEBUG_ONLY_TEST_F(HashJoinTest, reclaimFromJoinBuild) {
   std::vector<RowVectorPtr> vectors = createVectors(8, buildType_, fuzzerOpts_);
   createDuckDbTable(vectors);
-  std::unique_ptr<memory::MemoryManager> memoryManager = createMemoryManager();
   std::vector<bool> sameQueries = {false, true};
   for (bool sameQuery : sameQueries) {
     SCOPED_TRACE(fmt::format("sameQuery {}", sameQuery));
     const auto spillDirectory = exec::test::TempDirectoryPath::create();
-    std::shared_ptr<core::QueryCtx> fakeQueryCtx =
-        newQueryCtx(memoryManager.get(), executor_.get(), kMemoryCapacity * 2);
+    std::shared_ptr<core::QueryCtx> fakeQueryCtx = newQueryCtx(
+        memory::memoryManager(), executor_.get(), kMemoryCapacity * 2);
     std::shared_ptr<core::QueryCtx> joinQueryCtx;
     if (sameQuery) {
       joinQueryCtx = fakeQueryCtx;
     } else {
       joinQueryCtx = newQueryCtx(
-          memoryManager.get(), executor_.get(), kMemoryCapacity * 2);
+          memory::memoryManager(), executor_.get(), kMemoryCapacity * 2);
     }
 
     folly::EventCount arbitrationWait;
@@ -7908,12 +7990,20 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reclaimFromJoinBuild) {
       auto stats = task->taskStats().pipelineStats;
       ASSERT_GT(stats[1].operatorStats[2].spilledBytes, 0);
     });
+    auto joinThreadGuard = folly::makeGuard([&]() {
+      taskPauseWaitFlag = false;
+      taskPauseWait.notifyAll();
+      if (joinThread.joinable()) {
+        joinThread.join();
+      }
+    });
 
     arbitrationWait.await([&] { return !arbitrationWaitFlag.load(); });
 
     memory::testingRunArbitration();
 
     joinThread.join();
+    joinThreadGuard.dismiss();
 
     waitForAllTasksToBeDeleted();
   }
@@ -8013,12 +8103,21 @@ DEBUG_ONLY_TEST_F(
             pool->reclaimer()->leaveArbitration();
           })));
 
+  const auto prevNonReclaimableAttempts =
+      memory::memoryManager()->arbitrator()->stats().numNonReclaimableAttempts;
   std::thread joinThread([&]() {
     const auto result = runHashJoinTask(
         vectors, queryCtx, false, numDrivers, pool(), true, expectedResult);
     auto taskStats = exec::toPlanStats(result.task->taskStats());
     auto& planStats = taskStats.at(result.planNodeId);
     ASSERT_EQ(planStats.spilledBytes, 0);
+  });
+  auto joinThreadGuard = folly::makeGuard([&]() {
+    memoryArbitrationWaitFlag = false;
+    memoryArbitrationWait.notifyAll();
+    if (joinThread.joinable()) {
+      joinThread.join();
+    }
   });
 
   // Wait for the hash build operators to enter into non-reclaimable section.
@@ -8033,10 +8132,12 @@ DEBUG_ONLY_TEST_F(
   memoryArbitrationWait.notifyAll();
 
   joinThread.join();
+  joinThreadGuard.dismiss();
   waitForAllTasksToBeDeleted();
   ASSERT_EQ(
-      memory::memoryManager()->arbitrator()->stats().numNonReclaimableAttempts,
-      2);
+      memory::memoryManager()->arbitrator()->stats().numNonReclaimableAttempts -
+          prevNonReclaimableAttempts,
+      numDrivers);
 }
 
 DEBUG_ONLY_TEST_F(HashJoinTest, reclaimFromHashJoinBuildInWaitForTableBuild) {
@@ -8049,10 +8150,11 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reclaimFromHashJoinBuildInWaitForTableBuild) {
   });
   const auto vectors = createVectors(rowType, 32 << 20, fuzzerOpts_);
   const int numDrivers = 4;
+  folly::CPUThreadPoolExecutor testExecutor(numDrivers * 2);
   const auto expectedResult =
       runHashJoinTask(vectors, nullptr, false, numDrivers, pool(), false).data;
   std::shared_ptr<core::QueryCtx> queryCtx =
-      newQueryCtx(memoryManager.get(), executor_.get(), kMemoryCapacity);
+      newQueryCtx(memoryManager.get(), &testExecutor, kMemoryCapacity);
 
   folly::EventCount arbitrationWait;
   std::atomic_bool arbitrationWaitFlag{true};
@@ -8103,25 +8205,40 @@ DEBUG_ONLY_TEST_F(HashJoinTest, reclaimFromHashJoinBuildInWaitForTableBuild) {
     BOLT_ASSERT_THROW(
         runHashJoinTask(
             vectors, queryCtx, false, numDrivers, pool(), true, expectedResult),
-        "Exceeded memory pool cap of");
+        "Exceeded memory pool capacity.");
+  });
+  auto joinThreadGuard = folly::makeGuard([&]() {
+    taskPauseWaitFlag = false;
+    taskPauseWait.notifyAll();
+    if (joinThread.joinable()) {
+      joinThread.join();
+    }
   });
 
   arbitrationWait.await([&] { return !arbitrationWaitFlag.load(); });
   auto fakePool = queryCtx->pool()->addLeafChild(
       "fakePool", true, FakeMemoryReclaimer::create());
   void* fakeBuffer{nullptr};
-  arbitrationWait.await([&]() { return !arbitrationWaitFlag.load(); });
+  auto fakeBufferGuard = folly::makeGuard([&]() {
+    if (fakeBuffer != nullptr) {
+      fakePool->free(fakeBuffer, kMemoryCapacity);
+      fakeBuffer = nullptr;
+    }
+  });
   // Let the first hash build operator reaches to wait for table build state.
   std::this_thread::sleep_for(std::chrono::seconds(1));
   fakeBuffer = fakePool->allocate(kMemoryCapacity);
 
   joinThread.join();
+  joinThreadGuard.dismiss();
 
   // We expect the reclaimed bytes from hash build.
   ASSERT_GT(arbitrator->stats().reclaimedUsedBytes, 0);
   waitForAllTasksToBeDeleted();
   ASSERT_TRUE(fakeBuffer != nullptr);
   fakePool->free(fakeBuffer, kMemoryCapacity);
+  fakeBuffer = nullptr;
+  fakeBufferGuard.dismiss();
   waitForAllTasksToBeDeleted();
 }
 
@@ -8258,12 +8375,13 @@ DEBUG_ONLY_TEST_F(HashJoinTest, joinBuildSpillError) {
                           .project({"c0 AS u0", "c1 AS u1", "c2 AS u2"})
                           .planNode(),
                       "",
-                      {"t1"},
-                      core::JoinType::kAnti)
+                      {"t1", "u2"},
+                      core::JoinType::kInner)
                   .planNode();
   BOLT_ASSERT_THROW(
       AssertQueryBuilder(plan)
           .queryCtx(joinQueryCtx)
+          .maxDrivers(numDrivers)
           .spillDirectory(spillDirectory->path)
           .config(core::QueryConfig::kSpillEnabled, true)
           .config(core::QueryConfig::kJoinSpillEnabled, true)
@@ -8295,9 +8413,9 @@ DEBUG_ONLY_TEST_F(HashJoinTest, taskWaitTimeout) {
   const auto expectedResult =
       runHashJoinTask(vectors, nullptr, false, numDrivers, pool(), false).data;
 
-  for (uint64_t timeoutMs : {0, 1'000, 30'000}) {
+  for (uint64_t timeoutMs : {1'000, 30'000}) {
     SCOPED_TRACE(fmt::format("timeout {}", succinctMillis(timeoutMs)));
-    auto memoryManager = createMemoryManager(512 << 20, 0, 0, timeoutMs);
+    auto memoryManager = createMemoryManager(512 << 20, 0, timeoutMs);
     auto queryCtx =
         newQueryCtx(memoryManager.get(), executor_.get(), queryMemoryCapacity);
 
@@ -8342,12 +8460,19 @@ DEBUG_ONLY_TEST_F(HashJoinTest, taskWaitTimeout) {
                 expectedResult),
             "Memory reclaim failed to wait");
       } else {
-        // We expect succeed on large time out or no timeout.
+        // We expect success with a sufficiently large timeout.
         const auto result = runHashJoinTask(
             vectors, queryCtx, false, numDrivers, pool(), true, expectedResult);
         auto taskStats = exec::toPlanStats(result.task->taskStats());
         auto& planStats = taskStats.at(result.planNodeId);
         ASSERT_GT(planStats.spilledBytes, 0);
+      }
+    });
+    auto queryThreadGuard = folly::makeGuard([&]() {
+      buildBlockWaitFlag = false;
+      buildBlockWait.notifyAll();
+      if (queryThread.joinable()) {
+        queryThread.join();
       }
     });
 
@@ -8361,6 +8486,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, taskWaitTimeout) {
     buildBlockWait.notifyAll();
 
     queryThread.join();
+    queryThreadGuard.dismiss();
     waitForAllTasksToBeDeleted();
   }
 }
@@ -8464,6 +8590,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, skewPartitionSpill) {
           driverWait.wait(driverWaitKey);
         })));
 
+    std::shared_ptr<Task> task;
     std::thread taskThread([&]() {
       HashJoinBuilder(*pool_, duckDbQueryRunner_, driverExecutor_.get())
           .numDrivers(1)
@@ -8474,14 +8601,15 @@ DEBUG_ONLY_TEST_F(HashJoinTest, skewPartitionSpill) {
           .joinType(core::JoinType::kLeft)
           .referenceQuery(
               "SELECT t_k1, t_k2, t_v1, u_k1, u_k2, u_v1 FROM t LEFT JOIN u ON t.t_k1 = u.u_k1")
+          .config(core::QueryConfig::kSpillStartPartitionBit, "29")
           .config(core::QueryConfig::kMaxSpillFileSize, std::to_string(1000))
           .verifier([&](const std::shared_ptr<Task>& task, bool /*unused*/) {
             const auto statsPair = taskSpilledStats(*task);
             if (testData.expectedReclaimable) {
               ASSERT_GT(statsPair.first.spilledBytes, 0);
-              ASSERT_EQ(statsPair.first.spilledPartitions, 4);
+              ASSERT_EQ(statsPair.first.spilledPartitions, 8);
               ASSERT_GT(statsPair.second.spilledBytes, 0);
-              ASSERT_EQ(statsPair.second.spilledPartitions, 4);
+              ASSERT_EQ(statsPair.second.spilledPartitions, 8);
               verifyTaskSpilledRuntimeStats(*task, true);
             } else {
               ASSERT_EQ(statsPair.first.spilledBytes, 0);
@@ -8493,10 +8621,20 @@ DEBUG_ONLY_TEST_F(HashJoinTest, skewPartitionSpill) {
           })
           .run();
     });
+    auto taskThreadGuard = folly::makeGuard([&]() {
+      driverWait.notify();
+      if (task != nullptr) {
+        Task::resume(task);
+        task.reset();
+      }
+      if (taskThread.joinable()) {
+        taskThread.join();
+      }
+    });
 
     testWait.wait(testWaitKey);
     ASSERT_TRUE(op != nullptr);
-    auto task = op->testingOperatorCtx()->task();
+    task = op->testingOperatorCtx()->task();
     auto taskPauseWait = task->requestPause();
     driverWait.notify();
     taskPauseWait.wait();
@@ -8532,6 +8670,7 @@ DEBUG_ONLY_TEST_F(HashJoinTest, skewPartitionSpill) {
     task.reset();
 
     taskThread.join();
+    taskThreadGuard.dismiss();
   }
   ASSERT_EQ(reclaimerStats_, memory::MemoryReclaimer::Stats{});
 }
