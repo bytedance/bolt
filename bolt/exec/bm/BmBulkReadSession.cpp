@@ -20,6 +20,8 @@
 #include "bolt/exec/bm/BmReadSessionInternal.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <limits>
 #include <unordered_set>
 #include <utility>
 
@@ -35,6 +37,10 @@ BulkReadSession::BulkReadSession(
 void BulkReadSession::load() {
   BOLT_CHECK_NOT_NULL(container_);
   if (loadState_ == LoadState::kFullyLoaded) {
+    BOLT_DCHECK_EQ(
+        container_->unloadedBytes({segmentOrder_.data(), segmentOrder_.size()}),
+        0,
+        "BulkReadSession bound segments were unpinned externally while loaded");
     return;
   }
   container_->ensureSegmentsLoaded(
@@ -46,6 +52,44 @@ std::vector<char*> BulkReadSession::loadRows() {
   BOLT_CHECK_NOT_NULL(container_);
   load();
   return container_->loadAllRows({segmentOrder_.data(), segmentOrder_.size()});
+}
+
+std::vector<BmRowSpan> BulkReadSession::loadRowSpans() {
+  BOLT_CHECK_NOT_NULL(container_);
+  size_t totalChunks = 0;
+  for (const auto segmentId : segmentOrder_) {
+    const auto& segment = container_->segments_.segmentData(segmentId);
+    for (const auto& chunkPtr : segment.chunks) {
+      const auto& chunk = *chunkPtr;
+      BOLT_CHECK(
+          !chunk.consumed,
+          "Cannot materialize row span for consumed chunk {} in segment {}",
+          chunk.meta.id,
+          segmentId);
+      if (chunk.meta.rowCount != 0) {
+        ++totalChunks;
+      }
+    }
+  }
+  load();
+  const uint32_t stride = container_->segments_.rowStride();
+  std::vector<BmRowSpan> spans;
+  spans.reserve(totalChunks);
+  for (const auto segmentId : segmentOrder_) {
+    const auto& segment = container_->segments_.segmentData(segmentId);
+    for (const auto& chunkPtr : segment.chunks) {
+      const auto& chunk = *chunkPtr;
+      if (chunk.meta.rowCount == 0) {
+        continue;
+      }
+      BOLT_DCHECK_NOT_NULL(chunk.rowBlock.ptr);
+      spans.push_back(BmRowSpan{
+          .base = chunk.rowBlock.ptr,
+          .count = chunk.meta.rowCount,
+          .stride = stride});
+    }
+  }
+  return spans;
 }
 
 std::vector<const char*> BulkReadSession::loadRows(
@@ -93,7 +137,7 @@ std::vector<const char*> BulkReadSession::loadRows(
   return rows;
 }
 
-std::vector<char*> BulkReadSession::loadMutableRows(
+std::vector<BmRowSpan> BulkReadSession::loadMutableRowSpans(
     folly::Range<const SegmentRowRange*> ranges) {
   BOLT_CHECK_NOT_NULL(container_);
 
@@ -169,20 +213,41 @@ std::vector<char*> BulkReadSession::loadMutableRows(
     loadState_ = LoadState::kPartiallyLoaded;
   }
 
-  std::vector<char*> rows;
-  rows.reserve(numRows);
+  const uint32_t stride = container_->segments_.rowStride();
+  std::vector<BmRowSpan> spans;
+  spans.reserve(chunks.size());
+  const ChunkData* lastChunk = nullptr;
   for (const auto& range : ranges) {
     if (range.count == 0) {
       continue;
     }
     auto& segment = container_->segments_.segmentData(range.segment);
-    for (RowNumber offset = 0; offset < range.count; ++offset) {
-      const auto rowNumber = range.begin + offset;
-      rows.push_back(container_->segments_.rowPointer(
-          container_->segments_.rowIdForRowNumber(segment, rowNumber)));
+    const uint64_t rangeEnd = static_cast<uint64_t>(range.begin) + range.count;
+    for (uint64_t rowNumber = range.begin; rowNumber < rangeEnd;) {
+      auto& chunk = container_->segments_.chunkForRow(
+          segment, static_cast<RowNumber>(rowNumber));
+      const uint32_t offsetInChunk =
+          static_cast<uint32_t>(rowNumber - chunk.meta.firstRowNumber);
+      const uint32_t take = static_cast<uint32_t>(std::min<uint64_t>(
+          rangeEnd - rowNumber, chunk.meta.rowCount - offsetInChunk));
+      BOLT_DCHECK_NOT_NULL(chunk.rowBlock.ptr);
+      char* const base =
+          chunk.rowBlock.ptr + static_cast<size_t>(offsetInChunk) * stride;
+      if (&chunk == lastChunk &&
+          spans.back().count <= std::numeric_limits<uint32_t>::max() - take &&
+          spans.back().base +
+                  static_cast<size_t>(spans.back().count) * stride ==
+              base) {
+        spans.back().count += take;
+      } else {
+        spans.push_back(
+            BmRowSpan{.base = base, .count = take, .stride = stride});
+        lastChunk = &chunk;
+      }
+      rowNumber += take;
     }
   }
-  return rows;
+  return spans;
 }
 
 uint64_t BulkReadSession::releaseLoadedChunks(uint64_t targetBytes) {

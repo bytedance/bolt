@@ -1581,6 +1581,97 @@ TEST_F(BmRowContainerTest, ExtractStringViewWithNullsAfterPrepareForReuse) {
   checkReuseExtract(true);
 }
 
+TEST_F(BmRowContainerTest, ExtractPrefetchHandlesLargeBatchesNullsAndOffsets) {
+  constexpr vector_size_t kRows = 64;
+  constexpr vector_size_t kOffset = 5;
+  std::vector<TypePtr> types(8, BIGINT());
+  types.push_back(VARCHAR());
+  types.push_back(ARRAY(BIGINT()));
+  std::vector<bool> nullable(8, false);
+  nullable.push_back(true);
+  nullable.push_back(true);
+  BmRowContainer container(
+      types, nullable, 0, bufferManager_, MemoryTag::kTesting);
+
+  std::vector<VectorPtr> children;
+  for (int i = 0; i < 8; ++i) {
+    children.push_back(makeFlatVector<int64_t>(
+        kRows, [i](auto row) { return static_cast<int64_t>(row + i); }));
+  }
+  std::vector<std::optional<std::string>> strData;
+  strData.reserve(kRows);
+  std::vector<std::optional<std::vector<std::optional<int64_t>>>> arrData;
+  arrData.reserve(kRows);
+  for (vector_size_t row = 0; row < kRows; ++row) {
+    if (row % 7 == 0) {
+      strData.push_back(std::nullopt);
+    } else if (row % 2 == 0) {
+      strData.push_back(std::string("short"));
+    } else {
+      strData.push_back(std::string(80, static_cast<char>('a' + (row % 26))));
+    }
+    if (row % 5 == 0) {
+      arrData.push_back(std::nullopt);
+    } else {
+      arrData.push_back(
+          std::vector<std::optional<int64_t>>{row, row + 1, row + 2});
+    }
+  }
+  auto strs = makeNullableFlatVector<std::string>(strData);
+  auto arrs = makeNullableArrayVector<int64_t>(arrData);
+  children.push_back(strs);
+  children.push_back(arrs);
+  auto stored = storeAll(container, makeRowVector(children));
+
+  std::vector<const char*> directRows(stored.begin(), stored.end());
+  directRows[0] = nullptr;
+  directRows[25] = nullptr;
+  directRows[48] = nullptr;
+  std::vector<vector_size_t> rowNumbers(kRows);
+  for (vector_size_t i = 0; i < kRows; ++i) {
+    rowNumbers[i] = i;
+  }
+  rowNumbers[1] = -1;
+  rowNumbers[30] = -1;
+  rowNumbers[60] = -1;
+
+  auto checkExtract = [&](int col, bool byRowNumbers) {
+    const auto& src = children[col];
+    auto result = BaseVector::create(src->type(), kOffset, pool());
+    for (vector_size_t i = 0; i < kOffset; ++i) {
+      result->copy(src.get(), i, i + 1, 1);
+    }
+    if (byRowNumbers) {
+      container.extractColumnResident(
+          stored.data(),
+          {rowNumbers.data(), rowNumbers.size()},
+          col,
+          kOffset,
+          result);
+    } else {
+      container.extractColumnResident(
+          directRows.data(), kRows, col, kOffset, result);
+    }
+    ASSERT_EQ(kOffset + kRows, result->size());
+    for (vector_size_t i = 0; i < kOffset; ++i) {
+      EXPECT_TRUE(result->equalValueAt(src.get(), i, i + 1));
+    }
+    for (vector_size_t i = 0; i < kRows; ++i) {
+      const bool missing =
+          byRowNumbers ? rowNumbers[i] < 0 : directRows[i] == nullptr;
+      if (missing || src->isNullAt(i)) {
+        EXPECT_TRUE(result->isNullAt(kOffset + i));
+      } else {
+        EXPECT_TRUE(result->equalValueAt(src.get(), kOffset + i, i));
+      }
+    }
+  };
+  checkExtract(8, false);
+  checkExtract(8, true);
+  checkExtract(9, false);
+  checkExtract(9, true);
+}
+
 TEST_F(BmRowContainerTest, ExtractRejectsNonFlatOrWrongType) {
   auto input = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});
   BmRowContainer container(
@@ -1614,6 +1705,134 @@ TEST_F(BmRowContainerTest, ExtractRejectsNonFlatOrWrongType) {
           0,
           wrongTypeResult),
       BoltRuntimeError);
+}
+
+TEST_F(BmRowContainerTest, ExtractResetsCachedMetadataAndRollsBackOnOom) {
+  const std::string utf8Long(
+      "你好世界_long_utf8_payload_0123456789_abcdefghijkl");
+  auto input = makeRowVector({
+      makeNullableFlatVector<int64_t>({1, std::nullopt, 3, 4}),
+      makeNullableFlatVector<std::string>(
+          {"ascii", std::nullopt, utf8Long, "inline"}),
+  });
+  BmRowContainer container(
+      {BIGINT(), VARCHAR()},
+      {true, true},
+      0,
+      bufferManager_,
+      MemoryTag::kTesting);
+  const auto rows = storeAll(container, input);
+  const std::vector<vector_size_t> rowNumbers{0, 1, 2, 3};
+
+  // 1. Reused VARCHAR vector after clearNulls(0, size) (nullCount_ == 0) and
+  // setAllIsAscii(true).
+  for (bool byRowNumbers : {false, true}) {
+    auto result = BaseVector::create(VARCHAR(), rows.size(), pool());
+    result->setNull(0, true);
+    result->clearNulls(0, result->size());
+    ASSERT_EQ(result->getNullCount(), std::optional<vector_size_t>(0));
+    auto* flat = result->asFlatVector<StringView>();
+    flat->setAllIsAscii(true);
+
+    if (byRowNumbers) {
+      container.extractColumnResident(
+          rows.data(),
+          {rowNumbers.data(), rowNumbers.size()},
+          1,
+          0,
+          result,
+          true);
+    } else {
+      container.extractColumnResident(
+          rows.data(), rows.size(), 1, 0, result, true);
+    }
+    EXPECT_FALSE(result->getNullCount().has_value());
+    EXPECT_FALSE(result->isNullAt(0));
+    EXPECT_TRUE(result->isNullAt(1));
+    EXPECT_FALSE(result->isNullAt(2));
+    EXPECT_EQ(flat->valueAt(2).str(), utf8Long);
+    SelectivityVector allRows(result->size());
+    EXPECT_EQ(flat->isAscii(allRows), std::nullopt);
+    EXPECT_NO_THROW(result->validate());
+  }
+
+  // 2. Reused BIGINT vector after clearNulls(0, size) (nullCount_ == 0).
+  for (bool byRowNumbers : {false, true}) {
+    auto result = BaseVector::create(BIGINT(), rows.size(), pool());
+    result->setNull(0, true);
+    result->clearNulls(0, result->size());
+    ASSERT_EQ(result->getNullCount(), std::optional<vector_size_t>(0));
+
+    if (byRowNumbers) {
+      container.extractColumnResident(
+          rows.data(),
+          {rowNumbers.data(), rowNumbers.size()},
+          0,
+          0,
+          result,
+          true);
+    } else {
+      container.extractColumnResident(
+          rows.data(), rows.size(), 0, 0, result, true);
+    }
+    EXPECT_FALSE(result->getNullCount().has_value());
+    EXPECT_FALSE(result->isNullAt(0));
+    EXPECT_TRUE(result->isNullAt(1));
+    EXPECT_EQ(result->asFlatVector<int64_t>()->valueAt(2), 3);
+    EXPECT_NO_THROW(result->validate());
+  }
+
+  // 3. resultOffset > 0 append into a FlatVector<StringView> with stringStats.
+  auto prefixSrc = makeFlatVector<std::string>({"pre0", "pre1"});
+  for (bool byRowNumbers : {false, true}) {
+    auto result = BaseVector::create(VARCHAR(), 2, pool());
+    result->copy(prefixSrc.get(), 0, 0, 2);
+    auto* flat = result->asFlatVector<StringView>();
+    flat->setStringViewStats(StringViewStats{.totalBytes = 8, .maxLength = 4});
+    ASSERT_TRUE(flat->stringStats().has_value());
+
+    if (byRowNumbers) {
+      container.extractColumnResident(
+          rows.data(),
+          {rowNumbers.data(), rowNumbers.size()},
+          1,
+          2,
+          result,
+          true);
+    } else {
+      container.extractColumnResident(
+          rows.data(), rows.size(), 1, 2, result, true);
+    }
+    ASSERT_EQ(result->size(), 6);
+    EXPECT_EQ(flat->valueAt(0).str(), "pre0");
+    EXPECT_EQ(flat->valueAt(1).str(), "pre1");
+    EXPECT_TRUE(result->isNullAt(3));
+    EXPECT_EQ(flat->valueAt(4).str(), utf8Long);
+    EXPECT_NO_THROW(result->validate());
+  }
+
+  // 4. Pass 2 getRawStringBufferWithSpace OOM leaves no dangling StringViews.
+  const std::string huge(512 << 10, 'x');
+  auto hugeInput =
+      makeRowVector({makeFlatVector<std::string>({huge, huge, huge, huge})});
+  BmRowContainer hugeContainer(
+      {VARCHAR()}, {false}, 0, bufferManager_, MemoryTag::kTesting);
+  const auto hugeRows = storeAll(hugeContainer, hugeInput);
+  auto tinyRoot = memory::memoryManager()->addRootPool(
+      fmt::format("{}-oom-root", root_->name()),
+      1 << 20,
+      memory::MemoryReclaimer::create());
+  auto tinyPool = tinyRoot->addLeafChild("oom-leaf");
+  auto oomResult = BaseVector::create(VARCHAR(), 4, tinyPool.get());
+  EXPECT_THROW(
+      hugeContainer.extractColumnResident(
+          hugeRows.data(), hugeRows.size(), 0, 0, oomResult, true),
+      BoltRuntimeError);
+  EXPECT_NO_THROW(oomResult->validate());
+  auto* oomFlat = oomResult->asFlatVector<StringView>();
+  for (vector_size_t i = 0; i < oomResult->size(); ++i) {
+    EXPECT_EQ(oomFlat->valueAt(i).size(), 0);
+  }
 }
 
 } // namespace

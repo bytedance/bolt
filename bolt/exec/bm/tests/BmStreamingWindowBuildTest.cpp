@@ -575,15 +575,18 @@ TEST_F(BmStreamingWindowBuildTest, firstOutputUsesStoredChunkWidth) {
 }
 
 TEST_F(BmStreamingWindowBuildTest, outputBatchUsesNextChunkWidth) {
-  // 128 x 1 MiB reaches the 128 MiB chunk heap target and seals chunk 0 before
-  // the 32 x 4 MiB rows are written into chunk 1.
+  // 128 x (1 MiB - 64) reaches the 128 MiB chunk heap target (4 strings per
+  // 4 MiB heap block) and seals chunk 0 before the 32 x 4 MiB rows are written
+  // into chunk 1. Subtracting the 64-byte AlignedBuffer header avoids rounding
+  // an 8-row output buffer up into the next size class so batches land cleanly
+  // on kFirstRows.
   constexpr vector_size_t kFirstRows = 128;
   constexpr vector_size_t kRows = kFirstRows + 32;
   auto input = makeRowVector(
       {"p", "v"},
       {makeFlatVector<int64_t>(kRows, [](auto) { return 0; }),
        makeFlatVector<std::string>(kRows, [](auto row) {
-         return std::string(row < kFirstRows ? 1 << 20 : 4 << 20, 'x');
+         return std::string(row < kFirstRows ? (1 << 20) - 64 : 4 << 20, 'x');
        })});
   CursorParameters params;
   params.planNode =
@@ -598,7 +601,7 @@ TEST_F(BmStreamingWindowBuildTest, outputBatchUsesNextChunkWidth) {
   params.queryConfigs = {
       {core::QueryConfig::kPreferredOutputBatchRows, "128"},
       {core::QueryConfig::kMaxOutputBatchRows, "128"},
-      {core::QueryConfig::kPreferredOutputBatchBytes, "9437184"},
+      {core::QueryConfig::kPreferredOutputBatchBytes, "8912896"},
       {core::QueryConfig::kBufferManagerEnabled, "true"},
       {core::QueryConfig::kBmStreamingWindowBuildEnabled, "true"}};
   TestWindowInjection injection(WindowBuildType::kBmStreamingWindowBuild);
