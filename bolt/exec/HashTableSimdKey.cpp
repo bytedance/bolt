@@ -114,9 +114,11 @@ template <bool ignoreNullKeys>
 void buildKeyColumns(
     const HashLookup& lookup,
     std::vector<KeyColumn>& columns,
-    RowContainer* rows,
+    folly::Range<const RowColumn*> rowColumns,
+    bool stringsAreContiguous,
     bool hasStoredNullKeys,
     const std::vector<bool>& columnHasNulls) {
+  BOLT_DCHECK_GE(rowColumns.size(), lookup.hashers.size());
   columns.clear();
   columns.reserve(lookup.hashers.size());
 
@@ -136,6 +138,7 @@ void buildKeyColumns(
           }
           break;
         case TypeKind::VARCHAR:
+        case TypeKind::VARBINARY:
           if (useRawValueFastPath) {
             rawValues = decoded.data<StringView>();
           }
@@ -174,7 +177,7 @@ void buildKeyColumns(
           break;
       }
     }
-    const auto rowColumn = rows->columnAt(columnIndex);
+    const auto rowColumn = rowColumns[columnIndex];
     bool hasColumnNulls = false;
     if constexpr (!ignoreNullKeys) {
       const bool storedMayHaveNulls = hasStoredNullKeys ||
@@ -200,10 +203,43 @@ void buildKeyColumns(
         decoded.isIdentityMapping(),
         inputIndices,
         useRowCompare,
-        rows->useMonotonicStringAllocation()});
+        stringsAreContiguous});
   }
 }
 
+template <bool ignoreNullKeys>
+void buildKeyColumns(
+    const HashLookup& lookup,
+    std::vector<KeyColumn>& columns,
+    RowContainer* rows,
+    bool hasStoredNullKeys,
+    const std::vector<bool>& columnHasNulls) {
+  BOLT_DCHECK_NOT_NULL(rows);
+  const auto& rowColumns = rows->columns();
+  BOLT_DCHECK_GE(rowColumns.size(), lookup.hashers.size());
+  buildKeyColumns<ignoreNullKeys>(
+      lookup,
+      columns,
+      folly::Range<const RowColumn*>(rowColumns.data(), lookup.hashers.size()),
+      rows->useMonotonicStringAllocation(),
+      hasStoredNullKeys,
+      columnHasNulls);
+}
+
+template void buildKeyColumns<true>(
+    const HashLookup&,
+    std::vector<KeyColumn>&,
+    folly::Range<const RowColumn*>,
+    bool,
+    bool,
+    const std::vector<bool>&);
+template void buildKeyColumns<false>(
+    const HashLookup&,
+    std::vector<KeyColumn>&,
+    folly::Range<const RowColumn*>,
+    bool,
+    bool,
+    const std::vector<bool>&);
 template void buildKeyColumns<true>(
     const HashLookup&,
     std::vector<KeyColumn>&,
@@ -715,7 +751,12 @@ bool dispatchProbeComparison(
     }                                                                    \
     break
 
-  switch (column.typeKind) {
+  // VARBINARY shares the exact StringView layout and byte-wise equality of
+  // VARCHAR; canonicalize here to avoid duplicating template instantiations.
+  const TypeKind kind = column.typeKind == TypeKind::VARBINARY
+      ? TypeKind::VARCHAR
+      : column.typeKind;
+  switch (kind) {
     DISPATCH_KIND(BIGINT);
     DISPATCH_KIND(INTEGER);
     DISPATCH_KIND(SMALLINT);
@@ -967,7 +1008,12 @@ bool dispatchBuildComparison(
     }                                                                         \
     break
 
-  switch (column.typeKind) {
+  // VARBINARY shares the exact StringView layout and byte-wise equality of
+  // VARCHAR; canonicalize here to avoid duplicating template instantiations.
+  const TypeKind kind = column.typeKind == TypeKind::VARBINARY
+      ? TypeKind::VARCHAR
+      : column.typeKind;
+  switch (kind) {
     DISPATCH_BUILD_KIND(BIGINT);
     DISPATCH_BUILD_KIND(INTEGER);
     DISPATCH_BUILD_KIND(SMALLINT);
@@ -1020,10 +1066,14 @@ FOLLY_ALWAYS_INLINE int32_t compactCandidates(
   return numSurvivors;
 }
 
-} // anonymous namespace
+const CompareFlags kNullAsValueCompareFlags =
+    CompareFlags::equality(CompareFlags::NullHandlingMode::kNullAsValue);
 
+// Single instantiation per ignoreNullKeys value keeps dispatch*Comparison
+// and compare*Values inlined without duplicating the SIMD hot loops across
+// RowContainer* and callback callers.
 template <bool ignoreNullKeys>
-int32_t compareProbeColumns(
+FOLLY_NOINLINE int32_t compareProbeColumnsCommon(
     const std::vector<KeyColumn>& columns,
     vector_size_t* candidateRows,
     char** candidateGroups,
@@ -1033,6 +1083,7 @@ int32_t compareProbeColumns(
     uint64_t* mismatchSlots,
     int32_t& totalMismatches,
     RowContainer* rows,
+    ProbeFallbackCompare fallback,
     uint64_t tableMask,
     uint8_t* matchMask,
     uint8_t* bothNullMask) {
@@ -1065,17 +1116,24 @@ int32_t compareProbeColumns(
             column.hasNulls ? activeBothNullMask : nullptr,
             mismatchRows + totalMismatches,
             anyMismatch)) {
-      const auto compareFlags =
-          CompareFlags::equality(CompareFlags::NullHandlingMode::kNullAsValue);
-      for (int32_t i = 0; i < numCandidates; ++i) {
-        matchMask[i] = static_cast<uint8_t>(
-            rows->compare(
-                candidateGroups[i],
-                column.rowColumn,
-                *column.decoded,
-                candidateRows[i],
-                compareFlags) == 0);
-        anyMismatch |= matchMask[i] == 0;
+      if (FOLLY_LIKELY(rows != nullptr)) {
+        for (int32_t i = 0; i < numCandidates; ++i) {
+          matchMask[i] = static_cast<uint8_t>(
+              rows->compare(
+                  candidateGroups[i],
+                  column.rowColumn,
+                  *column.decoded,
+                  candidateRows[i],
+                  kNullAsValueCompareFlags) == 0);
+          anyMismatch |= matchMask[i] == 0;
+        }
+      } else {
+        BOLT_CHECK_NOT_NULL(fallback.equals);
+        for (int32_t i = 0; i < numCandidates; ++i) {
+          matchMask[i] = static_cast<uint8_t>(fallback.equals(
+              fallback.context, candidateGroups[i], column, candidateRows[i]));
+          anyMismatch |= matchMask[i] == 0;
+        }
       }
     }
     if (anyMismatch) {
@@ -1110,35 +1168,8 @@ int32_t compareProbeColumns(
   return numCandidates;
 }
 
-template int32_t compareProbeColumns<true>(
-    const std::vector<KeyColumn>&,
-    vector_size_t*,
-    char**,
-    uint64_t*,
-    int32_t,
-    vector_size_t*,
-    uint64_t*,
-    int32_t&,
-    RowContainer*,
-    uint64_t,
-    uint8_t*,
-    uint8_t*);
-template int32_t compareProbeColumns<false>(
-    const std::vector<KeyColumn>&,
-    vector_size_t*,
-    char**,
-    uint64_t*,
-    int32_t,
-    vector_size_t*,
-    uint64_t*,
-    int32_t&,
-    RowContainer*,
-    uint64_t,
-    uint8_t*,
-    uint8_t*);
-
 template <bool ignoreNullKeys>
-int32_t compareBuildColumns(
+FOLLY_NOINLINE int32_t compareBuildColumnsCommon(
     const std::vector<KeyColumn>& columns,
     char** newGroups,
     vector_size_t* candidateRows,
@@ -1149,6 +1180,7 @@ int32_t compareBuildColumns(
     uint64_t* mismatchSlots,
     int32_t& totalMismatches,
     RowContainer* rows,
+    BuildFallbackCompare fallback,
     uint8_t* matchMask,
     uint8_t* bothNullMask,
     char** newGroupPointers) {
@@ -1170,9 +1202,6 @@ int32_t compareBuildColumns(
       }
     }
   }
-
-  const auto compareFlags =
-      CompareFlags::equality(CompareFlags::NullHandlingMode::kNullAsValue);
 
   totalMismatches = 0;
   const auto* lastColumn = columns.empty() ? nullptr : &columns.back();
@@ -1204,17 +1233,32 @@ int32_t compareBuildColumns(
               mismatchRows + totalMismatches,
               anyMismatch);
     if (!handled) {
-      for (int32_t i = 0; i < numCandidates; ++i) {
-        char* newGroup = materializeNewGroupPointers
-            ? newGroupPointers[i]
-            : newGroups[candidateRows[i]];
-        matchMask[i] = static_cast<uint8_t>(
-            rows->compare(
-                candidateGroups[i],
-                newGroup,
-                column.columnIndex,
-                compareFlags) == 0);
-        anyMismatch |= matchMask[i] == 0;
+      if (FOLLY_LIKELY(rows != nullptr)) {
+        for (int32_t i = 0; i < numCandidates; ++i) {
+          char* newGroup = materializeNewGroupPointers
+              ? newGroupPointers[i]
+              : newGroups[candidateRows[i]];
+          matchMask[i] = static_cast<uint8_t>(
+              rows->compare(
+                  candidateGroups[i],
+                  newGroup,
+                  column.columnIndex,
+                  kNullAsValueCompareFlags) == 0);
+          anyMismatch |= matchMask[i] == 0;
+        }
+      } else {
+        BOLT_CHECK_NOT_NULL(fallback.equals);
+        for (int32_t i = 0; i < numCandidates; ++i) {
+          char* newGroup = materializeNewGroupPointers
+              ? newGroupPointers[i]
+              : newGroups[candidateRows[i]];
+          matchMask[i] = static_cast<uint8_t>(fallback.equals(
+              fallback.context,
+              candidateGroups[i],
+              newGroup,
+              column.columnIndex));
+          anyMismatch |= matchMask[i] == 0;
+        }
       }
     }
     if (anyMismatch) {
@@ -1264,6 +1308,215 @@ int32_t compareBuildColumns(
   return numCandidates;
 }
 
+} // anonymous namespace
+
+template <bool ignoreNullKeys>
+int32_t compareProbeColumns(
+    const std::vector<KeyColumn>& columns,
+    vector_size_t* candidateRows,
+    char** candidateGroups,
+    uint64_t* candidateSlots,
+    int32_t numCandidates,
+    vector_size_t* mismatchRows,
+    uint64_t* mismatchSlots,
+    int32_t& totalMismatches,
+    ProbeFallbackCompare fallback,
+    uint64_t tableMask,
+    uint8_t* matchMask,
+    uint8_t* bothNullMask) {
+  return compareProbeColumnsCommon<ignoreNullKeys>(
+      columns,
+      candidateRows,
+      candidateGroups,
+      candidateSlots,
+      numCandidates,
+      mismatchRows,
+      mismatchSlots,
+      totalMismatches,
+      /*rows=*/nullptr,
+      fallback,
+      tableMask,
+      matchMask,
+      bothNullMask);
+}
+
+template <bool ignoreNullKeys>
+int32_t compareProbeColumns(
+    const std::vector<KeyColumn>& columns,
+    vector_size_t* candidateRows,
+    char** candidateGroups,
+    uint64_t* candidateSlots,
+    int32_t numCandidates,
+    vector_size_t* mismatchRows,
+    uint64_t* mismatchSlots,
+    int32_t& totalMismatches,
+    RowContainer* rows,
+    uint64_t tableMask,
+    uint8_t* matchMask,
+    uint8_t* bothNullMask) {
+  BOLT_CHECK_NOT_NULL(rows);
+  return compareProbeColumnsCommon<ignoreNullKeys>(
+      columns,
+      candidateRows,
+      candidateGroups,
+      candidateSlots,
+      numCandidates,
+      mismatchRows,
+      mismatchSlots,
+      totalMismatches,
+      rows,
+      ProbeFallbackCompare{},
+      tableMask,
+      matchMask,
+      bothNullMask);
+}
+
+template int32_t compareProbeColumns<true>(
+    const std::vector<KeyColumn>&,
+    vector_size_t*,
+    char**,
+    uint64_t*,
+    int32_t,
+    vector_size_t*,
+    uint64_t*,
+    int32_t&,
+    ProbeFallbackCompare,
+    uint64_t,
+    uint8_t*,
+    uint8_t*);
+template int32_t compareProbeColumns<false>(
+    const std::vector<KeyColumn>&,
+    vector_size_t*,
+    char**,
+    uint64_t*,
+    int32_t,
+    vector_size_t*,
+    uint64_t*,
+    int32_t&,
+    ProbeFallbackCompare,
+    uint64_t,
+    uint8_t*,
+    uint8_t*);
+template int32_t compareProbeColumns<true>(
+    const std::vector<KeyColumn>&,
+    vector_size_t*,
+    char**,
+    uint64_t*,
+    int32_t,
+    vector_size_t*,
+    uint64_t*,
+    int32_t&,
+    RowContainer*,
+    uint64_t,
+    uint8_t*,
+    uint8_t*);
+template int32_t compareProbeColumns<false>(
+    const std::vector<KeyColumn>&,
+    vector_size_t*,
+    char**,
+    uint64_t*,
+    int32_t,
+    vector_size_t*,
+    uint64_t*,
+    int32_t&,
+    RowContainer*,
+    uint64_t,
+    uint8_t*,
+    uint8_t*);
+
+template <bool ignoreNullKeys>
+int32_t compareBuildColumns(
+    const std::vector<KeyColumn>& columns,
+    char** newGroups,
+    vector_size_t* candidateRows,
+    char** candidateGroups,
+    uint64_t* candidateSlots,
+    int32_t numCandidates,
+    vector_size_t* mismatchRows,
+    uint64_t* mismatchSlots,
+    int32_t& totalMismatches,
+    BuildFallbackCompare fallback,
+    uint8_t* matchMask,
+    uint8_t* bothNullMask,
+    char** newGroupPointers) {
+  return compareBuildColumnsCommon<ignoreNullKeys>(
+      columns,
+      newGroups,
+      candidateRows,
+      candidateGroups,
+      candidateSlots,
+      numCandidates,
+      mismatchRows,
+      mismatchSlots,
+      totalMismatches,
+      /*rows=*/nullptr,
+      fallback,
+      matchMask,
+      bothNullMask,
+      newGroupPointers);
+}
+
+template <bool ignoreNullKeys>
+int32_t compareBuildColumns(
+    const std::vector<KeyColumn>& columns,
+    char** newGroups,
+    vector_size_t* candidateRows,
+    char** candidateGroups,
+    uint64_t* candidateSlots,
+    int32_t numCandidates,
+    vector_size_t* mismatchRows,
+    uint64_t* mismatchSlots,
+    int32_t& totalMismatches,
+    RowContainer* rows,
+    uint8_t* matchMask,
+    uint8_t* bothNullMask,
+    char** newGroupPointers) {
+  BOLT_CHECK_NOT_NULL(rows);
+  return compareBuildColumnsCommon<ignoreNullKeys>(
+      columns,
+      newGroups,
+      candidateRows,
+      candidateGroups,
+      candidateSlots,
+      numCandidates,
+      mismatchRows,
+      mismatchSlots,
+      totalMismatches,
+      rows,
+      BuildFallbackCompare{},
+      matchMask,
+      bothNullMask,
+      newGroupPointers);
+}
+
+template int32_t compareBuildColumns<true>(
+    const std::vector<KeyColumn>&,
+    char**,
+    vector_size_t*,
+    char**,
+    uint64_t*,
+    int32_t,
+    vector_size_t*,
+    uint64_t*,
+    int32_t&,
+    BuildFallbackCompare,
+    uint8_t*,
+    uint8_t*,
+    char**);
+template int32_t compareBuildColumns<false>(
+    const std::vector<KeyColumn>&,
+    char**,
+    vector_size_t*,
+    char**,
+    uint64_t*,
+    int32_t,
+    vector_size_t*,
+    uint64_t*,
+    int32_t&,
+    BuildFallbackCompare,
+    uint8_t*,
+    uint8_t*,
+    char**);
 template int32_t compareBuildColumns<true>(
     const std::vector<KeyColumn>&,
     char**,

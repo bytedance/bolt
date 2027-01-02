@@ -77,6 +77,10 @@ DEFINE_bool(
     bolt_benchmark_simd_hash_table_empty_build_output_only,
     false,
     "Run only the empty-build FullOuter synthetic-NULL extraction case");
+DEFINE_bool(
+    bolt_benchmark_simd_hash_table_extra_key_cases_only,
+    false,
+    "Run only the VARBINARY, >8-key, and fallback-key (TIMESTAMP/DECIMAL) cases");
 
 using namespace bytedance::bolt;
 using namespace bytedance::bolt::exec;
@@ -1237,22 +1241,50 @@ void runMultiColumnJoinVariant(
       for (int c = 0; c < numKeyCols; c++) {
         auto key = batch->childAt(c)->loadedVector();
         table->hashers()[c]->decode(*key, rows);
-        if (table->hashMode() == BaseHashTable::HashMode::kHash) {
-          table->hashers()[c]->hash(rows, c > 0, analyzeHashes);
-        } else {
-          table->hashers()[c]->computeValueIds(rows, analyzeHashes);
+      }
+      if (hasNullableKeys) {
+        for (int i = 0; i < batch->size(); ++i) {
+          for (int c = 0; c < numKeyCols; ++c) {
+            if (table->hashers()[c]->decodedVector().isNullAt(i)) {
+              rows.setValid(i, false);
+              break;
+            }
+          }
+        }
+        rows.updateBounds();
+      }
+      if (rows.hasSelections()) {
+        for (int c = 0; c < numKeyCols; c++) {
+          if (table->hashMode() == BaseHashTable::HashMode::kHash) {
+            table->hashers()[c]->hash(rows, c > 0, analyzeHashes);
+          } else {
+            table->hashers()[c]->computeValueIds(rows, analyzeHashes);
+          }
         }
       }
     }
 
     auto* rowContainer = table->rows();
-    // Populate rows OUTSIDE timed region.
+    // Populate rows OUTSIDE timed region. Skip rows with null keys to match
+    // HashTable<true> (non-nullable key storage).
     for (auto& batch : buildBatches) {
       SelectivityVector rows(batch->size());
       for (int c = 0; c < numKeyCols; c++) {
         table->hashers()[c]->decode(*batch->childAt(c)->loadedVector(), rows);
       }
       for (int i = 0; i < batch->size(); ++i) {
+        if (hasNullableKeys) {
+          bool anyNull = false;
+          for (int c = 0; c < numKeyCols; ++c) {
+            if (table->hashers()[c]->decodedVector().isNullAt(i)) {
+              anyNull = true;
+              break;
+            }
+          }
+          if (anyNull) {
+            continue;
+          }
+        }
         char* newRow = rowContainer->newRow();
         for (int c = 0; c < numKeyCols; c++) {
           rowContainer->store(
@@ -1518,6 +1550,239 @@ void runWideStringJoinCases() {
   }
 }
 
+std::vector<RowVectorPtr> makeVarbinaryBigintBatches(
+    int numBatches,
+    int batchSize,
+    int numDistinct,
+    double nullRate,
+    int strLen = 32) {
+  std::vector<RowVectorPtr> batches;
+  std::mt19937 rng(42);
+  std::uniform_real_distribution<double> nullDist(0.0, 1.0);
+  std::string buf(strLen, 'b');
+  for (int b = 0; b < numBatches; ++b) {
+    auto k1 = BaseVector::create(BIGINT(), batchSize, benchmarkPool.get());
+    auto k2 = BaseVector::create(VARBINARY(), batchSize, benchmarkPool.get());
+    auto* raw1 = k1->as<FlatVector<int64_t>>()->mutableRawValues();
+    auto* binVec = k2->as<FlatVector<StringView>>();
+    for (int i = 0; i < batchSize; ++i) {
+      if (nullRate > 0.0 && nullDist(rng) < nullRate) {
+        k1->setNull(i, true);
+        binVec->setNull(i, true);
+        continue;
+      }
+      const auto v = static_cast<uint64_t>(rng() % numDistinct);
+      raw1[i] = static_cast<int64_t>(v);
+      std::snprintf(
+          buf.data(), buf.size() + 1, "bin_%028llu", (unsigned long long)v);
+      binVec->set(i, StringView(buf.data(), strLen));
+    }
+    batches.push_back(std::make_shared<RowVector>(
+        benchmarkPool.get(),
+        ROW({"k1", "k2"}, {BIGINT(), VARBINARY()}),
+        nullptr,
+        batchSize,
+        std::vector<VectorPtr>{k1, k2}));
+  }
+  return batches;
+}
+
+std::vector<RowVectorPtr>
+makeTwelveBigintBatches(int numBatches, int batchSize, int numDistinct) {
+  constexpr int kNumKeys = 12;
+  std::vector<std::string> names;
+  std::vector<TypePtr> types;
+  for (int k = 0; k < kNumKeys; ++k) {
+    names.push_back("k" + std::to_string(k));
+    types.push_back(BIGINT());
+  }
+  auto rowType = ROW(std::move(names), std::move(types));
+  std::vector<RowVectorPtr> batches;
+  std::mt19937 rng(42);
+  for (int b = 0; b < numBatches; ++b) {
+    std::vector<VectorPtr> cols;
+    std::vector<int64_t*> raws;
+    cols.reserve(kNumKeys);
+    raws.reserve(kNumKeys);
+    for (int k = 0; k < kNumKeys; ++k) {
+      cols.push_back(
+          BaseVector::create(BIGINT(), batchSize, benchmarkPool.get()));
+      raws.push_back(
+          cols.back()->as<FlatVector<int64_t>>()->mutableRawValues());
+    }
+    for (int i = 0; i < batchSize; ++i) {
+      const auto v = static_cast<int64_t>(rng() % numDistinct);
+      for (int k = 0; k < kNumKeys; ++k) {
+        raws[k][i] = v ^ (static_cast<int64_t>(k) * 0x9e3779b9LL);
+      }
+    }
+    batches.push_back(std::make_shared<RowVector>(
+        benchmarkPool.get(), rowType, nullptr, batchSize, std::move(cols)));
+  }
+  return batches;
+}
+
+std::vector<RowVectorPtr> makeTimestampBigintBatches(
+    int numBatches,
+    int batchSize,
+    int numDistinct,
+    double nullRate = 0.05) {
+  std::vector<RowVectorPtr> batches;
+  std::mt19937 rng(42);
+  std::uniform_real_distribution<double> nullDist(0.0, 1.0);
+  for (int b = 0; b < numBatches; ++b) {
+    auto k1 = BaseVector::create(TIMESTAMP(), batchSize, benchmarkPool.get());
+    auto k2 = BaseVector::create(BIGINT(), batchSize, benchmarkPool.get());
+    auto* raw1 = k1->as<FlatVector<Timestamp>>()->mutableRawValues();
+    auto* raw2 = k2->as<FlatVector<int64_t>>()->mutableRawValues();
+    for (int i = 0; i < batchSize; ++i) {
+      if (nullRate > 0.0 && nullDist(rng) < nullRate) {
+        k1->setNull(i, true);
+      } else {
+        const auto v = static_cast<int64_t>(rng() % numDistinct);
+        raw1[i] = Timestamp(1'700'000'000 + v, (v % 1000) * 1000);
+        raw2[i] = v;
+        continue;
+      }
+      raw2[i] = static_cast<int64_t>(rng() % numDistinct);
+    }
+    batches.push_back(std::make_shared<RowVector>(
+        benchmarkPool.get(),
+        ROW({"k1", "k2"}, {TIMESTAMP(), BIGINT()}),
+        nullptr,
+        batchSize,
+        std::vector<VectorPtr>{k1, k2}));
+  }
+  return batches;
+}
+
+std::vector<RowVectorPtr> makeDecimalBigintBatches(
+    int numBatches,
+    int batchSize,
+    int numDistinct,
+    double nullRate = 0.05) {
+  auto decType = DECIMAL(38, 2);
+  std::vector<RowVectorPtr> batches;
+  std::mt19937 rng(42);
+  std::uniform_real_distribution<double> nullDist(0.0, 1.0);
+  for (int b = 0; b < numBatches; ++b) {
+    auto k1 = BaseVector::create(decType, batchSize, benchmarkPool.get());
+    auto k2 = BaseVector::create(BIGINT(), batchSize, benchmarkPool.get());
+    auto* raw1 = k1->as<FlatVector<int128_t>>()->mutableRawValues();
+    auto* raw2 = k2->as<FlatVector<int64_t>>()->mutableRawValues();
+    for (int i = 0; i < batchSize; ++i) {
+      if (nullRate > 0.0 && nullDist(rng) < nullRate) {
+        k1->setNull(i, true);
+      } else {
+        const auto v = static_cast<int64_t>(rng() % numDistinct);
+        raw1[i] = static_cast<int128_t>(v) * 100 + (v % 97);
+        raw2[i] = v;
+        continue;
+      }
+      raw2[i] = static_cast<int64_t>(rng() % numDistinct);
+    }
+    batches.push_back(std::make_shared<RowVector>(
+        benchmarkPool.get(),
+        ROW({"k1", "k2"}, {decType, BIGINT()}),
+        nullptr,
+        batchSize,
+        std::vector<VectorPtr>{k1, k2}));
+  }
+  return batches;
+}
+
+void runExtraKeyCases() {
+  printf(
+      "--- VARBINARY[32B] + BIGINT Agg (no nulls), 409K rows, 100K distinct ---\n");
+  {
+    auto batches = makeVarbinaryBigintBatches(100, 4096, 100000, 0.0);
+    runAggregationCase("F14", false, batches);
+    runAggregationCase("SIMD", true, batches);
+    printf("\n");
+  }
+  printf(
+      "--- VARBINARY[32B] + BIGINT Agg (no nulls), 2048K rows, 2000K distinct ---\n");
+  {
+    auto batches = makeVarbinaryBigintBatches(500, 4096, 2000000, 0.0);
+    runAggregationCase("F14", false, batches);
+    runAggregationCase("SIMD", true, batches);
+    printf("\n");
+  }
+  printf(
+      "--- VARBINARY[32B] + BIGINT Agg (10%% nulls), 409K rows, 100K distinct ---\n");
+  {
+    auto batches = makeVarbinaryBigintBatches(100, 4096, 100000, 0.10);
+    runAggregationCase("F14", false, batches);
+    runAggregationCase("SIMD", true, batches);
+    printf("\n");
+  }
+  printf("--- VARBINARY[32B] + BIGINT Join, 100K build, 200K probe ---\n");
+  {
+    auto build = makeVarbinaryBigintBatches(25, 4096, 100000, 0.0);
+    auto probe = makeVarbinaryBigintBatches(50, 4096, 100000, 0.0);
+    runMultiColumnJoinCase("F14", false, build, probe);
+    runMultiColumnJoinCase("SIMD", true, build, probe);
+    printf("\n");
+  }
+  printf("--- VARBINARY[32B] + BIGINT Join, 2000K build, 200K probe ---\n");
+  {
+    auto build = makeVarbinaryBigintBatches(489, 4096, 2000000, 0.0);
+    auto probe = makeVarbinaryBigintBatches(50, 4096, 2000000, 0.0);
+    runMultiColumnJoinCase("F14", false, build, probe);
+    runMultiColumnJoinCase("SIMD", true, build, probe);
+    printf("\n");
+  }
+  printf("--- 12 BIGINT keys Agg, 409K rows, 100K distinct ---\n");
+  {
+    auto batches = makeTwelveBigintBatches(100, 4096, 100000);
+    runAggregationCase("F14", false, batches);
+    runAggregationCase("SIMD", true, batches);
+    printf("\n");
+  }
+  printf("--- 12 BIGINT keys Join, 100K build, 409K probe ---\n");
+  {
+    auto build = makeTwelveBigintBatches(25, 4096, 100000);
+    auto probe = makeTwelveBigintBatches(100, 4096, 100000);
+    runMultiColumnJoinCase("F14", false, build, probe);
+    runMultiColumnJoinCase("SIMD", true, build, probe);
+    printf("\n");
+  }
+  printf(
+      "--- TIMESTAMP + BIGINT (fallback) Agg, 409K rows, 100K distinct ---\n");
+  {
+    auto batches = makeTimestampBigintBatches(100, 4096, 100000, 0.05);
+    runAggregationCase("F14", false, batches);
+    runAggregationCase("SIMD", true, batches);
+    printf("\n");
+  }
+  printf(
+      "--- TIMESTAMP + BIGINT (fallback) Join, 100K build, 409K probe ---\n");
+  {
+    auto build = makeTimestampBigintBatches(25, 4096, 100000, 0.05);
+    auto probe = makeTimestampBigintBatches(100, 4096, 100000, 0.05);
+    runMultiColumnJoinCase("F14", false, build, probe);
+    runMultiColumnJoinCase("SIMD", true, build, probe);
+    printf("\n");
+  }
+  printf(
+      "--- DECIMAL(38,2) + BIGINT (fallback) Agg, 409K rows, 100K distinct ---\n");
+  {
+    auto batches = makeDecimalBigintBatches(100, 4096, 100000, 0.05);
+    runAggregationCase("F14", false, batches);
+    runAggregationCase("SIMD", true, batches);
+    printf("\n");
+  }
+  printf(
+      "--- DECIMAL(38,2) + BIGINT (fallback) Join, 100K build, 409K probe ---\n");
+  {
+    auto build = makeDecimalBigintBatches(25, 4096, 100000, 0.05);
+    auto probe = makeDecimalBigintBatches(100, 4096, 100000, 0.05);
+    runMultiColumnJoinCase("F14", false, build, probe);
+    runMultiColumnJoinCase("SIMD", true, build, probe);
+    printf("\n");
+  }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1541,6 +1806,12 @@ int main(int argc, char** argv) {
   if (FLAGS_bolt_benchmark_simd_hash_table_wide_string_join_only) {
     printf("=== Calibrated SIMD Hash Table Join Probe ===\n\n");
     runWideStringJoinCases();
+    return 0;
+  }
+
+  if (FLAGS_bolt_benchmark_simd_hash_table_extra_key_cases_only) {
+    printf("=== Extra Key Cases (VARBINARY / >8 Keys / Fallback) ===\n\n");
+    runExtraKeyCases();
     return 0;
   }
 
@@ -1887,6 +2158,10 @@ int main(int argc, char** argv) {
   // ========== 18. Calibrated HASH and NORMALIZED_KEY Join ==========
   printf("=== 18. Calibrated SIMD Hash Table Join Probe ===\n\n");
   runWideStringJoinCases();
+
+  // ========== 19. Extra Key Cases (VARBINARY / >8 Keys / Fallback) ==========
+  printf("=== 19. Extra Key Cases (VARBINARY / >8 Keys / Fallback) ===\n\n");
+  runExtraKeyCases();
 
   return 0;
 }
